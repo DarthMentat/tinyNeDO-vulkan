@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>tinyNeDO v3 — Interactive Technical Write-Up &amp; Live WebGPU Ablations</title>
+  <style>
+    :root {
+      --bg: #0d1016;
+      --surface: #141923;
+      --surface2: #1a2130;
+      --border: rgba(255, 255, 255, 0.09);
+      --text: #eef2f8;
+      --muted: #9aa5b8;
+      --accent: #68a4ff;
+      --green: #5be0a0;
+      --amber: #f59e0b;
+      --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg); color: var(--text); font-family: var(--sans);
+      line-height: 1.65; -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 48px 24px 96px; }
+    .topbar {
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
+      padding-bottom: 24px; border-bottom: 1px solid var(--border); margin-bottom: 36px;
+      font-size: 13px; color: var(--muted);
+    }
+    .topbar-links { display: flex; gap: 18px; }
+    h1 { font-size: clamp(28px, 4.2vw, 42px); font-weight: 700; letter-spacing: -0.025em; line-height: 1.15; margin-bottom: 14px; }
+    .lead { font-size: 17px; color: var(--muted); max-width: 780px; margin-bottom: 28px; }
+    .metrics {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px;
+      margin-bottom: 36px;
+    }
+    .metric {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .metric-val { font-family: var(--mono); font-size: 20px; font-weight: 700; color: var(--green); }
+    .metric-lbl { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+    h2 {
+      font-size: 23px; font-weight: 650; letter-spacing: -0.015em;
+      margin: 48px 0 14px; padding-top: 12px; border-top: 1px solid var(--border);
+    }
+    h3 { font-size: 16px; font-weight: 600; margin: 22px 0 8px; color: #dbe6f7; }
+    p { margin-bottom: 14px; color: #d5dce8; font-size: 15.5px; }
+    .ablation-box {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      overflow: hidden; margin: 24px 0 32px; box-shadow: 0 16px 40px rgba(0,0,0,0.45);
+    }
+    .ablation-bar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 12px 16px; background: var(--surface2); border-bottom: 1px solid var(--border);
+    }
+    .ablation-btns { display: flex; flex-wrap: wrap; gap: 6px; }
+    .ablation-btns button {
+      background: rgba(255,255,255,0.06); color: var(--text); border: 1px solid var(--border);
+      border-radius: 7px; padding: 6px 10px; font-size: 12px; cursor: pointer; font-family: var(--sans);
+      transition: background 0.12s, border-color 0.12s;
+    }
+    .ablation-btns button:hover { background: rgba(255,255,255,0.12); }
+    .ablation-btns button.active {
+      background: rgba(104,164,255,0.20); border-color: rgba(104,164,255,0.60); color: #bed9ff; font-weight: 600;
+    }
+    .ablation-frame { width: 100%; height: 480px; border: 0; display: block; background: #131519; }
+    .ablation-cap {
+      padding: 10px 16px; font-size: 12.5px; color: var(--muted);
+      border-top: 1px solid var(--border); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+    }
+    figure {
+      margin: 24px 0; background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; overflow: hidden;
+    }
+    figure img { width: 100%; display: block; }
+    figcaption { padding: 11px 16px; font-size: 13px; color: var(--muted); border-top: 1px solid var(--border); }
+    .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; margin: 18px 0; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px;
+    }
+    .card code { font-family: var(--mono); font-size: 12px; color: var(--accent); }
+    .card p { font-size: 14px; color: var(--muted); margin-bottom: 0; }
+    table { width: 100%; border-collapse: collapse; margin: 18px 0; font-size: 13.5px; }
+    th, td { padding: 9px 12px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.05em; }
+    td code { font-family: var(--mono); font-size: 12.5px; color: #dbe6f7; }
+    pre {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px 16px; overflow-x: auto; font-family: var(--mono); font-size: 12.5px; color: #cfd9ea;
+      margin: 16px 0;
+    }
+    .arch-diagram {
+      font-family: var(--mono); font-size: 12px; line-height: 1.5; color: #bfe0ff;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+      padding: 16px 18px; overflow-x: auto; margin: 18px 0;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav class="topbar">
+      <span><strong>tinyNeDO v3</strong> · Technical Write-Up</span>
+      <div class="topbar-links">
+        <a href="./index.html">Live 11-Scene Sandbox</a>
+        <a href="./examples/three/index.html">Three.js WebGPU Demo</a>
+        <a href="https://github.com/wrong-nebula/tinyNeDO">GitHub Repository</a>
+      </div>
+    </nav>
+
+    <h1>Tiny-NeDO v3: 26.8 KB Multigrid Neural Physics Across WebGPU, Metal, CUDA &amp; Parallel RL</h1>
+    <p class="lead">
+      A compact <strong>3-level multigrid V-cycle</strong> neural deformable optimizer whose entire weight tensor fits inside
+      on-chip GPU shared memory (<strong>26.8 KB FP16</strong>), executing lock-free cloth, volumetric tetrahedra, Cosserat hair rods,
+      two-way GPU rigid bodies, 64&sup3; 3D SDFs, live fracture, and <strong>1,024 parallel RL environments</strong> at interactive rates.
+    </p>
+
+    <div class="metrics">
+      <div class="metric"><div class="metric-val">26.8 KB</div><div class="metric-lbl">Total FP16 weights (13,384)</div></div>
+      <div class="metric"><div class="metric-val">60 FPS</div><div class="metric-lbl">Live WebGPU (11 scenes)</div></div>
+      <div class="metric"><div class="metric-val">498 FPS</div><div class="metric-lbl">CUDA Tensor Core (T4)</div></div>
+      <div class="metric"><div class="metric-val">201 FPS</div><div class="metric-lbl">Apple M1 Metal MMA</div></div>
+      <div class="metric"><div class="metric-val">25,507/s</div><div class="metric-lbl">Batched RL (B=1024, T4)</div></div>
+      <div class="metric"><div class="metric-val">36.9 s</div><div class="metric-lbl">End-to-end PPO cloth fold</div></div>
+    </div>
+
+    <h2>1. Live Interactive WebGPU Sandbox &amp; Ablation</h2>
+    <p>
+      Switch directly between solvers, physics regimes, and precision tiers right inside this article. Every frame runs
+      100% on your GPU with zero CPU readbacks and real 1024&times;1024 PCF shadow maps:
+    </p>
+
+    <div class="ablation-box">
+      <div class="ablation-bar">
+        <div class="ablation-btns" id="live-tabs">
+          <button data-url="./index.html?clean=1&amp;scene=sphere3" class="active">3-Level v3 (3-Layer Silk)</button>
+          <button data-url="./index.html?clean=1&amp;scene=hammock2way">2-Way GPU Rigid</button>
+          <button data-url="./index.html?clean=1&amp;scene=torusknot">64&sup3; 3D Texture SDF</button>
+          <button data-url="./index.html?clean=1&amp;scene=tear">Live Tearing</button>
+          <button data-url="./index.html?clean=1&amp;scene=rl_fold">PPO RL Cloth Fold</button>
+          <button data-url="./index.html?clean=1&amp;scene=hair_rods">Cosserat Hair / Rods</button>
+          <button data-url="./index.html?clean=1&amp;scene=sphere3&amp;f32=1">Ablation: FP32 Mode</button>
+        </div>
+        <a href="./index.html" target="_blank" style="font-size:12px;">Open Full Screen &rarr;</a>
+      </div>
+      <iframe id="live-iframe" class="ablation-frame" src="./index.html?clean=1&amp;scene=sphere3" title="Live Tiny-NeDO v3 WebGPU Ablation"></iframe>
+      <div class="ablation-cap">
+        <span id="live-note">Running live Tiny-NeDO v3 (3-Level V-Cycle, 26.8 KB FP16 SRAM + Subgroups, 1024&times;1024 PCF shadow map).</span>
+        <span>Drag to orbit &middot; Shift+drag to pinch &middot; Scroll to zoom</span>
+      </div>
+    </div>
+
+    <h2>2. Architecture: 3-Level Geometric Multigrid Inside On-Chip SRAM</h2>
+    <p>
+      Classical Newton-CG cloth and soft-body solvers spend most of their frame budget assembling sparse Hessians and
+      streaming large matrices from DRAM. The original <a href="https://zhoujingyu.com/nedo/">NeDO</a> replaced linear solves
+      with a learned per-vertex update network, but dense GNN message passing over high-resolution meshes (<code>40&sup2;&ndash;128&sup2;</code>)
+      still bottlenecks on slow low-frequency wave propagation and DRAM weight bandwidth.
+    </p>
+    <p>
+      <strong>Tiny-NeDO v3</strong> compresses the entire optimizer to <strong>13,384 FP16 weights (26.8 KB)</strong> with folded
+      LayerNorm affines so every stage's active weights (<code>&le; 12.9 KB</code>) stay resident in workgroup SRAM / L1 registers
+      while propagating global forces instantaneously across a topology-agnostic 3-level hierarchy:
+    </p>
+
+    <div class="arch-diagram">
+Per-Vertex Gradients g &isin; R^(N&times;3)  &mdash;[RMS Norm + SoftClip]&rarr;  Encoder (9&rarr;32&rarr;32, 3.0 KB SRAM)
+        │                                                                      │
+        ▼                                                                      ▼  (h0, v)
+  Level 0 Fine Mesh (N verts)  &lt;&mdash;&mdash;&mdash;&mdash;&mdash;  Prolong + Fine 1-Ring + Tensor-Core MLP (12.9 KB SRAM)
+        │  Restrict (~16 v/cluster)                                            ▲
+        ▼                                                                      │
+  Level 1 Clusters (C1 &approx; N/16)  &mdash;[Coarse Hop 1, 2.1 KB]&mdash;&rarr;  [Coarse Hop 2, 2.1 KB]
+                                              │                       ▲
+                                    Restrict  ▼                       │ Prolong (+residual)
+                                  Level 2 Super-Clusters (C2 &approx; C1/16)
+                                    [Super Hop 1 &rarr; Super Hop 2 (+4.2 KB FP16)]
+    </div>
+
+    <figure>
+      <img src="assets/benchmark_v3_rl.png" alt="Tiny-NeDO v3 High-Res Convergence &amp; Batched CUDA RL Scaling" />
+      <figcaption>
+        <strong>Left:</strong> Unseen high-resolution 5-iteration convergence (<code>dt = 1/120 s</code>, tets <code>1/60 s</code>):
+        adding the +4.2 KB Level-2 super-cluster branch cuts relative gradient residual by <strong>5%&ndash;17%</strong> across 14/14 unseen meshes up to <code>128&times;128</code>.
+        <strong>Right:</strong> Batched Multi-Env CUDA RL scaling up to <code>B = 1,024</code> parallel environments inside one CUDA Graph on Tesla T4.
+      </figcaption>
+    </figure>
+
+    <h2>3. Unified Multi-Physics Without Retraining</h2>
+    <p>
+      Because Tiny-NeDO v3 preconditions arbitrary per-vertex incremental potential gradients <code>&nabla;E(x)</code> purely from
+      normalized local history and graph topology, new physical materials and couplings plug directly into the exact same
+      <code>26.8 KB</code> weights without retraining:
+    </p>
+    <div class="grid2">
+      <div class="card">
+        <h3>Two-Way GPU Rigid Coupling (<code>rigid_couple.wgsl</code>)</h3>
+        <p>Deformable vertices accumulate Newton's 3rd-law reaction forces <code>+g_col</code> and lever-arm torques <code>r &times; f</code> atomically into GPU rigid-body state, integrated and rendered with zero CPU readback.</p>
+      </div>
+      <div class="card">
+        <h3>64&sup3; 3D Texture Voxel SDF &amp; GPU Baker (<code>mesh_to_sdf.wgsl</code>)</h3>
+        <p>Generalized winding-number GPU compute pass bakes any dropped <code>.glb</code>/<code>.obj</code> into an <code>rgba16float</code> 3D texture in &lt;5 ms; hardware trilinear sampling gives <code>(nx, ny, nz, d)</code> in O(1).</p>
+      </div>
+      <div class="card">
+        <h3>Live Cloth Tearing &amp; Plasticity (<code>tear_plastic.wgsl</code>)</h3>
+        <p>Per-triangle deformation gradient stretch triggers permanent rest-frame relaxation (elastoplastic creasing) and dynamic triangle/hinge fracture with clean torn-face culling in <code>render.wgsl</code>.</p>
+      </div>
+      <div class="card">
+        <h3>Cosserat Elastic Rods / Hair (<code>rod_grad.wgsl</code>)</h3>
+        <p>1D axial stretch, discrete curvature bending, and anisotropic cylindrical cross-wind drag reuse the identical 3-level neural optimizer and extrude tapered ribbons directly on GPU.</p>
+      </div>
+    </div>
+
+    <figure>
+      <img src="assets/scenes_rl_hair.png" alt="Autonomous PPO Cloth Folding and Cosserat Elastic Hair with PCF Shadows" />
+      <figcaption>Live 60 FPS WebGPU captures: Autonomous PPO Cloth Folding (arch lift &rarr; 92.7% fold completion) and 96-strand Cosserat Elastic Hair with 1024&sup2; PCF shadow maps running on the exact same 26.8 KB v3 weights.</figcaption>
+    </figure>
+
+    <figure>
+      <img src="assets/scenes_v3.png" alt="Tiny-NeDO v3 Interactive Physics Scenes" />
+      <figcaption>Live 60 FPS WebGPU captures: 2-Way GPU Rigid Hammock, 64&sup3; 3D Texture Torus-Knot SDF, and Live Cloth Tearing.</figcaption>
+    </figure>
+
+    <h2>4. Batched Multi-Env RL (36.9 s PPO) &amp; Differentiable Physics</h2>
+    <p>
+      Mapping environments onto the CUDA Y-grid dimension <code>(ceil(N/64), B)</code> inside a single captured
+      <strong>CUDA Graph</strong> drives up to <strong>1,024 parallel deformable cloth-folding environments</strong>
+      (<code>262K</code> vertices simultaneously) at <strong>25,507 env-steps/s</strong> on a single Tesla T4 with
+      <code>2.98e-8</code> per-environment isolation parity. Training a 2-arm PPO folding policy end-to-end (675,840 env-steps,
+      including GAE and policy/value updates) completes in <strong>36.9 seconds</strong>, reducing corner alignment error from
+      <strong>41.31 cm &rarr; 3.74 cm</strong> (92.7% fold completion) and exporting directly to the live WebGPU <code>RL Cloth Fold</code> scene.
+    </p>
+    <p>
+      Wrapping Tiny-NeDO v3 in a custom <code>torch.autograd.Function</code> (<code>diff_tinynedo.py</code>) uses the Implicit
+      Function Theorem with Jacobi-preconditioned matrix-free Conjugate Gradients (curvature-guarded HVP) to differentiate
+      equilibria w.r.t. material moduli <code>(&mu;, &kappa;)</code> and wind without backpropagating through solver unrolls —
+      recovering hidden bulk stiffness <code>&kappa;* = 65.0</code> to <code>65.2</code> (0.3% error, <code>0.36 mm</code> vertex RMSE).
+    </p>
+
+    <figure>
+      <img src="assets/benchmark_ppo_diff.png" alt="PPO Cloth Folding &amp; Differentiable Physics Inverse Design" />
+      <figcaption>
+        <strong>Left:</strong> Wall-clock PPO convergence on 256 parallel deformable cloth environments (18,323 end-to-end training steps/s on 1&times; Tesla T4).
+        <strong>Right:</strong> Implicit adjoint system identification recovering hidden fabric moduli and wind gust from cloth vertex trajectories.
+      </figcaption>
+    </figure>
+
+    <h2>5. Cross-Platform GPU Backends &amp; Numerical Parity</h2>
+    <figure>
+      <img src="assets/benchmark_backends.png" alt="Apple M1 Metal MMA vs NVIDIA Tesla T4 CUDA Tensor Cores" />
+      <figcaption>End-to-end 16-iteration frame times across Apple M1 Metal (<code>simdgroup_matrix</code> MMA) and NVIDIA Tesla T4 CUDA (<code>wmma</code> + CUDA Graphs) up to 200,704 vertices.</figcaption>
+    </figure>
+
+    <table>
+      <thead>
+        <tr><th>Backend</th><th>Matrix Path</th><th>1.1K Verts (16 it)</th><th>16.4K Verts (16 it)</th><th>Max Abs Diff vs PyTorch FP32</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>WebGPU WGSL FP32</td><td>Scalar FMA</td><td>~16 ms (60 FPS capped)</td><td>—</td><td><code>1.16e-9</code></td></tr>
+        <tr><td>WebGPU WGSL FP16 + Subgroups</td><td>SRAM + Subgroup Shuffle</td><td>~16 ms (60 FPS capped)</td><td>—</td><td><code>2.00e-6</code></td></tr>
+        <tr><td>Apple M1 Metal (<code>MSL</code>)</td><td><code>simdgroup_half8x8</code> MMA</td><td><code>4.97 ms</code> (<strong>201 FPS</strong>)</td><td><code>33.31 ms</code> (30 FPS)</td><td><code>4.01e-6</code></td></tr>
+        <tr><td>NVIDIA Tesla T4 (<code>CUDA</code>)</td><td><code>nvcuda::wmma</code> + Graphs</td><td><code>2.01 ms</code> (<strong>498 FPS</strong>)</td><td><code>8.68 ms</code> (<strong>115 FPS</strong>)</td><td><code>9.10e-6</code></td></tr>
+        <tr><td>Unified Slang (<code>slangc</code>)</td><td>13 Kernels &rarr; 5 Targets</td><td colspan="3"><strong>65/65 targets compiled with 0 warnings</strong> (SPIR-V, HLSL, MSL, WGSL, CUDA)</td></tr>
+      </tbody>
+    </table>
+
+    <h2>6. Citation &amp; License</h2>
+    <p>
+      Released under the <strong>Apache License 2.0</strong>, matching the original
+      <a href="https://github.com/zhojyu/nedo">NeDO (Neural Deformable Optimizer)</a> project by Jingyu Zhou et al.
+    </p>
+<pre>@misc{tinynedo2026,
+  title  = {tinyNeDO v3: 26.8 KB Multigrid Neural Physics Across WebGPU, Metal, CUDA, and Parallel RL},
+  author = {wrong-nebula},
+  year   = {2026},
+  url    = {https://github.com/wrong-nebula/tinyNeDO}
+}</pre>
+  </div>
+
+  <script>
+    const iframe = document.getElementById("live-iframe");
+    const note = document.getElementById("live-note");
+    const btns = Array.from(document.querySelectorAll("#live-tabs button"));
+    const notes = {
+      sphere3: "3-Layer Silk + Spinning Sphere · Tiny-NeDO v3 3-Level V-Cycle + VT+EE Planar-DAT + 1024×1024 PCF Shadows.",
+      hammock2way: "Zero-Readback Two-Way GPU Rigid Coupling · Newton 3rd-law reaction forces & lever-arm torque on GPU.",
+      torusknot: "64³ rgba16float 3D Texture Voxel SDF · Single hardware trilinear lookup per vertex around sculpted Torus Knot.",
+      tear: "Live Cloth Tearing & Elastoplastic Yield · Per-face fracture + hinge severing + torn-face culling.",
+      rl_fold: "Autonomous PPO Cloth-Folding Policy (trained in 36.9 s on Batched CUDA RL) running live in WebGPU!",
+      hair_rods: "64 Cosserat Elastic Hair Strands (1,280 nodes) simulated with the exact same 26.8 KB Tiny-NeDO v3 weights.",
+    };
+    btns.forEach((btn) => btn.addEventListener("click", () => {
+      btns.forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      const url = btn.dataset.url;
+      iframe.src = url;
+      const u = new URL(url, window.location.href);
+      const sc = u.searchParams.get("scene") || "sphere3";
+      note.textContent = u.searchParams.get("f32") === "1"
+        ? "FP32 Ablation Mode (53.5 KB f32 weights) — compare directly with 26.8 KB FP16 SRAM + Subgroups!"
+        : (notes[sc] || "Live WebGPU Tiny-NeDO v3 simulation.");
+    }));
+  </script>
+</body>
+</html>

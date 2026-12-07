@@ -93,6 +93,22 @@
       font-family: var(--mono); font-size: 9.5px; background: rgba(255, 255, 255, 0.08);
       padding: 1px 4px; border-radius: 4px; color: var(--text);
     }
+    .tune-panel {
+      display: none; flex-direction: column; gap: 7px;
+      padding: 8px 9px; border-radius: 8px;
+      background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07);
+    }
+    .tune-panel.open { display: flex; }
+    .slider-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 10.5px; color: var(--muted); }
+    .slider-row input[type="range"] { flex: 1; accent-color: var(--accent); cursor: pointer; }
+    .slider-val { font-family: var(--mono); font-size: 10px; color: var(--text); width: 42px; text-align: right; }
+    .drop-overlay {
+      display: none; position: fixed; inset: 16px; border: 2px dashed rgba(104, 164, 255, 0.75);
+      border-radius: 16px; background: rgba(15, 18, 24, 0.78); backdrop-filter: blur(8px);
+      align-items: center; justify-content: center; flex-direction: column; gap: 8px;
+      font-size: 16px; font-weight: 600; color: #b7d4ff; z-index: 95; pointer-events: none;
+    }
+    .drop-overlay.show { display: flex; }
     #error-banner {
       display: none;
       position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
@@ -137,7 +153,7 @@
     </div>
 
     <div class="section">
-      <div class="label">Scene (9 Live Demos)</div>
+      <div class="label">Scene (11 Live Demos)</div>
       <div class="scene-grid">
         <button data-scene data-val="sphere3" class="active">3-Layer Sphere</button>
         <button data-scene data-val="trampoline">Cloth + Jelly</button>
@@ -148,7 +164,34 @@
         <button data-scene data-val="hammock2way">2-Way Rigid</button>
         <button data-scene data-val="torusknot">Torus-Knot SDF</button>
         <button data-scene data-val="tear">Tearable Silk</button>
+        <button data-scene data-val="rl_fold">RL Cloth Fold</button>
+        <button data-scene data-val="hair_rods">Hair / Rods</button>
+        <button id="btn-tune">Tune / Drop ▾</button>
       </div>
+    </div>
+
+    <div class="tune-panel" id="tune-panel">
+      <div class="label">Fabric PBR &amp; Live Physics</div>
+      <div class="btn-row">
+        <button data-fabric data-val="0" class="active">Silk</button>
+        <button data-fabric data-val="1">Linen</button>
+        <button data-fabric data-val="2">Denim</button>
+      </div>
+      <div class="slider-row">
+        <span>Wind</span>
+        <input type="range" id="sl-wind" min="0" max="8" step="0.2" value="0" />
+        <span class="slider-val" id="val-wind">0.0 m/s</span>
+      </div>
+      <div class="slider-row">
+        <span>Stiffness</span>
+        <input type="range" id="sl-stiff" min="0.4" max="2.5" step="0.1" value="1.0" />
+        <span class="slider-val" id="val-stiff">1.0×</span>
+      </div>
+      <div class="btn-row">
+        <button id="btn-drop-sdf">Load .glb/.obj (3D SDF)</button>
+        <button id="btn-drop-cloth">Load .glb/.obj (Cloth)</button>
+      </div>
+      <input type="file" id="file-mesh" accept=".glb,.obj" style="display:none" />
     </div>
 
     <div class="section">
@@ -186,10 +229,14 @@
     </div>
 
     <div class="hint">
-      Drag to orbit · <kbd>Shift</kbd>+drag for soft Gaussian pinch · <b>Drag Collider</b> grabs &amp; flings the sphere/ABD block.
+      Drag to orbit · <kbd>Shift</kbd>+drag for soft pinch · Drop any <b>.glb/.obj</b> onto canvas · <a href="./paper.html" style="color:var(--accent);text-decoration:none">Interactive Write-Up →</a>
     </div>
   </aside>
 
+  <div class="drop-overlay" id="drop-overlay">
+    <div>Drop .glb or .obj Mesh</div>
+    <div style="font-size:12px;color:#9aa3b2;font-weight:400">Auto-bakes 64³ 3D Voxel SDF on GPU (&lt;5 ms) and drapes live silk</div>
+  </div>
   <div id="error-banner"></div>
   <script type="module" src="./demo.js"></script>
 </body>

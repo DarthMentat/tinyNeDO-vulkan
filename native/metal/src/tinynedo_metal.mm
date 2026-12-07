@@ -45,6 +45,10 @@ struct alignas(16) MetalNedoUniforms {
     uint32_t num_verts, num_reduce_parts, num_clusters, _pad0;
 };
 
+struct alignas(16) MetalSuperParams {
+    uint32_t num_clusters, num_supers, _p0, _p1;
+};
+
 struct alignas(16) MetalDatParams {
     uint32_t num_verts, num_faces;
     float dt, gamma, safe_radius, sphere_r, floor_y;
@@ -98,6 +102,8 @@ struct TinyNedoMetalSolver {
     uint32_t num_edges = 0;
     uint32_t num_tets = 0;
     uint32_t num_clusters = 0;
+    uint32_t num_supers = 0;
+    bool is_v3 = false;
     uint32_t reduce_parts = 0;
     float rest_excl_r2 = 0.0064f;
     uint32_t active_capsules = 0;
@@ -106,17 +112,20 @@ struct TinyNedoMetalSolver {
     // Pipelines
     id<MTLComputePipelineState> pPrepare, pVertexGrad, pElasticGrad, pTetElastic;
     id<MTLComputePipelineState> pNedoReduce, pNedoEncode, pNedoRestrict, pNedoCoarse1;
+    id<MTLComputePipelineState> pSuperClear, pSuperRestrict, pSuperHop1, pSuperHop2, pSuperProlong;
     id<MTLComputePipelineState> pNedoCoarse2, pNedoProlong, pNedoUpdateScalar, pNedoUpdateMMA, pNedoFinish;
     id<MTLComputePipelineState> pDatInit, pDatApplyPred, pDatApply, pDatCommitScale, pFinishStep;
 
     // Buffers
-    id<MTLBuffer> simBuf, tetBuf, nedoBuf, datBuf, capBuf, pinTargetsBuf;
+    id<MTLBuffer> simBuf, tetBuf, nedoBuf, superBuf, datBuf, capBuf, pinTargetsBuf;
     id<MTLBuffer> weightsBuf, facesBuf, dmBuf, areaBuf, hingesBuf, hingeWBuf;
     id<MTLBuffer> tetsBuf, tetDmBuf, tetMatBuf;
     id<MTLBuffer> csrRowBuf, csrNbrBuf, clusterIdBuf, clusterInvBuf, coarseRowBuf, coarseNbrBuf;
+    id<MTLBuffer> superIdBuf, superInvBuf, superRowBuf, superNbrBuf;
     id<MTLBuffer> posCurrBuf, velCurrBuf, inertialBuf, candidateBuf, predDispBuf;
     id<MTLBuffer> gradBuf, rawGradBuf, lastGradBuf, lastUpdateBuf, logScaleBuf, updateOutBuf;
     id<MTLBuffer> reduceStatsBuf, h0Buf, vBuf, dirBuf, poolAccBuf, coarseAccBuf, coarseHBuf, coarseOutBuf;
+    id<MTLBuffer> superAccBuf, superHBuf, superOutBuf;
     id<MTLBuffer> fracU32Buf;
 };
 
@@ -188,6 +197,8 @@ TinyNedoMetalSolver* tinynedo_metal_create(
         s->num_edges = mesh->num_edges;
         s->num_tets = mesh->num_tets;
         s->num_clusters = mesh->num_clusters;
+        s->num_supers = mesh->num_supers;
+        s->is_v3 = (wbytes.size() == 13384u * 2u) && (mesh->num_supers > 0u) && (mesh->super_id != nullptr);
         s->reduce_parts = (mesh->num_verts + 63u) / 64u;
         s->rest_excl_r2 = mesh->rest_excl_r2 > 0.0f ? mesh->rest_excl_r2 : 0.0064f;
 
@@ -199,6 +210,11 @@ TinyNedoMetalSolver* tinynedo_metal_create(
         s->pNedoEncode = makePipe(dev, lib, "nedo_encode");
         s->pNedoRestrict = makePipe(dev, lib, "nedo_restrict");
         s->pNedoCoarse1 = makePipe(dev, lib, "nedo_coarse1");
+        s->pSuperClear = makePipe(dev, lib, "super_clear");
+        s->pSuperRestrict = makePipe(dev, lib, "super_restrict");
+        s->pSuperHop1 = makePipe(dev, lib, "super_hop1");
+        s->pSuperHop2 = makePipe(dev, lib, "super_hop2");
+        s->pSuperProlong = makePipe(dev, lib, "super_prolong");
         s->pNedoCoarse2 = makePipe(dev, lib, "nedo_coarse2");
         s->pNedoProlong = makePipe(dev, lib, "nedo_prolong");
         s->pNedoUpdateScalar = makePipe(dev, lib, "nedo_update_scalar");
@@ -261,6 +277,16 @@ TinyNedoMetalSolver* tinynedo_metal_create(
         s->coarseAccBuf = makeBuf(dev, nullptr, size_t(C) * 32 * 4);
         s->coarseHBuf = makeBuf(dev, nullptr, size_t(C) * 32 * 4);
         s->coarseOutBuf = makeBuf(dev, nullptr, size_t(C) * 32 * 4);
+        uint32_t S2 = s->is_v3 ? s->num_supers : 1u;
+        MetalSuperParams sp_init{C, s->num_supers, 0, 0};
+        s->superBuf = makeBuf(dev, &sp_init, sizeof(sp_init));
+        s->superIdBuf = makeBuf(dev, s->is_v3 ? mesh->super_id : nullptr, size_t(C) * 4);
+        s->superInvBuf = makeBuf(dev, s->is_v3 ? mesh->super_inv_size : nullptr, size_t(S2) * 4);
+        s->superRowBuf = makeBuf(dev, s->is_v3 ? mesh->super_row_ptr : nullptr, size_t(S2 + 1) * 4);
+        s->superNbrBuf = makeBuf(dev, s->is_v3 ? mesh->super_neighbors : nullptr, size_t(s->is_v3 && mesh->super_nnz ? mesh->super_nnz : 1) * 4);
+        s->superAccBuf = makeBuf(dev, nullptr, size_t(S2) * 32 * 4);
+        s->superHBuf = makeBuf(dev, nullptr, size_t(S2) * 32 * 4);
+        s->superOutBuf = makeBuf(dev, nullptr, size_t(S2) * 32 * 4);
         s->fracU32Buf = makeBuf(dev, nullptr, size_t(N) * 4);
         return s;
     }
@@ -331,6 +357,44 @@ static void encodeNedoForward(TinyNedoMetalSolver* s, id<MTLComputeCommandEncode
     [enc setBuffer:s->coarseAccBuf offset:0 atIndex:5];
     [enc setBuffer:s->coarseHBuf offset:0 atIndex:6];
     dispatch1D(enc, s->pNedoCoarse1, wgC);
+
+    // 2c-v3. Level-2 Ultra-Coarse Super-Cluster V-Cycle (when 26.8 KB v3 weights loaded)
+    if (s->is_v3) {
+        uint32_t wgS2 = (s->num_supers + 63u) / 64u;
+        uint32_t wgS2W = (s->num_supers * 32u + 63u) / 64u;
+        [enc setBuffer:s->superBuf offset:0 atIndex:0];
+        [enc setBuffer:s->superAccBuf offset:0 atIndex:1];
+        dispatch1D(enc, s->pSuperClear, wgS2W);
+
+        [enc setBuffer:s->superBuf offset:0 atIndex:0];
+        [enc setBuffer:s->superIdBuf offset:0 atIndex:1];
+        [enc setBuffer:s->coarseHBuf offset:0 atIndex:2];
+        [enc setBuffer:s->superAccBuf offset:0 atIndex:3];
+        dispatch1D(enc, s->pSuperRestrict, wgC);
+
+        [enc setBuffer:s->superBuf offset:0 atIndex:0];
+        [enc setBuffer:s->weightsBuf offset:0 atIndex:1];
+        [enc setBuffer:s->superInvBuf offset:0 atIndex:2];
+        [enc setBuffer:s->superRowBuf offset:0 atIndex:3];
+        [enc setBuffer:s->superNbrBuf offset:0 atIndex:4];
+        [enc setBuffer:s->superAccBuf offset:0 atIndex:5];
+        [enc setBuffer:s->superHBuf offset:0 atIndex:6];
+        dispatch1D(enc, s->pSuperHop1, wgS2);
+
+        [enc setBuffer:s->superBuf offset:0 atIndex:0];
+        [enc setBuffer:s->weightsBuf offset:0 atIndex:1];
+        [enc setBuffer:s->superRowBuf offset:0 atIndex:2];
+        [enc setBuffer:s->superNbrBuf offset:0 atIndex:3];
+        [enc setBuffer:s->superHBuf offset:0 atIndex:4];
+        [enc setBuffer:s->superOutBuf offset:0 atIndex:5];
+        dispatch1D(enc, s->pSuperHop2, wgS2);
+
+        [enc setBuffer:s->superBuf offset:0 atIndex:0];
+        [enc setBuffer:s->superIdBuf offset:0 atIndex:1];
+        [enc setBuffer:s->coarseHBuf offset:0 atIndex:2];
+        [enc setBuffer:s->superOutBuf offset:0 atIndex:3];
+        dispatch1D(enc, s->pSuperProlong, wgC);
+    }
 
     // 2d. Coarse 2
     [enc setBuffer:s->nedoBuf offset:0 atIndex:0];

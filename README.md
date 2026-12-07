@@ -2,14 +2,15 @@
 
 **60+ FPS neural physics optimizer** — a **26.8 KB** (`FP16` SRAM) **3-level multigrid V-cycle** variant (**Tiny-NeDO v3**) of [NeDO (Neural Deformable Optimizer)](https://zhoujingyu.com/nedo/) running 100% on-GPU across **WebGPU, Three.js, Apple Metal, NVIDIA CUDA (Tensor Cores + Batched Multi-Env RL), Unity, Godot 4, Unreal Engine 5, and unified Slang**.
 
-- **[Live 9-Scene WebGPU Demo → wrong-nebula.github.io/tinyNeDO](https://wrong-nebula.github.io/tinyNeDO/)** *(Chrome 113+, Edge, Safari 18+ · [UI-free showcase](https://wrong-nebula.github.io/tinyNeDO/?clean=1&showcase=1))*
+- **[Live 11-Scene WebGPU Demo → wrong-nebula.github.io/tinyNeDO](https://wrong-nebula.github.io/tinyNeDO/)** *(Chrome 113+, Edge, Safari 18+ · [UI-free showcase](https://wrong-nebula.github.io/tinyNeDO/?clean=1&showcase=1))*
+- **[Interactive Technical Write-Up → wrong-nebula.github.io/tinyNeDO/paper.html](https://wrong-nebula.github.io/tinyNeDO/paper.html)** *(live WebGPU ablation, benchmarks & BibTeX)*
 - **[Live Three.js WebGPU Demo → Cape, 7 Skinned Capsules & Wind](https://wrong-nebula.github.io/tinyNeDO/examples/three/)**
 
-Simulates multi-layer cloth (anisotropic warp/weft + wind/aerodynamics), heterogeneous volumetric Neo-Hookean soft bodies, **zero-readback two-way GPU rigid–deformable coupling**, **`64³` `rgba16float` 3D texture voxel SDFs**, **live cloth tearing & elastoplastic yield**, dynamic character capsules, and kinematic bone pins with lock-free **VT + EE Planar-DAT** contact safety.
+Simulates **autonomous PPO cloth folding**, **Cosserat elastic hair/rods**, multi-layer cloth (anisotropic Silk/Linen/Denim weaves + wind), volumetric Neo-Hookean soft bodies, **zero-readback two-way GPU rigid–deformable coupling**, **drop-in `.glb`/`.obj` GPU Mesh-to-SDF baking (`64³` `rgba16float`)**, **live cloth tearing & elastoplasticity**, **`1024²` PCF soft shadow maps**, and lock-free **VT + EE Planar-DAT** contact safety.
 
-![Tiny-NeDO v3 New Interactive Physics Scenes](assets/scenes_v3.png)
+![Autonomous PPO Cloth Folding & Cosserat Elastic Hair](assets/scenes_rl_hair.png)
 
-![tinyNeDO 6 Original Live WebGPU Scenes](assets/scenes_grid.png)
+![Tiny-NeDO v3 Interactive Physics Scenes](assets/scenes_v3.png)
 
 ---
 
@@ -21,18 +22,21 @@ Serve the repository with any static HTTP server (zero build step):
 git clone https://github.com/wrong-nebula/tinyNeDO.git
 cd tinyNeDO
 python3 -m http.server 8000
-# Main 9-scene sandbox: http://localhost:8000/
-# Three.js WebGPU demo: http://localhost:8000/examples/three/
+# Main 11-scene sandbox: http://localhost:8000/
+# Interactive write-up:  http://localhost:8000/paper.html
+# Three.js WebGPU demo:  http://localhost:8000/examples/three/
 ```
 
-URL flags: `?scene=hammock2way|torusknot|tear|...`, `?clean=1` (hide HUD), `?clean=1&showcase=1` (looping showcase), `?f32=1` (force FP32), `?nosubgroups=1` (disable WebGPU `subgroups`).
+URL flags: `?scene=rl_fold|hair_rods|hammock2way|torusknot|tear|...`, `?clean=1` (hide HUD), `?clean=1&showcase=1` (looping showcase), `?f32=1` (force FP32), `?nosubgroups=1` (disable WebGPU `subgroups`). Open **Tune / Drop ▾** in the HUD to switch **Silk / Linen / Denim**, tune live wind & stiffness, or **drag-and-drop any `.glb` / `.obj` mesh** to bake a `64³` 3D SDF collider (`shaders/mesh_to_sdf.wgsl`) or drape it as cloth on-GPU.
 
 ---
 
 ## Scenes & Three.js WebGPU Drop-In
 
-| Scene | Solver & Coupling | Mesh (Physics → 4× Subdiv) | Live FPS |
+| Scene | Solver & Coupling | Mesh (Physics → Subdiv / Ribbon) | Live FPS |
 | :--- | :--- | :--- | :---: |
+| [**RL Cloth Fold**](assets/scenes/scene_rl_fold.png) | Live PPO policy (`weights/ppo_fold_policy.json`) + twin robotic grippers | `625 v` → `4,608 tris` | **59.9 FPS** |
+| [**Hair / Rods**](assets/scenes/scene_hair_rods.png) | Cosserat elastic rods (`rod_grad.wgsl`) · 96 tapered strands + PCF shadows | `96 × 16 v` → `5,760 tris` | **59.9 FPS** |
 | [**2-Way Rigid**](assets/scenes/scene_hammock2way.png) | Zero-readback GPU 3rd-law reaction force + torque + quaternion box | `729 v` → `5,408 tris` | **59.9 FPS** |
 | [**Torus-Knot SDF**](assets/scenes/scene_torusknot.png) | `64³` `rgba16float` 3D texture voxel SDF · O(1) trilinear lookup | `735 v` → `5,120 tris` | **59.9 FPS** |
 | [**Tearable Silk**](assets/scenes/scene_tear.png) | Live per-face fracture + hinge severing + elastoplastic yield | `1,225 v` → `2,312 tris` | **59.9 FPS** |
@@ -65,6 +69,14 @@ Adding a Level-2 super-cluster hierarchy (`+2,112` weights → **`26.8 KB` FP16*
 | **`16×16` Cloth Folding** (`256 v/env`) | **`1,024`** | **`262,144`** | **`40.15 ms`** | **`25,507 env-steps/s`** |
 | **`24×24` Cloth Folding** (`576 v/env`) | `64` | `36,864` | `6.33 ms` | **`10,110 env-steps/s`** |
 | **`24×24` Cloth Folding** (`576 v/env`) | **`512`** | **`294,912`** | **`45.68 ms`** | **`11,209 env-steps/s`** |
+
+### Autonomous PPO Cloth Folding (`36.9 s`) & Differentiable Physics (`torch.autograd`)
+
+Training a 2-arm PPO folding policy directly on `BatchedTinyNedoEnv` (`B = 256` parallel deformable environments on 1× Tesla T4, [`native/cuda/train_ppo_fold.py`](native/cuda/train_ppo_fold.py)) runs **675,840 deformable env-steps in 36.9 s** (**`18,323` end-to-end training steps/s** including GAE & PPO updates), reducing fold corner error from **`41.31 cm → 3.74 cm`** (`92.7%` fold completion, [`native/cuda/ppo_fold_report.json`](native/cuda/ppo_fold_report.json)) and exporting directly to the live WebGPU `RL Cloth Fold` scene.
+
+Wrapping Tiny-NeDO v3 in an implicit-adjoint `torch.autograd.Function` ([`native/cuda/diff_tinynedo.py`](native/cuda/diff_tinynedo.py) — Jacobi-preconditioned matrix-free CG with curvature-guarded Hessian-vector products) recovers hidden fabric moduli (`κ* = 65.0 → 65.2`, `0.3%` error) and wind force (`4.8 → 4.47`) from equilibrium vertex observations down to **`0.36 mm` vertex RMSE** ([`native/cuda/diff_physics_report.json`](native/cuda/diff_physics_report.json)):
+
+![PPO Cloth Folding & Differentiable Physics Inverse Design](assets/benchmark_ppo_diff.png)
 
 ### Native Single-Mesh GPU Backends (Apple M1 Metal vs NVIDIA Tesla T4 CUDA)
 
@@ -104,14 +116,15 @@ All backends load the **same `26.8 KB` v3 (or `22.5 KB` v2) FP16 weight file** (
 
 | Target | Path | Highlights |
 | :--- | :--- | :--- |
-| **WebGPU Core (v3)** | [`engine.ts`](engine.ts) · [`mesh.js`](mesh.js) · [`shaders/`](shaders/) | 3-level V-cycle (`tiny_nedo_v3_super.wgsl`), 2-way GPU rigid (`rigid_couple.wgsl`), `64³` 3D SDF (`voxel_sdf.wgsl`), tearing/plasticity (`tear_plastic.wgsl`), VT+EE Planar-DAT, 32 capsules, bone pins, wind, anisotropy |
-| **Three.js WebGPU** | [`packages/three/`](packages/three/README.md) · [`examples/three/`](examples/three/index.html) | `TinyNedoThreeCloth.fromBufferGeometry`, TSL `StorageBufferAttribute` zero-readback blit |
-| **Apple Metal (`MSL`)** | [`native/metal/`](native/metal/README.md) | `<16 KB` `threadgroup` SRAM + Apple Silicon `simdgroup_half8x8 -> float8x8` MMA + C API |
-| **NVIDIA CUDA + RL** | [`native/cuda/`](native/cuda/README.md) | `16×16×16` FP16 Tensor Core `nvcuda::wmma` + CUDA Graphs + `BatchedTinyNedoEnv` (`B = 1..1024` RL envs) |
-| **Unified Slang** | [`shaders/slang/`](shaders/slang/build_shaders.sh) | Verified `slangc` build: all 8 kernels compile with 0 warnings to **SPIR-V, HLSL, MSL, WGSL, and CUDA** |
-| **Unity (UPM)** | [`integrations/unity/`](integrations/unity/README.md) | `TinyNedoCloth` MonoBehaviour, `GraphicsBuffer`, `CapsuleCollider[]`, HLSL ComputeShaders |
-| **Godot 4** | [`integrations/godot/`](integrations/godot/README.md) | `RenderingDevice` compute addon (`tiny_nedo_cloth.gd` + Vulkan/Metal/D3D12 GLSL 450) |
-| **Unreal Engine 5** | [`integrations/unreal/`](integrations/unreal/README.md) | `TinyNedo.uplugin`, `UTinyNedoComponent`, `FGlobalShader` + `FRDGBuilder`, USF compute |
+| **WebGPU Core (v3)** | [`engine.ts`](engine.ts) · [`mesh.js`](mesh.js) · [`mesh_io.js`](mesh_io.js) · [`shaders/`](shaders/) | 3-level V-cycle (`tiny_nedo_v3_super.wgsl`), GPU `.glb`/`.obj` Mesh-to-SDF (`mesh_to_sdf.wgsl`), Cosserat rods (`rod_grad.wgsl`), `1024²` PCF shadows + Silk/Linen/Denim, 2-way GPU rigid, tearing, Planar-DAT |
+| **Three.js WebGPU** | [`packages/three/`](packages/three/README.md) · [`examples/three/`](examples/three/index.html) | `@tinynedo/three` `0.3.0`: `TinyNedoThreeCloth.fromBufferGeometry`, TSL `StorageBufferAttribute` zero-readback blit |
+| **Apple Metal (`MSL`)** | [`native/metal/`](native/metal/README.md) | Full v3 3-level V-cycle + `<16 KB` `threadgroup` SRAM + `simdgroup_half8x8 -> float8x8` MMA + C API (0 warnings) |
+| **NVIDIA CUDA + RL + Diff** | [`native/cuda/`](native/cuda/README.md) · [`pyproject.toml`](native/cuda/pyproject.toml) | `16×16×16` FP16 Tensor Core `wmma` + CUDA Graphs + `BatchedTinyNedoEnv` (`B = 1..1024`), `train_ppo_fold.py`, `diff_tinynedo.py` |
+| **Unified Slang** | [`shaders/slang/`](shaders/slang/build_shaders.sh) | Verified `slangc` build: all 13 v3 kernels compile cleanly across **65/65 targets** (**SPIR-V, HLSL, MSL, WGSL, CUDA**) |
+| **Unity (UPM)** | [`integrations/unity/`](integrations/unity/README.md) | `TinyNedoCloth` MonoBehaviour, `GraphicsBuffer`, `CapsuleCollider[]`, v3 HLSL ComputeShaders (`TinyNedoV3Super.compute`) |
+| **Godot 4** | [`integrations/godot/`](integrations/godot/README.md) | `RenderingDevice` compute addon (`tiny_nedo_cloth.gd` + v3 Vulkan/Metal/D3D12 GLSL 450 `tiny_nedo_v3_super.glsl`) |
+| **Unreal Engine 5** | [`integrations/unreal/`](integrations/unreal/README.md) | `TinyNedo.uplugin`, `UTinyNedoComponent`, `FGlobalShader` + `FRDGBuilder`, v3 USF compute (`TinyNedoV3Super.usf`) |
+| **CI Validation** | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Automated JS ESM syntax, weight binary/manifest parity, markdown link, and PNG metadata hygiene checks |
 
 ---
 

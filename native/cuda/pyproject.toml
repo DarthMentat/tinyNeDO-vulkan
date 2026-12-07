@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=64", "wheel", "torch>=2.1", "ninja"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tinynedo-cuda"
+version = "0.3.0"
+description = "Tiny-NeDO v3: 26.8 KB 3-Level V-Cycle FP16 Tensor-Core (wmma) CUDA + Batched Multi-Env RL (B=1..1024) + Differentiable Physics"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]

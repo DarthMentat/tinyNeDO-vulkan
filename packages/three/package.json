@@ -1,7 +1,7 @@
 {
   "name": "@tinynedo/three",
-  "version": "0.2.0",
-  "description": "Drop-in 60 FPS WebGPU neural cloth & soft-body physics for Three.js WebGPURenderer (22.5 KB FP16 SRAM)",
+  "version": "0.3.0",
+  "description": "Drop-in 60 FPS WebGPU neural cloth & soft-body physics for Three.js WebGPURenderer (Tiny-NeDO v3 3-Level V-Cycle, 26.8 KB FP16 SRAM)",
   "type": "module",
   "main": "./src/index.js",
   "types": "./src/index.d.ts",

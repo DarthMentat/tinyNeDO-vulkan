@@ -47,6 +47,15 @@ constant uint OFF_S2_W   = 9028u;
 constant uint OFF_S2_B   = 9156u;
 constant uint OFF_WC1_W  = 9160u;
 constant uint OFF_WC2_W  = 10216u;
+constant uint OFF_WS1_W  = 11272u;
+constant uint OFF_WS2_W  = 12328u;
+
+struct SuperParams {
+    uint num_clusters;
+    uint num_supers;
+    uint _p0;
+    uint _p1;
+};
 
 struct SimParams {
     uint num_verts;
@@ -1109,4 +1118,105 @@ kernel void finish_step(
     float3 v_new = (next.xyz - prev.xyz) / dat.dt;
     pos_curr[i] = float4(next.xyz, prev.w);
     vel_curr[i] = float4(v_new, vel_curr[i].w);
+}
+
+// ============================================================================
+// Tiny-NeDO v3 — Level-2 Ultra-Coarse Super-Cluster V-Cycle Kernels (MSL)
+// Slots cleanly between `nedo_coarse1` and `nedo_coarse2` (+4.2 KB FP16).
+// ============================================================================
+kernel void super_clear(
+    constant SuperParams& sp [[buffer(0)]],
+    device atomic_int* super_acc [[buffer(1)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i < sp.num_supers * W) {
+        atomic_store_explicit(&super_acc[i], 0, memory_order_relaxed);
+    }
+}
+
+kernel void super_restrict(
+    constant SuperParams& sp [[buffer(0)]],
+    device const uint* super_id [[buffer(1)]],
+    device const float* coarse_h [[buffer(2)]],
+    device atomic_int* super_acc [[buffer(3)]],
+    uint c [[thread_position_in_grid]]
+) {
+    if (c >= sp.num_clusters) return;
+    uint cb = c * W;
+    uint sb = super_id[c] * W;
+    for (uint o = 0u; o < W; ++o) {
+        atomic_fetch_add_explicit(&super_acc[sb + o], int(rint(coarse_h[cb + o] * POOL_SCALE)), memory_order_relaxed);
+    }
+}
+
+kernel void super_hop1(
+    constant SuperParams& sp [[buffer(0)]],
+    device const half* weights [[buffer(1)]],
+    device const float* super_inv [[buffer(2)]],
+    device const uint* super_row [[buffer(3)]],
+    device const uint* super_nbr [[buffer(4)]],
+    device const atomic_int* super_acc [[buffer(5)]],
+    device float* super_h [[buffer(6)]],
+    uint s [[thread_position_in_grid]]
+) {
+    if (s >= sp.num_supers) return;
+    uint st = super_row[s], en = super_row[s + 1u];
+    float inv_d = 1.0f / float(max(en - st, 1u));
+    float sm[32];
+    for (uint o = 0u; o < W; ++o) sm[o] = 0.0f;
+    for (uint e = st; e < en; ++e) {
+        uint nb = super_nbr[e];
+        float sc = super_inv[nb] / POOL_SCALE;
+        uint nbb = nb * W;
+        for (uint o = 0u; o < W; ++o) {
+            sm[o] += float(atomic_load_explicit(&super_acc[nbb + o], memory_order_relaxed)) * sc;
+        }
+    }
+    for (uint o = 0u; o < W; ++o) sm[o] *= inv_d;
+    uint ob = s * W;
+    for (uint o = 0u; o < W; ++o) {
+        float acc = float(weights[OFF_WS1_W + 1024u + o]);
+        for (uint k = 0u; k < W; ++k) acc = fma(sm[k], float(weights[OFF_WS1_W + k * W + o]), acc);
+        super_h[ob + o] = silu(acc);
+    }
+}
+
+kernel void super_hop2(
+    constant SuperParams& sp [[buffer(0)]],
+    device const half* weights [[buffer(1)]],
+    device const uint* super_row [[buffer(2)]],
+    device const uint* super_nbr [[buffer(3)]],
+    device const float* super_h [[buffer(4)]],
+    device float* super_out [[buffer(5)]],
+    uint s [[thread_position_in_grid]]
+) {
+    if (s >= sp.num_supers) return;
+    uint st = super_row[s], en = super_row[s + 1u];
+    float inv_d = 1.0f / float(max(en - st, 1u));
+    float sm[32];
+    for (uint o = 0u; o < W; ++o) sm[o] = 0.0f;
+    for (uint e = st; e < en; ++e) {
+        uint nbb = super_nbr[e] * W;
+        for (uint o = 0u; o < W; ++o) sm[o] += super_h[nbb + o];
+    }
+    for (uint o = 0u; o < W; ++o) sm[o] *= inv_d;
+    uint ob = s * W;
+    for (uint o = 0u; o < W; ++o) {
+        float acc = float(weights[OFF_WS2_W + 1024u + o]);
+        for (uint k = 0u; k < W; ++k) acc = fma(sm[k], float(weights[OFF_WS2_W + k * W + o]), acc);
+        super_out[ob + o] = acc;
+    }
+}
+
+kernel void super_prolong(
+    constant SuperParams& sp [[buffer(0)]],
+    device const uint* super_id [[buffer(1)]],
+    device float* coarse_h [[buffer(2)]],
+    device const float* super_out [[buffer(3)]],
+    uint c [[thread_position_in_grid]]
+) {
+    if (c >= sp.num_clusters) return;
+    uint cb = c * W;
+    uint sb = super_id[c] * W;
+    for (uint o = 0u; o < W; ++o) coarse_h[cb + o] += super_out[sb + o];
 }

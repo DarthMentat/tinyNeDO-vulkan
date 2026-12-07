@@ -1,0 +1,59 @@
+name: tinyNeDO CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check JS ESM syntax
+        run: |
+          node --check mesh.js
+          node --check mesh_io.js
+          node --check engine.js
+          node --check demo.js
+          node --check packages/three/src/index.js
+
+      - name: Verify Weight Files & Manifests
+        run: |
+          python3 - <<'EOF'
+          import json
+          from pathlib import Path
+          assert Path("weights/tiny_nedo_v2_w32.f16.bin").stat().st_size == 11272 * 2
+          assert Path("weights/tiny_nedo_v2_w32.f32.bin").stat().st_size == 11272 * 4
+          assert Path("weights/tiny_nedo_v3_w32.f16.bin").stat().st_size == 13384 * 2
+          assert Path("weights/tiny_nedo_v3_w32.f32.bin").stat().st_size == 13384 * 4
+          m = json.loads(Path("weights/tiny_nedo_v3_w32.manifest.json").read_text())
+          assert m["total_elements"] == 13384
+          p = json.loads(Path("weights/ppo_fold_policy.json").read_text())
+          assert p["obs_dim"] == 18 and p["act_dim"] == 6
+          print("All weight binaries & manifests verified!")
+          EOF
+
+      - name: Verify Markdown Links & PNG Metadata Hygiene
+        run: |
+          python3 - <<'EOF'
+          import re, struct
+          from pathlib import Path
+          bad = {b"tEXt", b"iTXt", b"zTXt", b"eXIf", b"tIME", b"iCCP"}
+          for p in Path(".").rglob("*.png"):
+              raw = p.read_bytes()
+              pos = 8
+              while pos + 8 <= len(raw):
+                  clen = struct.unpack(">I", raw[pos:pos+4])[0]
+                  ctype = raw[pos+4:pos+8]
+                  assert ctype not in bad, f"Metadata chunk {ctype} in {p}"
+                  pos += 12 + clen
+          link_rx = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+          for md in Path(".").rglob("*.md"):
+              for m in link_rx.finditer(md.read_text(encoding="utf-8")):
+                  t = m.group(1).strip()
+                  if not t.startswith(("http://", "https://", "mailto:", "#")):
+                      assert (md.parent / t.split("#")[0]).resolve().exists(), f"Broken link {t} in {md}"
+          print("PNG hygiene & markdown links verified!")
+          EOF

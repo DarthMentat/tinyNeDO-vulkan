@@ -43,6 +43,13 @@ typedef struct TinyNedoMetalMeshDesc {
     const uint32_t* coarse_row_ptr; // [num_clusters + 1]
     const uint32_t* coarse_neighbors;
     uint32_t coarse_nnz;
+    // Optional Tiny-NeDO v3 Level-2 super-cluster hierarchy (zero-init for v2)
+    uint32_t num_supers;
+    const uint32_t* super_id;       // [num_clusters]
+    const float* super_inv_size;    // [num_supers]
+    const uint32_t* super_row_ptr;  // [num_supers + 1]
+    const uint32_t* super_neighbors;
+    uint32_t super_nnz;
 } TinyNedoMetalMeshDesc;
 
 typedef struct TinyNedoMetalStepParams {
