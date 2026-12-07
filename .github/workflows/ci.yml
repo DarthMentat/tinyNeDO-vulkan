@@ -18,6 +18,8 @@ jobs:
           node --check engine.js
           node --check demo.js
           node --check packages/three/src/index.js
+          node --check packages/three/dist/index.js
+          node --check packages/three/three-pr/examples/jsm/physics/TinyNedoPhysics.js
 
       - name: Verify Weight Files & Manifests
         run: |

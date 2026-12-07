@@ -1,19 +1,38 @@
 {
   "name": "@tinynedo/three",
   "version": "0.3.0",
-  "description": "Drop-in 60 FPS WebGPU neural cloth & soft-body physics for Three.js WebGPURenderer (Tiny-NeDO v3 3-Level V-Cycle, 26.8 KB FP16 SRAM)",
+  "description": "Self-contained 60 FPS WebGPU neural cloth & soft-body physics for Three.js WebGPURenderer (Tiny-NeDO v3 3-Level V-Cycle, 26.8 KB FP16 SRAM)",
   "type": "module",
-  "main": "./src/index.js",
-  "types": "./src/index.d.ts",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./src/index.d.ts",
-      "import": "./src/index.js"
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
     }
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node build.mjs",
+    "prepublishOnly": "node build.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wrong-nebula/tinyNeDO.git",
+    "directory": "packages/three"
+  },
+  "homepage": "https://wrong-nebula.github.io/tinyNeDO/",
   "keywords": [
     "threejs",
+    "three",
     "webgpu",
+    "tsl",
     "physics",
     "cloth",
     "soft-body",

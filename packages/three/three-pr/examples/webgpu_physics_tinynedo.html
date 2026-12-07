@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<title>three.js webgpu - neural cloth physics (Tiny-NeDO)</title>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
+		<style>
+			body {
+				margin: 0;
+				background: #0d1017;
+				color: #e2e8f0;
+				font-family: system-ui, -apple-system, sans-serif;
+				overflow: hidden;
+			}
+			#info {
+				position: absolute;
+				top: 12px;
+				width: 100%;
+				text-align: center;
+				z-index: 10;
+				font-size: 13px;
+				pointer-events: none;
+			}
+			#info a {
+				color: #93c5fd;
+				pointer-events: auto;
+				text-decoration: none;
+			}
+		</style>
+	</head>
+	<body>
+		<div id="info">
+			<a href="https://threejs.org" target="_blank" rel="noopener">three.js</a> webgpu - neural cloth physics
+			(<a href="https://github.com/wrong-nebula/tinyNeDO" target="_blank" rel="noopener">Tiny-NeDO v3</a> · 26.8 KB FP16 SRAM)
+		</div>
+
+		<script type="importmap">
+			{
+				"imports": {
+					"three": "https://cdn.jsdelivr.net/npm/three@0.174.0/build/three.webgpu.js",
+					"three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.174.0/build/three.webgpu.js",
+					"three/tsl": "https://cdn.jsdelivr.net/npm/three@0.174.0/build/three.tsl.js",
+					"three/addons/": "https://cdn.jsdelivr.net/npm/three@0.174.0/examples/jsm/"
+				}
+			}
+		</script>
+
+		<script type="module">
+
+			import * as THREE from 'three/webgpu';
+			import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+			import { GUI } from 'three/addons/libs/lil-gui.module.min.js';
+			import { TinyNedoPhysics } from './jsm/physics/TinyNedoPhysics.js';
+
+			let camera, scene, renderer, controls;
+			let physics, cloth, sphereMesh;
+			let simTime = 0;
+
+			const params = {
+				wind: 3.2,
+				fabric: 'Silk (1:1)',
+				sphereSpeed: 1.4,
+				paused: false
+			};
+
+			const FABRICS = {
+				'Silk (1:1)': [ 1.0, 1.0 ],
+				'Twill (3:1)': [ 3.0, 1.0 ],
+				'Denim (4:3)': [ 4.2, 3.0 ]
+			};
+
+			init();
+
+			async function init() {
+
+				camera = new THREE.PerspectiveCamera( 42, window.innerWidth / window.innerHeight, 0.05, 50 );
+				camera.position.set( 1.95, 1.38, 2.15 );
+
+				scene = new THREE.Scene();
+				scene.background = new THREE.Color( 0x0d1017 );
+				scene.fog = new THREE.FogExp2( 0x0d1017, 0.12 );
+
+				const hemiLight = new THREE.HemisphereLight( 0xdbeafe, 0x1e2436, 0.95 );
+				scene.add( hemiLight );
+
+				const dirLight = new THREE.DirectionalLight( 0xfff4e6, 2.4 );
+				dirLight.position.set( 2.8, 4.2, 2.4 );
+				dirLight.castShadow = true;
+				dirLight.shadow.mapSize.set( 1024, 1024 );
+				scene.add( dirLight );
+
+				const rimLight = new THREE.DirectionalLight( 0x93c5fd, 1.35 );
+				rimLight.position.set( - 2.6, 2.2, - 2.2 );
+				scene.add( rimLight );
+
+				const floor = new THREE.Mesh(
+					new THREE.CircleGeometry( 6, 64 ),
+					new THREE.MeshStandardMaterial( { color: 0x141923, roughness: 0.78, metalness: 0.12 } )
+				);
+				floor.rotation.x = - Math.PI / 2;
+				floor.receiveShadow = true;
+				scene.add( floor );
+
+				const grid = new THREE.GridHelper( 6, 24, 0x2d3a54, 0x1b2334 );
+				grid.position.y = 0.002;
+				scene.add( grid );
+
+				// Hanging 33x33 silk sheet (1,089 verts -> 2,048 triangles)
+				const clothGeo = new THREE.PlaneGeometry( 1.35, 1.15, 32, 32 );
+				const clothMat = new THREE.MeshStandardNodeMaterial( {
+					color: 0xe11d48,
+					roughness: 0.42,
+					metalness: 0.05,
+					side: THREE.DoubleSide
+				} );
+				const clothMesh = new THREE.Mesh( clothGeo, clothMat );
+				clothMesh.position.set( 0, 1.18, 0 );
+				clothMesh.castShadow = true;
+				clothMesh.receiveShadow = true;
+				scene.add( clothMesh );
+
+				// Top rod visual
+				const rod = new THREE.Mesh(
+					new THREE.CylinderGeometry( 0.018, 0.018, 1.5, 16 ),
+					new THREE.MeshStandardMaterial( { color: 0x94a3b8, roughness: 0.28, metalness: 0.85 } )
+				);
+				rod.rotation.z = Math.PI / 2;
+				rod.position.set( 0, 1.755, 0 );
+				scene.add( rod );
+
+				// Sweeping metallic sphere collider
+				sphereMesh = new THREE.Mesh(
+					new THREE.SphereGeometry( 0.23, 32, 24 ),
+					new THREE.MeshStandardMaterial( { color: 0x94a3b8, roughness: 0.22, metalness: 0.86 } )
+				);
+				sphereMesh.position.set( 0, 0.92, 0.55 );
+				sphereMesh.castShadow = true;
+				scene.add( sphereMesh );
+
+				renderer = new THREE.WebGPURenderer( { antialias: true } );
+				renderer.setPixelRatio( Math.min( window.devicePixelRatio, 2 ) );
+				renderer.setSize( window.innerWidth, window.innerHeight );
+				renderer.shadowMap.enabled = true;
+				renderer.toneMapping = THREE.ACESFilmicToneMapping;
+				renderer.toneMappingExposure = 1.12;
+				document.body.appendChild( renderer.domElement );
+				await renderer.init();
+
+				controls = new OrbitControls( camera, renderer.domElement );
+				controls.target.set( 0, 0.98, 0 );
+				controls.enableDamping = true;
+				controls.update();
+
+				// In upstream Three.js, omit `moduleUrl` so `TinyNedoPhysics` loads `@tinynedo/three` from CDN.
+				const localBundle = ( location.hostname === '127.0.0.1' || location.hostname === 'localhost' )
+					? new URL( '../../dist/index.js', import.meta.url ).href
+					: undefined;
+
+				physics = await TinyNedoPhysics( renderer, localBundle ? { moduleUrl: localBundle } : {} );
+				cloth = await physics.addCloth( clothMesh, {
+					pinTop: true,
+					density: 0.24,
+					kb: 1.2e-4,
+					mu: 28.0,
+					ka: 28.0,
+					iterations: 6,
+					substeps: 2,
+					wind: [ 0.4, 0.1, - params.wind ],
+					windDrag: 0.26,
+					windLift: 0.15
+				} );
+				physics.addCollider( sphereMesh );
+
+				const gui = new GUI();
+				gui.add( params, 'wind', 0, 8, 0.2 ).name( 'Wind (m/s)' );
+				gui.add( params, 'fabric', Object.keys( FABRICS ) ).name( 'Weave' ).onChange( ( k ) => {
+
+					const [ warp, weft ] = FABRICS[ k ];
+					cloth.setAnisotropy( warp, weft );
+
+				} );
+				gui.add( params, 'sphereSpeed', 0, 3, 0.1 ).name( 'Sphere Speed' );
+				gui.add( params, 'paused' ).name( 'Pause' );
+
+				window.addEventListener( 'resize', onWindowResize );
+				window.__threePrDemoReady = {
+					isV3: cloth.solver.isV3,
+					hasF16: cloth.solver.hasF16,
+					hasSubgroups: cloth.solver.hasSubgroups,
+					numVerts: cloth.solver.numVerts,
+					numClusters: cloth.solver.numClusters,
+					numSupers: cloth.solver.numSupers
+				};
+
+				renderer.setAnimationLoop( animate );
+
+			}
+
+			function onWindowResize() {
+
+				camera.aspect = window.innerWidth / window.innerHeight;
+				camera.updateProjectionMatrix();
+				renderer.setSize( window.innerWidth, window.innerHeight );
+
+			}
+
+			function animate() {
+
+				if ( ! params.paused ) {
+
+					simTime += 1 / 60;
+					const s = simTime * params.sphereSpeed;
+					sphereMesh.position.set(
+						0.28 * Math.sin( s * 0.7 ),
+						0.92 + 0.12 * Math.sin( s * 1.3 ),
+						0.52 * Math.cos( s )
+					);
+					const gust = params.wind * ( 0.8 + 0.25 * Math.sin( simTime * 2.1 ) );
+					physics.setWind( 0.35 * Math.sin( simTime * 0.9 ), 0.08, - gust, 0.26, 0.15 );
+					physics.step( 1 / 60 );
+
+				}
+
+				controls.update();
+				renderer.render( scene, camera );
+
+			}
+
+		</script>
+	</body>
+</html>

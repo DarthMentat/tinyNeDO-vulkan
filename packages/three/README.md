@@ -1,31 +1,65 @@
 # `@tinynedo/three`
 
-Drop-in 60 FPS WebGPU neural cloth & soft-body physics for **Three.js `WebGPURenderer`** (`three >= 0.170`).
+Self-contained **60 FPS WebGPU neural cloth & soft-body physics** for Three.js `WebGPURenderer` + TSL (`StorageBufferAttribute`), powered by **Tiny-NeDO v3** (3-level multigrid V-cycle, **26.8 KB FP16** on-chip SRAM weights).
 
-## Usage
+- **Zero external fetches by default:** `dist/index.js` (~65.8 KB packed tarball) embeds all 8 WGSL compute kernels (`shader-f16` + `subgroups` + `f32` fallback + Level-2 super-cluster + Planar-DAT) and the 26.8 KB v3 FP16 weight table.
+- **Zero CPU–GPU readbacks:** Deformed positions and smooth GPU normals copy GPU-to-GPU straight into Three.js `StorageBufferAttribute` buffers for full PBR shadows and lighting.
+- **Live Three.js WebGPU Demo:** https://wrong-nebula.github.io/tinyNeDO/examples/three/
+
+## Quick Start (`TinyNedoPhysics` — High-Level API)
 
 ```js
 import * as THREE from "three/webgpu";
 import * as TSL from "three/tsl";
-import { TinyNedoThreeCloth } from "@tinynedo/three";
+import { TinyNedoPhysics } from "@tinynedo/three";
 
+const renderer = new THREE.WebGPURenderer({ antialias: true });
 await renderer.init();
 
-const mat = new THREE.MeshPhysicalNodeMaterial({ color: 0xb91c1c, side: THREE.DoubleSide });
-const cloth = await TinyNedoThreeCloth.fromBufferGeometry(renderer, THREE, TSL, geometry, {
-  baseUrl: "https://wrong-nebula.github.io/tinyNeDO",
-  pinMask: (x, y) => y > 1.38,
-  material: mat,
+const clothMesh = new THREE.Mesh(
+  new THREE.PlaneGeometry(1.35, 1.15, 32, 32),
+  new THREE.MeshStandardNodeMaterial({ color: 0xe11d48, side: THREE.DoubleSide })
+);
+clothMesh.position.set(0, 1.2, 0);
+scene.add(clothMesh);
+
+const physics = await TinyNedoPhysics(renderer, THREE, TSL);
+await physics.addCloth(clothMesh, { pinTop: true, wind: [0, 0, -3.2] });
+physics.addCollider(sphereMesh);
+
+renderer.setAnimationLoop(() => {
+  physics.step(1 / 60);
+  renderer.render(scene, camera);
 });
-
-cloth.attachVerticesToObject(shoulderPinIndices, characterTorsoBone, THREE);
-cloth.setWind(1.2, 0.1, -4.5, 0.25, 0.12);
-cloth.setAnisotropy(3.0, 1.0);
-
-// In animation loop (zero CPU-GPU readbacks):
-cloth.setCapsules(limbCapsules);
-cloth.step(renderer, 1 / 60, THREE);
-renderer.render(scene, camera);
 ```
 
-See the live zero-build demo in [examples/three/index.html](../../examples/three/index.html).
+## Low-Level API (`TinyNedoThreeCloth`)
+
+For skinned character bone pins, multi-capsule rigs, or custom weights (`opts.baseUrl`):
+
+```js
+import { TinyNedoThreeCloth } from "@tinynedo/three";
+
+const cloth = await TinyNedoThreeCloth.fromBufferGeometry(renderer, THREE, TSL, geometry, {
+  pinMask: (_x, y) => y > 1.4,
+  material: capeMat,
+});
+cloth.attachVerticesToObject(topRowIndices, torsoBone, THREE);
+cloth.setWind(0.4, 0.1, -3.6, 0.25, 0.15);
+cloth.setAnisotropy(3.0, 1.0); // Twill weave
+cloth.setCapsules(capsules);
+cloth.step(renderer, 1 / 60, THREE);
+```
+
+## Build & Publish to npm
+
+```bash
+cd packages/three
+npm run build            # rebuilds dist/index.js (self-contained) + LICENSE
+npm pack --dry-run       # inspect 65.8 KB tarball
+npm publish --access public
+```
+
+## Upstream Three.js Addon PR Kit
+
+See [`three-pr/`](three-pr/THREE_DISCUSSION_PROPOSAL.md) for the MIT-licensed `examples/jsm/physics/TinyNedoPhysics.js` wrapper, `examples/webgpu_physics_tinynedo.html` example, and GitHub Discussion proposal modeled after Three.js's `RapierPhysics.js` and `JoltPhysics.js`.
