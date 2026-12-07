@@ -1,5 +1,5 @@
 /**
- * @tinynedo/three v0.3.0 — Self-Contained 60 FPS WebGPU Neural Physics for Three.js
+ * tinynedo-three v0.3.0 — Self-Contained 60 FPS WebGPU Neural Physics for Three.js
  * Tiny-NeDO v3 (3-Level Multigrid V-Cycle · 26.8 KB FP16 SRAM · Zero External Fetches)
  * License: Apache-2.0 (https://github.com/wrong-nebula/tinyNeDO)
  */
@@ -1212,7 +1212,7 @@ class TinyNedoWebGPUSolver {
 
 // === Three.js WebGPURenderer + TSL Adapter ===
 /**
- * @tinynedo/three — Drop-in 60 FPS WebGPU Neural Cloth & Soft-Body Physics
+ * tinynedo-three — Drop-in 60 FPS WebGPU Neural Cloth & Soft-Body Physics
  * =========================================================================
  * Self-contained Three.js `WebGPURenderer` + TSL `StorageBufferAttribute`
  * adapter powered by Tiny-NeDO v3 (3-Level Multigrid V-Cycle, 26.8 KB FP16):

@@ -50,7 +50,7 @@ URL flags: `?scene=rl_fold|hair_rods|hammock2way|torusknot|tear|...`, `?clean=1`
 
 ![tinyNeDO Three.js WebGPU Cape & Capsules](assets/demo_threejs.png)
 
-Attach any indexed `THREE.BufferGeometry` in ~10 lines via [`@tinynedo/three`](packages/three/README.md) (uses [`mesh.js`](mesh.js) automatic tangent `Dm^-1`, hinges, CSR, and 2-level V-cycle clustering + zero-readback GPU-to-GPU blit into TSL `StorageBufferAttribute`).
+Attach any indexed `THREE.BufferGeometry` in ~10 lines via [`tinynedo-three`](packages/three/README.md) (uses [`mesh.js`](mesh.js) automatic tangent `Dm^-1`, hinges, CSR, and 2-level V-cycle clustering + zero-readback GPU-to-GPU blit into TSL `StorageBufferAttribute`).
 
 ---
 
@@ -117,7 +117,7 @@ All backends load the **same `26.8 KB` v3 (or `22.5 KB` v2) FP16 weight file** (
 | Target | Path | Highlights |
 | :--- | :--- | :--- |
 | **WebGPU Core (v3)** | [`engine.ts`](engine.ts) · [`mesh.js`](mesh.js) · [`mesh_io.js`](mesh_io.js) · [`shaders/`](shaders/) | 3-level V-cycle (`tiny_nedo_v3_super.wgsl`), GPU `.glb`/`.obj` Mesh-to-SDF (`mesh_to_sdf.wgsl`), Cosserat rods (`rod_grad.wgsl`), `1024²` PCF shadows + Silk/Linen/Denim, 2-way GPU rigid, tearing, Planar-DAT |
-| **Three.js WebGPU** | [`packages/three/`](packages/three/README.md) · [`examples/three/`](examples/three/index.html) | `@tinynedo/three` `0.3.0`: `TinyNedoThreeCloth.fromBufferGeometry`, TSL `StorageBufferAttribute` zero-readback blit |
+| **Three.js WebGPU** | [`packages/three/`](packages/three/README.md) · [`examples/three/`](examples/three/index.html) | `tinynedo-three` `0.3.0`: `TinyNedoThreeCloth.fromBufferGeometry`, TSL `StorageBufferAttribute` zero-readback blit |
 | **Apple Metal (`MSL`)** | [`native/metal/`](native/metal/README.md) | Full v3 3-level V-cycle + `<16 KB` `threadgroup` SRAM + `simdgroup_half8x8 -> float8x8` MMA + C API (0 warnings) |
 | **NVIDIA CUDA + RL + Diff** | [`native/cuda/`](native/cuda/README.md) · [`pyproject.toml`](native/cuda/pyproject.toml) | `16×16×16` FP16 Tensor Core `wmma` + CUDA Graphs + `BatchedTinyNedoEnv` (`B = 1..1024`), `train_ppo_fold.py`, `diff_tinynedo.py` |
 | **Unified Slang** | [`shaders/slang/`](shaders/slang/build_shaders.sh) | Verified `slangc` build: all 13 v3 kernels compile cleanly across **65/65 targets** (**SPIR-V, HLSL, MSL, WGSL, CUDA**) |

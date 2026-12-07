@@ -1,5 +1,5 @@
 /**
- * @tinynedo/three — Drop-in 60 FPS WebGPU Neural Cloth & Soft-Body Physics
+ * tinynedo-three — Drop-in 60 FPS WebGPU Neural Cloth & Soft-Body Physics
  * =========================================================================
  * Self-contained Three.js `WebGPURenderer` + TSL `StorageBufferAttribute`
  * adapter powered by Tiny-NeDO v3 (3-Level Multigrid V-Cycle, 26.8 KB FP16):

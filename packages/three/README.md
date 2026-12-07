@@ -1,4 +1,4 @@
-# `@tinynedo/three`
+# `tinynedo-three`
 
 Self-contained **60 FPS WebGPU neural cloth & soft-body physics** for Three.js `WebGPURenderer` + TSL (`StorageBufferAttribute`), powered by **Tiny-NeDO v3** (3-level multigrid V-cycle, **26.8 KB FP16** on-chip SRAM weights).
 
@@ -11,7 +11,7 @@ Self-contained **60 FPS WebGPU neural cloth & soft-body physics** for Three.js `
 ```js
 import * as THREE from "three/webgpu";
 import * as TSL from "three/tsl";
-import { TinyNedoPhysics } from "@tinynedo/three";
+import { TinyNedoPhysics } from "tinynedo-three";
 
 const renderer = new THREE.WebGPURenderer({ antialias: true });
 await renderer.init();
@@ -38,7 +38,7 @@ renderer.setAnimationLoop(() => {
 For skinned character bone pins, multi-capsule rigs, or custom weights (`opts.baseUrl`):
 
 ```js
-import { TinyNedoThreeCloth } from "@tinynedo/three";
+import { TinyNedoThreeCloth } from "tinynedo-three";
 
 const cloth = await TinyNedoThreeCloth.fromBufferGeometry(renderer, THREE, TSL, geometry, {
   pinMask: (_x, y) => y > 1.4,

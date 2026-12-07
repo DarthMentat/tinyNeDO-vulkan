@@ -1,5 +1,5 @@
 {
-  "name": "@tinynedo/three",
+  "name": "tinynedo-three",
   "version": "0.3.0",
   "description": "Self-contained 60 FPS WebGPU neural cloth & soft-body physics for Three.js WebGPURenderer (Tiny-NeDO v3 3-Level V-Cycle, 26.8 KB FP16 SRAM)",
   "type": "module",
@@ -24,7 +24,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/wrong-nebula/tinyNeDO.git",
+    "url": "git+https://github.com/wrong-nebula/tinyNeDO.git",
     "directory": "packages/three"
   },
   "homepage": "https://wrong-nebula.github.io/tinyNeDO/",

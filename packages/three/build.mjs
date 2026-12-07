@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency build script for `@tinynedo/three`.
+ * Zero-dependency build script for `tinynedo-three`.
  *
  * Generates:
  *   1. `src/embedded_assets.js` — embedded Tiny-NeDO v3 26.8 KB FP16 weights + 8 WGSL compute shaders
@@ -94,7 +94,7 @@ const engineSrc = fs.readFileSync(path.join(repoRoot, "engine.js"), "utf8");
 const entrySrc = fs.readFileSync(path.join(__dirname, "src/index.js"), "utf8");
 
 const bundle = `/**
- * @tinynedo/three v0.3.0 — Self-Contained 60 FPS WebGPU Neural Physics for Three.js
+ * tinynedo-three v0.3.0 — Self-Contained 60 FPS WebGPU Neural Physics for Three.js
  * Tiny-NeDO v3 (3-Level Multigrid V-Cycle · 26.8 KB FP16 SRAM · Zero External Fetches)
  * License: Apache-2.0 (https://github.com/wrong-nebula/tinyNeDO)
  */

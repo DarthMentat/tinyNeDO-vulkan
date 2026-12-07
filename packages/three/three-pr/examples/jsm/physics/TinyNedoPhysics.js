@@ -1,6 +1,6 @@
 /**
  * @license MIT
- * Thin Three.js WebGPU physics addon wrapper for `@tinynedo/three`
+ * Thin Three.js WebGPU physics addon wrapper for `tinynedo-three`
  * (Tiny-NeDO v3 — 26.8 KB FP16 3-level multigrid neural cloth & soft-body solver).
  *
  * Mirrors the external CDN dynamic-import pattern of `RapierPhysics.js` and `JoltPhysics.js`
@@ -10,7 +10,7 @@
 import * as THREE from 'three/webgpu';
 import * as TSL from 'three/tsl';
 
-const TINYNEDO_PATH = 'https://cdn.jsdelivr.net/npm/@tinynedo/three@0.3.0/dist/index.js';
+const TINYNEDO_PATH = 'https://cdn.jsdelivr.net/npm/tinynedo-three@0.3.0/dist/index.js';
 
 let cachedModule = null;
 
@@ -31,7 +31,7 @@ async function loadTinyNedo( moduleUrl = TINYNEDO_PATH ) {
  *
  * @param {THREE.WebGPURenderer} renderer - An initialized Three.js WebGPURenderer (`await renderer.init()`).
  * @param {Object} [options]
- * @param {string} [options.moduleUrl] - Optional custom CDN/local URL for `@tinynedo/three`.
+ * @param {string} [options.moduleUrl] - Optional custom CDN/local URL for `tinynedo-three`.
  * @param {boolean} [options.preferF16=true] - Use `shader-f16` on-chip SRAM kernels when supported.
  * @param {boolean} [options.preferSubgroups=true] - Use WebGPU `subgroups` reductions when supported.
  * @returns {Promise<{addCloth: Function, addCollider: Function, setWind: Function, step: Function, dispose: Function}>}

@@ -151,7 +151,7 @@
 				controls.enableDamping = true;
 				controls.update();
 
-				// In upstream Three.js, omit `moduleUrl` so `TinyNedoPhysics` loads `@tinynedo/three` from CDN.
+				// In upstream Three.js, omit `moduleUrl` so `TinyNedoPhysics` loads `tinynedo-three` from CDN.
 				const localBundle = ( location.hostname === '127.0.0.1' || location.hostname === 'localhost' )
 					? new URL( '../../dist/index.js', import.meta.url ).href
 					: undefined;
