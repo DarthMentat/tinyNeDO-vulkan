@@ -489,6 +489,7 @@ fn hash_insert_faces(@builtin(global_invocation_id) gid: vec3<u32>) {
     let f_id = gid.x;
     if (f_id >= sim.num_faces) { return; }
     let f = faces[f_id];
+    if (f.w != 0u) { return; }
     let center = (candidate[f.x].xyz + candidate[f.y].xyz + candidate[f.z].xyz) * (1.0 / 3.0);
     let cell_size = max(sim.query_radius * 2.5, 0.06);
     let c = vec3<i32>(floor(center / cell_size));

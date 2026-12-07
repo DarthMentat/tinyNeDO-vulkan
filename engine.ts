@@ -36,6 +36,11 @@ export interface TinyNedoMeshData {
   clusterInvSize: Float32Array;   // [C] 1 / cluster_size
   coarseRowPtr: Uint32Array;      // [C + 1] coarse cluster CSR
   coarseNeighbors: Uint32Array;   // [c_nnz]
+  numSupers?: number;             // Optional Level-2 super-clusters (Tiny-NeDO v3)
+  superId?: Uint32Array;          // [C] -> super cluster index in [0, S2)
+  superInvSize?: Float32Array;    // [S2] 1 / super_cluster_size
+  superRowPtr?: Uint32Array;      // [S2 + 1] super CSR
+  superNeighbors?: Uint32Array;   // [s_nnz]
 }
 
 export interface TinyNedoStepOptions {
@@ -74,6 +79,7 @@ export interface TinyNedoStepOptions {
   capsules?: TinyNedoCapsule[];
 }
 
+const EXPECTED_V3_WEIGHTS = 13384;
 const EXPECTED_V2_WEIGHTS = 11272;
 const HASH_TABLE_SIZE = 16384;
 const MAX_VT_PAIRS = 65536;
@@ -85,12 +91,14 @@ export class TinyNedoWebGPUSolver {
   readonly device: GPUDevice;
   readonly hasF16: boolean;
   readonly hasSubgroups: boolean;
+  readonly isV3: boolean;
   readonly numVerts: number;
   readonly numFaces: number;
   readonly numHinges: number;
   readonly numEdges: number;
   readonly numTets: number;
   readonly numClusters: number;
+  readonly numSupers: number;
   readonly reduceParts: number;
   readonly restExclR2: number;
 
@@ -136,6 +144,11 @@ export class TinyNedoWebGPUSolver {
   private pNedoProlong: GPUComputePipeline;
   private pNedoUpdate: GPUComputePipeline;
   private pNedoFinish: GPUComputePipeline;
+  private pSuperClear?: GPUComputePipeline;
+  private pSuperRestrict?: GPUComputePipeline;
+  private pSuperHop1?: GPUComputePipeline;
+  private pSuperHop2?: GPUComputePipeline;
+  private pSuperProlong?: GPUComputePipeline;
   private pDatInit: GPUComputePipeline;
   private pDatVtTrunc: GPUComputePipeline;
   private pDatEeTrunc: GPUComputePipeline;
@@ -150,7 +163,7 @@ export class TinyNedoWebGPUSolver {
     device: GPUDevice,
     mesh: TinyNedoMeshData,
     weightBytes: ArrayBuffer,
-    shaders: { physics: string; tet: string; nedo: string; dat: string },
+    shaders: { physics: string; tet: string; nedo: string; dat: string; superV3?: string },
     opts: { hasF16?: boolean; hasSubgroups?: boolean } = {}
   ) {
     this.device = device;
@@ -158,11 +171,15 @@ export class TinyNedoWebGPUSolver {
     this.hasSubgroups = Boolean(opts.hasSubgroups);
 
     const bytesPerWeight = this.hasF16 ? 2 : 4;
-    if (weightBytes.byteLength !== EXPECTED_V2_WEIGHTS * bytesPerWeight) {
+    const isV3Bytes = weightBytes.byteLength === EXPECTED_V3_WEIGHTS * bytesPerWeight;
+    const isV2Bytes = weightBytes.byteLength === EXPECTED_V2_WEIGHTS * bytesPerWeight;
+    if (!isV3Bytes && !isV2Bytes) {
       throw new Error(
-        `TinyNedoWebGPUSolver: expected ${EXPECTED_V2_WEIGHTS * bytesPerWeight} weight bytes, got ${weightBytes.byteLength}`
+        `TinyNedoWebGPUSolver: expected ${EXPECTED_V3_WEIGHTS * bytesPerWeight} (v3) or ${EXPECTED_V2_WEIGHTS * bytesPerWeight} (v2) weight bytes, got ${weightBytes.byteLength}`
       );
     }
+    this.isV3 = isV3Bytes && Boolean(shaders.superV3) && Boolean(mesh.superId && mesh.superInvSize && mesh.superRowPtr && mesh.superNeighbors);
+    this.numSupers = this.isV3 && mesh.superInvSize ? mesh.superInvSize.length : 0;
 
     const N = mesh.positions.length / 4;
     const F = mesh.faces.length / 4;
@@ -249,6 +266,25 @@ export class TinyNedoWebGPUSolver {
     const coarseOutBuf = mkBuf(C * 32 * 4, S);
     const fracU32Buf = mkBuf(N * 4, S);
 
+    let superUniformBuf: GPUBuffer | null = null;
+    let superIdBuf: GPUBuffer | null = null;
+    let superInvBuf: GPUBuffer | null = null;
+    let superRowBuf: GPUBuffer | null = null;
+    let superNbrBuf: GPUBuffer | null = null;
+    let superAccBuf: GPUBuffer | null = null;
+    let superHBuf: GPUBuffer | null = null;
+    let superOutBuf: GPUBuffer | null = null;
+    if (this.isV3 && mesh.superId && mesh.superInvSize && mesh.superRowPtr && mesh.superNeighbors) {
+      superUniformBuf = mkBuf(new Uint32Array([C, this.numSupers, this.hasF16 ? 1 : 0, 0]), U);
+      superIdBuf = mkBuf(mesh.superId, S);
+      superInvBuf = mkBuf(mesh.superInvSize, S);
+      superRowBuf = mkBuf(mesh.superRowPtr, S);
+      superNbrBuf = mkBuf(mesh.superNeighbors, S);
+      superAccBuf = mkBuf(Math.max(this.numSupers, 1) * 32 * 4, S);
+      superHBuf = mkBuf(Math.max(this.numSupers, 1) * 32 * 4, S);
+      superOutBuf = mkBuf(Math.max(this.numSupers, 1) * 32 * 4, S);
+    }
+
     const hashHeadBuf = mkBuf(HASH_TABLE_SIZE * 4, S);
     const primNextBuf = mkBuf(Math.max(F, E, 1) * 4, S);
     const vtPairsBuf = mkBuf(MAX_VT_PAIRS * 8, S);
@@ -304,6 +340,15 @@ export class TinyNedoWebGPUSolver {
     this.pNedoProlong = cp(mNedo, "nedo_prolong");
     this.pNedoUpdate = cp(mNedo, "nedo_update");
     this.pNedoFinish = cp(mNedo, "nedo_finish");
+
+    if (this.isV3 && shaders.superV3) {
+      const mSuper = device.createShaderModule({ code: shaders.superV3 });
+      this.pSuperClear = cp(mSuper, "super_clear");
+      this.pSuperRestrict = cp(mSuper, "super_restrict");
+      this.pSuperHop1 = cp(mSuper, "super_hop1");
+      this.pSuperHop2 = cp(mSuper, "super_hop2");
+      this.pSuperProlong = cp(mSuper, "super_prolong");
+    }
 
     this.pDatInit = cp(mDat, "dat_init");
     this.pDatVtTrunc = cp(mDat, "dat_vt_truncate");
@@ -457,6 +502,32 @@ export class TinyNedoWebGPUSolver {
         bgAuto(this.pFinishStep, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.candidateBuf]]),
       ],
     };
+
+    if (
+      this.isV3 && this.pSuperClear && this.pSuperRestrict && this.pSuperHop1 && this.pSuperHop2 && this.pSuperProlong &&
+      superUniformBuf && superIdBuf && superInvBuf && superRowBuf && superNbrBuf && superAccBuf && superHBuf && superOutBuf
+    ) {
+      this.bgs.superClear = [
+        bgAuto(this.pSuperClear, 0, [[0, superUniformBuf]]),
+        bgAuto(this.pSuperClear, 1, [[1, superAccBuf]]),
+      ];
+      this.bgs.superRestrict = [
+        bgAuto(this.pSuperRestrict, 0, [[0, superUniformBuf], [2, superIdBuf]]),
+        bgAuto(this.pSuperRestrict, 1, [[0, coarseHBuf], [1, superAccBuf]]),
+      ];
+      this.bgs.superHop1 = [
+        bgAuto(this.pSuperHop1, 0, [[0, superUniformBuf], [1, weightsBuf], [3, superInvBuf], [4, superRowBuf], [5, superNbrBuf]]),
+        bgAuto(this.pSuperHop1, 1, [[1, superAccBuf], [2, superHBuf]]),
+      ];
+      this.bgs.superHop2 = [
+        bgAuto(this.pSuperHop2, 0, [[0, superUniformBuf], [1, weightsBuf], [4, superRowBuf], [5, superNbrBuf]]),
+        bgAuto(this.pSuperHop2, 1, [[2, superHBuf], [3, superOutBuf]]),
+      ];
+      this.bgs.superProlong = [
+        bgAuto(this.pSuperProlong, 0, [[0, superUniformBuf], [2, superIdBuf]]),
+        bgAuto(this.pSuperProlong, 1, [[0, coarseHBuf], [3, superOutBuf]]),
+      ];
+    }
   }
 
   /** Upload up to 32 dynamic capsule colliders (e.g. skinned character limbs). */
@@ -505,14 +576,23 @@ export class TinyNedoWebGPUSolver {
         : `${baseUrl}/shaders/tiny_nedo_v2.wgsl`;
 
     const noCache: RequestInit = { cache: "no-store" };
-    const [weightBytes, physics, tet, nedo, dat] = await Promise.all([
-      fetch(`${baseUrl}/weights/tiny_nedo_v2_w32.${ext}.bin`, noCache).then((r) => r.arrayBuffer()),
+    let weightBytes: ArrayBuffer | null = null;
+    const v3Res = await fetch(`${baseUrl}/weights/tiny_nedo_v3_w32.${ext}.bin`, noCache);
+    if (v3Res.ok) {
+      const b = await v3Res.arrayBuffer();
+      if (b.byteLength === EXPECTED_V3_WEIGHTS * (hasF16 ? 2 : 4)) weightBytes = b;
+    }
+    if (!weightBytes) {
+      weightBytes = await fetch(`${baseUrl}/weights/tiny_nedo_v2_w32.${ext}.bin`, noCache).then((r) => r.arrayBuffer());
+    }
+    const [physics, tet, nedo, superV3, dat] = await Promise.all([
       fetch(`${baseUrl}/shaders/physics_grad.wgsl`, noCache).then((r) => r.text()),
       fetch(`${baseUrl}/shaders/tet_grad.wgsl`, noCache).then((r) => r.text()),
       fetch(nedoPath, noCache).then((r) => r.text()),
+      fetch(`${baseUrl}/shaders/tiny_nedo_v3_super.wgsl`, noCache).then((r) => (r.ok ? r.text() : "")),
       fetch(`${baseUrl}/shaders/planar_dat.wgsl`, noCache).then((r) => r.text()),
     ]);
-    return new TinyNedoWebGPUSolver(device, mesh, weightBytes, { physics, tet, nedo, dat }, { hasF16, hasSubgroups });
+    return new TinyNedoWebGPUSolver(device, mesh, weightBytes, { physics, tet, nedo, superV3, dat }, { hasF16, hasSubgroups });
   }
 
   encodeStep(encoder: GPUCommandEncoder, opts: TinyNedoStepOptions = {}) {
@@ -624,6 +704,13 @@ export class TinyNedoWebGPUSolver {
         run(this.pNedoEncode, this.bgs.nedoEncode, wgV);
         run(this.pNedoRestrict, this.bgs.nedoRestrict, wgV);
         run(this.pNedoCoarse1, this.bgs.nedoCoarse1, wgC);
+        if (this.isV3 && this.numSupers > 0 && this.pSuperClear && this.pSuperRestrict && this.pSuperHop1 && this.pSuperHop2 && this.pSuperProlong) {
+          run(this.pSuperClear, this.bgs.superClear, Math.ceil((this.numSupers * 32) / 64));
+          run(this.pSuperRestrict, this.bgs.superRestrict, wgC);
+          run(this.pSuperHop1, this.bgs.superHop1, Math.ceil(this.numSupers / 64));
+          run(this.pSuperHop2, this.bgs.superHop2, Math.ceil(this.numSupers / 64));
+          run(this.pSuperProlong, this.bgs.superProlong, wgC);
+        }
         run(this.pNedoCoarse2, this.bgs.nedoCoarse2, wgC);
         run(this.pNedoProlong, this.bgs.nedoProlong, wgV);
         run(this.pNedoUpdate, this.bgs.nedoUpdate, wgV);

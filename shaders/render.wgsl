@@ -1,17 +1,26 @@
 // ============================================================================
-// WebGPU Studio Renderer for Tiny-NeDO v2 Interactive Sandbox
-// Renders: Studio Grid Floor + Dual Contact Shadows + Metallic Sphere +
-//          Oriented Rigid ABD Box + Cloth / Volumetric Soft-Body PBR Surface
+// WebGPU Studio Renderer for Tiny-NeDO v3 Interactive Sandbox
+// Renders: Studio Grid Floor + Dynamic Shadows + Metallic Sphere +
+//          GPU-Coupled / ABD Rigid Box + Sculpted 3D SDF Mesh +
+//          Tear-Aware Cloth / Volumetric Soft-Body PBR Surface
 // ============================================================================
+
+struct RigidBody {
+    pos_invm: vec4<f32>,
+    vel_rad: vec4<f32>,
+    quat: vec4<f32>,
+    omega_invi: vec4<f32>,
+    half_kind: vec4<f32>,
+};
 
 struct CamUniforms {
     view_proj: mat4x4<f32>,
     cam_pos: vec4<f32>,
     sphere_pos: vec4<f32>,  // xyz = center, w = radius
-    sphere_rot: vec4<f32>,  // x = yaw radians, y = wire_alpha, z = time, w = num_faces
+    sphere_rot: vec4<f32>,  // x = yaw radians, y = wire_alpha, z = time, w = cull_torn (>0.5)
     pull_info: vec4<f32>,   // xyz = pull target, w = active (>0)
     box_pos: vec4<f32>,     // xyz = center, w = active (>0.5)
-    box_half: vec4<f32>,    // xyz = half extents, w = 0
+    box_half: vec4<f32>,    // xyz = half extents, w = gpu_rigid_box (>0.5 => read r_bodies[0])
     box_rot0: vec4<f32>,    // xyz = local X axis
     box_rot1: vec4<f32>,    // xyz = local Y axis
     box_rot2: vec4<f32>,    // xyz = local Z axis
@@ -21,6 +30,13 @@ struct CamUniforms {
 @group(0) @binding(1) var<storage, read> r_pos: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> r_norm: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> r_meta: array<vec4<f32>>; // rgb = albedo, a >= 0.75 => glossy soft-body
+@group(0) @binding(4) var<storage, read> r_face_area: array<f32>;
+@group(0) @binding(5) var<storage, read> r_bodies: array<RigidBody>;
+
+fn quat_rot_r(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
 
 struct ClothOut {
     @builtin(position) clip: vec4<f32>,
@@ -36,10 +52,14 @@ fn vs_cloth(
     @builtin(vertex_index) vid: u32,
     @location(0) vert_id: u32,
 ) -> ClothOut {
+    var out: ClothOut;
+    if (cam.sphere_rot.w > 0.5 && r_face_area[vid / 3u] <= 0.0) {
+        out.clip = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return out;
+    }
     let p = r_pos[vert_id].xyz;
     let n = r_norm[vert_id].xyz;
     let m = r_meta[vert_id];
-    var out: ClothOut;
     out.clip = cam.view_proj * vec4<f32>(p, 1.0);
     out.world_pos = p;
     out.world_norm = n;
@@ -145,9 +165,15 @@ fn fs_floor(in: FloorOut) -> @location(0) vec4<f32> {
         base *= mix(0.42, 1.0, sh);
     }
     if (cam.box_pos.w > 0.5) {
-        let d_bx = length(in.world_xz - cam.box_pos.xz);
-        let rad = length(cam.box_half.xz);
-        let sh = smoothstep(rad * 0.45, rad * 1.85, d_bx);
+        var b_xz = cam.box_pos.xz;
+        var b_rad = length(cam.box_half.xz);
+        if (cam.box_half.w > 0.5) {
+            let rb = r_bodies[0];
+            b_xz = rb.pos_invm.xz;
+            b_rad = length(rb.half_kind.xz);
+        }
+        let d_bx = length(in.world_xz - b_xz);
+        let sh = smoothstep(b_rad * 0.45, b_rad * 1.85, d_bx);
         base *= mix(0.46, 1.0, sh);
     }
 
@@ -212,9 +238,18 @@ struct BoxOut {
 
 @vertex
 fn vs_box(@location(0) local_pos: vec3<f32>, @location(1) local_n: vec3<f32>) -> BoxOut {
-    let sp = local_pos * (cam.box_half.xyz * 0.985);
-    let wp = cam.box_pos.xyz + sp.x * cam.box_rot0.xyz + sp.y * cam.box_rot1.xyz + sp.z * cam.box_rot2.xyz;
-    let wn = normalize(local_n.x * cam.box_rot0.xyz + local_n.y * cam.box_rot1.xyz + local_n.z * cam.box_rot2.xyz);
+    var wp: vec3<f32>;
+    var wn: vec3<f32>;
+    if (cam.box_half.w > 0.5) {
+        let rb = r_bodies[0];
+        let sp = local_pos * (rb.half_kind.xyz * 0.985);
+        wp = rb.pos_invm.xyz + quat_rot_r(rb.quat, sp);
+        wn = normalize(quat_rot_r(rb.quat, local_n));
+    } else {
+        let sp = local_pos * (cam.box_half.xyz * 0.985);
+        wp = cam.box_pos.xyz + sp.x * cam.box_rot0.xyz + sp.y * cam.box_rot1.xyz + sp.z * cam.box_rot2.xyz;
+        wn = normalize(local_n.x * cam.box_rot0.xyz + local_n.y * cam.box_rot1.xyz + local_n.z * cam.box_rot2.xyz);
+    }
     var out: BoxOut;
     out.clip = cam.view_proj * vec4<f32>(wp, 1.0);
     out.world_pos = wp;
@@ -231,7 +266,9 @@ fn fs_box(in: BoxOut) -> @location(0) vec4<f32> {
     let ap = abs(in.local_p);
     let edge_d = max(min(1.0 - ap.x, 1.0 - ap.y), max(min(1.0 - ap.y, 1.0 - ap.z), min(1.0 - ap.z, 1.0 - ap.x)));
     let edge_hi = 1.0 - smoothstep(0.03, 0.08, edge_d);
-    let albedo = mix(vec3<f32>(0.22, 0.25, 0.30), vec3<f32>(0.58, 0.72, 0.90), edge_hi * 0.75);
+    let accent = select(vec3<f32>(0.58, 0.72, 0.90), vec3<f32>(0.96, 0.68, 0.34), cam.box_half.w > 0.5);
+    let base_col = select(vec3<f32>(0.22, 0.25, 0.30), vec3<f32>(0.26, 0.23, 0.21), cam.box_half.w > 0.5);
+    let albedo = mix(base_col, accent, edge_hi * 0.78);
 
     let v = normalize(cam.cam_pos.xyz - in.world_pos);
     let l1 = normalize(vec3<f32>(0.55, 0.88, 0.42));
@@ -243,5 +280,39 @@ fn fs_box(in: BoxOut) -> @location(0) vec4<f32> {
     let rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.22;
 
     let col = albedo * (0.28 + 0.82 * ndl1 + 0.28 * ndl2) + vec3<f32>(1.0, 0.98, 0.95) * spec + vec3<f32>(0.5, 0.65, 0.9) * rim;
+    return vec4<f32>(pow(tonemap_aces(col), vec3<f32>(1.0 / 2.2)), 1.0);
+}
+
+// 5. Sculpted 3D Texture Voxel SDF Mesh Shader (Brushed Bronze / Studio Ceramic)
+struct SdfMeshOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_n: vec3<f32>,
+};
+
+@vertex
+fn vs_sdf_mesh(@location(0) pos: vec3<f32>, @location(1) norm: vec3<f32>) -> SdfMeshOut {
+    var out: SdfMeshOut;
+    out.clip = cam.view_proj * vec4<f32>(pos, 1.0);
+    out.world_pos = pos;
+    out.world_n = norm;
+    return out;
+}
+
+@fragment
+fn fs_sdf_mesh(in: SdfMeshOut) -> @location(0) vec4<f32> {
+    let n = normalize(in.world_n);
+    let v = normalize(cam.cam_pos.xyz - in.world_pos);
+    let l1 = normalize(vec3<f32>(0.55, 0.88, 0.42));
+    let l2 = normalize(vec3<f32>(-0.70, 0.45, -0.55));
+    let h1 = normalize(l1 + v);
+    let ndl1 = max(dot(n, l1), 0.0);
+    let ndl2 = max(dot(n, l2), 0.0);
+    let spec = pow(max(dot(n, h1), 0.0), 56.0) * 0.72;
+    let rim = pow(1.0 - max(dot(n, v), 0.0), 2.8) * 0.30;
+    let albedo = vec3<f32>(0.48, 0.37, 0.28);
+    let col = albedo * (0.28 + 0.85 * ndl1 + 0.32 * ndl2)
+            + vec3<f32>(1.0, 0.92, 0.80) * spec
+            + vec3<f32>(0.65, 0.78, 0.95) * rim;
     return vec4<f32>(pow(tonemap_aces(col), vec3<f32>(1.0 / 2.2)), 1.0);
 }

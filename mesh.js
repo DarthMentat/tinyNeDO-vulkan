@@ -231,6 +231,12 @@ export function buildClothFromIndexedMesh(rawPositions, rawIndices, opts = {}) {
 
   const { csrRowPtr, csrNeighbors } = buildCsrFromEdges(N, adjSets);
   const coarse = buildCoarseGraph(N, csrRowPtr, csrNeighbors, clusterSize);
+  const superG = buildCoarseGraph(
+    coarse.numClusters,
+    coarse.coarseRowPtr,
+    coarse.coarseNeighbors,
+    clusterSize,
+  );
   const avgEdge = edgeLenCount > 0 ? edgeLenSum / edgeLenCount : 0.04;
 
   return {
@@ -250,6 +256,11 @@ export function buildClothFromIndexedMesh(rawPositions, rawIndices, opts = {}) {
     clusterInvSize: coarse.clusterInvSize,
     coarseRowPtr: coarse.coarseRowPtr,
     coarseNeighbors: coarse.coarseNeighbors,
+    numSupers: superG.numClusters,
+    superId: superG.clusterId,
+    superInvSize: superG.clusterInvSize,
+    superRowPtr: superG.coarseRowPtr,
+    superNeighbors: superG.coarseNeighbors,
     avgEdge,
   };
 }
@@ -399,6 +410,12 @@ export function buildTetMesh(rawPositions, rawTets, opts = {}) {
   const F = bTris.length / 4;
   const { csrRowPtr, csrNeighbors } = buildCsrFromEdges(N, adjSets);
   const coarse = buildCoarseGraph(N, csrRowPtr, csrNeighbors, opts.clusterSize ?? 16);
+  const superG = buildCoarseGraph(
+    coarse.numClusters,
+    coarse.coarseRowPtr,
+    coarse.coarseNeighbors,
+    opts.clusterSize ?? 16,
+  );
 
   return {
     positions,
@@ -420,5 +437,164 @@ export function buildTetMesh(rawPositions, rawTets, opts = {}) {
     clusterInvSize: coarse.clusterInvSize,
     coarseRowPtr: coarse.coarseRowPtr,
     coarseNeighbors: coarse.coarseNeighbors,
+    numSupers: superG.numClusters,
+    superId: superG.clusterId,
+    superInvSize: superG.clusterInvSize,
+    superRowPtr: superG.coarseRowPtr,
+    superNeighbors: superG.coarseNeighbors,
   };
+}
+
+// --- IEEE 754 Float32 -> Float16 Bit Encoder (for WebGPU rgba16float 3D SDF textures) ---
+const _f32View = new Float32Array(1);
+const _u32View = new Uint32Array(_f32View.buffer);
+export function float32ToFloat16(val) {
+  _f32View[0] = val;
+  const x = _u32View[0];
+  const sign = (x >>> 16) & 0x8000;
+  let exp = ((x >>> 23) & 0xff) - 112;
+  let mant = x & 0x7fffff;
+  if (exp <= 0) {
+    if (exp < -10) return sign;
+    mant = (mant | 0x800000) >>> (1 - exp);
+    return sign | ((mant + 0x1000) >>> 13);
+  }
+  if (exp >= 31) return sign | 0x7c00;
+  return sign | (exp << 10) | ((mant + 0x1000) >>> 13);
+}
+
+/**
+ * Sample a horizontal (p=2, q=3) trefoil torus knot centerline curve.
+ */
+function sampleTorusKnotCurve(samples = 96, opts = {}) {
+  const cy = opts.centerY ?? 0.27;
+  const r0 = opts.r0 ?? 0.20;
+  const r1 = opts.r1 ?? 0.075;
+  const r2 = opts.r2 ?? 0.085;
+  const pts = new Float32Array(samples * 3);
+  for (let i = 0; i < samples; i++) {
+    const t = (i / samples) * Math.PI * 2.0;
+    const rad = r0 + r1 * Math.cos(3.0 * t);
+    pts[i * 3 + 0] = rad * Math.cos(2.0 * t);
+    pts[i * 3 + 1] = cy + r2 * Math.sin(3.0 * t);
+    pts[i * 3 + 2] = rad * Math.sin(2.0 * t);
+  }
+  return pts;
+}
+
+/**
+ * Bake a 64^3 rgba16float 3D Texture Voxel SDF for a sculpted (2,3) Torus Knot.
+ * Each texel stores (nx, ny, nz, signed_dist) for O(1) hardware trilinear lookup.
+ */
+export function buildTorusKnotVoxelSdf(opts = {}) {
+  const res = opts.res ?? 64;
+  const tubeR = opts.tubeR ?? 0.052;
+  const bmin = opts.bmin ?? [-0.46, 0.02, -0.46];
+  const bmax = opts.bmax ?? [0.46, 0.54, 0.46];
+  const samples = opts.samples ?? 96;
+  const pts = sampleTorusKnotCurve(samples, opts);
+  const data = new Uint16Array(res * res * res * 4);
+
+  const sx = (bmax[0] - bmin[0]) / res;
+  const sy = (bmax[1] - bmin[1]) / res;
+  const sz = (bmax[2] - bmin[2]) / res;
+
+  let out = 0;
+  for (let iz = 0; iz < res; iz++) {
+    const pz = bmin[2] + (iz + 0.5) * sz;
+    for (let iy = 0; iy < res; iy++) {
+      const py = bmin[1] + (iy + 0.5) * sy;
+      for (let ix = 0; ix < res; ix++) {
+        const px = bmin[0] + (ix + 0.5) * sx;
+        let bestD2 = 1e9;
+        let cx = 0, cy = 0, cz = 0;
+        for (let m = 0; m < samples; m++) {
+          const m2 = (m + 1) % samples;
+          const ax = pts[m * 3 + 0], ay = pts[m * 3 + 1], az = pts[m * 3 + 2];
+          const abx = pts[m2 * 3 + 0] - ax;
+          const aby = pts[m2 * 3 + 1] - ay;
+          const abz = pts[m2 * 3 + 2] - az;
+          const ab2 = abx * abx + aby * aby + abz * abz;
+          let t = ((px - ax) * abx + (py - ay) * aby + (pz - az) * abz) / (ab2 + 1e-12);
+          if (t < 0) t = 0; else if (t > 1) t = 1;
+          const qx = ax + t * abx, qy = ay + t * aby, qz = az + t * abz;
+          const dx = px - qx, dy = py - qy, dz = pz - qz;
+          const d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 < bestD2) { bestD2 = d2; cx = qx; cy = qy; cz = qz; }
+        }
+        const d = Math.sqrt(bestD2);
+        const invD = d > 1e-6 ? 1.0 / d : 0.0;
+        const nx = d > 1e-6 ? (px - cx) * invD : 0.0;
+        const ny = d > 1e-6 ? (py - cy) * invD : 1.0;
+        const nz = d > 1e-6 ? (pz - cz) * invD : 0.0;
+        data[out++] = float32ToFloat16(nx);
+        data[out++] = float32ToFloat16(ny);
+        data[out++] = float32ToFloat16(nz);
+        data[out++] = float32ToFloat16(d - tubeR);
+      }
+    }
+  }
+  return { res, bmin, bmax, data };
+}
+
+/**
+ * Build a smooth swept triangle mesh (interleaved [x,y,z, nx,ny,nz]) matching
+ * `buildTorusKnotVoxelSdf` to sub-millimeter precision for rendering.
+ */
+export function buildTorusKnotRenderMesh(opts = {}) {
+  const segs = opts.segs ?? 128;
+  const rings = opts.rings ?? 20;
+  const tubeR = (opts.tubeR ?? 0.052) * 0.96;
+  const pts = sampleTorusKnotCurve(segs, opts);
+
+  const ringPts = [];
+  const ringNrm = [];
+  for (let i = 0; i < segs; i++) {
+    const prev = (i + segs - 1) % segs;
+    const next = (i + 1) % segs;
+    const cx = pts[i * 3], cy = pts[i * 3 + 1], cz = pts[i * 3 + 2];
+    let tx = pts[next * 3] - pts[prev * 3];
+    let ty = pts[next * 3 + 1] - pts[prev * 3 + 1];
+    let tz = pts[next * 3 + 2] - pts[prev * 3 + 2];
+    const tl = Math.hypot(tx, ty, tz) || 1;
+    tx /= tl; ty /= tl; tz /= tl;
+
+    // Stable Frenet/up frame along curve
+    const upx = Math.abs(ty) < 0.9 ? 0 : 1, upy = Math.abs(ty) < 0.9 ? 1 : 0, upz = 0;
+    let bx = ty * upz - tz * upy, by = tz * upx - tx * upz, bz = tx * upy - ty * upx;
+    const bl = Math.hypot(bx, by, bz) || 1;
+    bx /= bl; by /= bl; bz /= bl;
+    const nx0 = by * tz - bz * ty, ny0 = bz * tx - bx * tz, nz0 = bx * ty - by * tx;
+
+    const rp = [];
+    const rn = [];
+    for (let j = 0; j < rings; j++) {
+      const a = (j / rings) * Math.PI * 2.0;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      const vx = ca * nx0 + sa * bx;
+      const vy = ca * ny0 + sa * by;
+      const vz = ca * nz0 + sa * bz;
+      rp.push([cx + tubeR * vx, cy + tubeR * vy, cz + tubeR * vz]);
+      rn.push([vx, vy, vz]);
+    }
+    ringPts.push(rp);
+    ringNrm.push(rn);
+  }
+
+  const verts = [];
+  for (let i = 0; i < segs; i++) {
+    const i2 = (i + 1) % segs;
+    for (let j = 0; j < rings; j++) {
+      const j2 = (j + 1) % rings;
+      const p00 = ringPts[i][j], n00 = ringNrm[i][j];
+      const p10 = ringPts[i2][j], n10 = ringNrm[i2][j];
+      const p11 = ringPts[i2][j2], n11 = ringNrm[i2][j2];
+      const p01 = ringPts[i][j2], n01 = ringNrm[i][j2];
+      verts.push(
+        ...p00, ...n00, ...p10, ...n10, ...p11, ...n11,
+        ...p00, ...n00, ...p11, ...n11, ...p01, ...n01,
+      );
+    }
+  }
+  return new Float32Array(verts);
 }

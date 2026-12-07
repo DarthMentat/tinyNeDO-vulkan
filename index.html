@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Tiny-NeDO v2 · 60 FPS WebGPU Physics Sandbox</title>
+  <title>Tiny-NeDO v3 · 60 FPS WebGPU Physics Sandbox</title>
   <style>
     :root {
       --bg: #131519;
@@ -29,7 +29,7 @@
       position: fixed;
       top: 16px;
       left: 16px;
-      width: 348px;
+      width: 374px;
       background: var(--panel);
       backdrop-filter: blur(14px);
       -webkit-backdrop-filter: blur(14px);
@@ -43,11 +43,11 @@
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
     }
     .title-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-    .title { font-size: 14px; font-weight: 600; letter-spacing: -0.01em; }
-    .badges { display: flex; gap: 5px; align-items: center; }
+    .title { font-size: 13.5px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; }
+    .badges { display: flex; gap: 5px; align-items: center; flex-shrink: 0; }
     .badge {
-      font-family: var(--mono); font-size: 10.5px; color: var(--accent);
-      background: var(--accent-bg); padding: 2px 7px; border-radius: 999px;
+      font-family: var(--mono); font-size: 10px; color: var(--accent);
+      background: var(--accent-bg); padding: 2px 7px; border-radius: 999px; white-space: nowrap;
     }
     .badge.ok { color: var(--ok); background: var(--ok-bg); }
     .subtitle { font-size: 11px; color: var(--muted); line-height: 1.35; margin-top: 2px; }
@@ -108,13 +108,13 @@
   <aside class="hud">
     <div>
       <div class="title-row">
-        <span class="title">Tiny-NeDO v2 WebGPU</span>
+        <span class="title">Tiny-NeDO v3 WebGPU</span>
         <div class="badges">
           <span class="badge ok" id="stat-precision">FP16</span>
           <span class="badge" id="stat-fps">-- FPS</span>
         </div>
       </div>
-      <div class="subtitle" id="stat-arch">11.2K params · 2-Level V-Cycle · VT+EE Planar-DAT + Tets + ABD</div>
+      <div class="subtitle" id="stat-arch">13.4K params · 3-Level V-Cycle · 2-Way Rigid + 3D SDF + Tearing</div>
     </div>
 
     <div class="stats">
@@ -137,7 +137,7 @@
     </div>
 
     <div class="section">
-      <div class="label">Scene</div>
+      <div class="label">Scene (9 Live Demos)</div>
       <div class="scene-grid">
         <button data-scene data-val="sphere3" class="active">3-Layer Sphere</button>
         <button data-scene data-val="trampoline">Cloth + Jelly</button>
@@ -145,6 +145,9 @@
         <button data-scene data-val="abd_box">ABD Box + Cloth</button>
         <button data-scene data-val="curtain">Curtain</button>
         <button data-scene data-val="pull">Cloth Table</button>
+        <button data-scene data-val="hammock2way">2-Way Rigid</button>
+        <button data-scene data-val="torusknot">Torus-Knot SDF</button>
+        <button data-scene data-val="tear">Tearable Silk</button>
       </div>
     </div>
 

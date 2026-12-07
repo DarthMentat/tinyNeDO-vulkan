@@ -1,0 +1,113 @@
+{
+  "backend": "NVIDIA CUDA Batched Multi-Env RL (Tiny-NeDO v3 3-Level + FP16 WMMA + CUDA Graphs)",
+  "device": "Tesla T4",
+  "compute_capability": "sm_75",
+  "isolation_diff": 2.9802322387695312e-08,
+  "isolation_reward_diff": 1.430511474609375e-06,
+  "results": [
+    {
+      "grid": "16x16",
+      "verts_per_env": 256,
+      "num_envs": 1,
+      "total_verts": 256,
+      "step_ms": 1.233,
+      "env_steps_per_sec": 811.1
+    },
+    {
+      "grid": "16x16",
+      "verts_per_env": 256,
+      "num_envs": 16,
+      "total_verts": 4096,
+      "step_ms": 2.008,
+      "env_steps_per_sec": 7969.4
+    },
+    {
+      "grid": "16x16",
+      "verts_per_env": 256,
+      "num_envs": 64,
+      "total_verts": 16384,
+      "step_ms": 3.211,
+      "env_steps_per_sec": 19929.8
+    },
+    {
+      "grid": "16x16",
+      "verts_per_env": 256,
+      "num_envs": 128,
+      "total_verts": 32768,
+      "step_ms": 5.62,
+      "env_steps_per_sec": 22775.8
+    },
+    {
+      "grid": "16x16",
+      "verts_per_env": 256,
+      "num_envs": 256,
+      "total_verts": 65536,
+      "step_ms": 10.378,
+      "env_steps_per_sec": 24666.9
+    },
+    {
+      "grid": "16x16",
+      "verts_per_env": 256,
+      "num_envs": 512,
+      "total_verts": 131072,
+      "step_ms": 20.217,
+      "env_steps_per_sec": 25324.7
+    },
+    {
+      "grid": "16x16",
+      "verts_per_env": 256,
+      "num_envs": 1024,
+      "total_verts": 262144,
+      "step_ms": 40.146,
+      "env_steps_per_sec": 25507.0
+    },
+    {
+      "grid": "24x24",
+      "verts_per_env": 576,
+      "num_envs": 1,
+      "total_verts": 576,
+      "step_ms": 0.814,
+      "env_steps_per_sec": 1228.0
+    },
+    {
+      "grid": "24x24",
+      "verts_per_env": 576,
+      "num_envs": 16,
+      "total_verts": 9216,
+      "step_ms": 2.13,
+      "env_steps_per_sec": 7512.0
+    },
+    {
+      "grid": "24x24",
+      "verts_per_env": 576,
+      "num_envs": 64,
+      "total_verts": 36864,
+      "step_ms": 6.33,
+      "env_steps_per_sec": 10110.0
+    },
+    {
+      "grid": "24x24",
+      "verts_per_env": 576,
+      "num_envs": 128,
+      "total_verts": 73728,
+      "step_ms": 11.893,
+      "env_steps_per_sec": 10762.4
+    },
+    {
+      "grid": "24x24",
+      "verts_per_env": 576,
+      "num_envs": 256,
+      "total_verts": 147456,
+      "step_ms": 22.999,
+      "env_steps_per_sec": 11131.0
+    },
+    {
+      "grid": "24x24",
+      "verts_per_env": 576,
+      "num_envs": 512,
+      "total_verts": 294912,
+      "step_ms": 45.676,
+      "env_steps_per_sec": 11209.3
+    }
+  ]
+}

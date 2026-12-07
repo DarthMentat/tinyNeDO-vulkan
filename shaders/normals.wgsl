@@ -32,6 +32,7 @@ fn accum_normals(@builtin(global_invocation_id) gid: vec3<u32>) {
     let fi = gid.x;
     if (fi >= np.num_faces) { return; }
     let f = n_faces[fi];
+    if (f.w != 0u) { return; }
     let a = n_pos[f.x].xyz;
     let b = n_pos[f.y].xyz;
     let c = n_pos[f.z].xyz;

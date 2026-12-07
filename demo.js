@@ -9,6 +9,9 @@
  * - Soft Gaussian finger pinch + interactive 3D Collider grab & throw!
  */
 
+import { buildCoarseGraph, buildTorusKnotVoxelSdf, buildTorusKnotRenderMesh } from "./mesh.js";
+
+const EXPECTED_V3_WEIGHTS = 13384;
 const EXPECTED_V2_WEIGHTS = 11272;
 const EXPECTED_V1_WEIGHTS = 9160;
 const HASH_TABLE_SIZE = 16384;
@@ -133,10 +136,17 @@ function buildScene(preset) {
   let maxEdgeStep = 0.036;
 
   // Dynamic colliders (both interactive & draggable!)
-  let sphere = { x: 0, y: 0.23, z: 0, r: 0.0, vx: 0, vy: 0, vz: 0, spin: false, swing: false };
+  let sphere = { x: 0, y: 0.23, z: 0, r: 0.0, vx: 0, vy: 0, vz: 0, spin: false, swing: false, dropThrough: false };
   let box = {
     active: false, x: 0, y: 0.20, z: 0, hx: 0.20, hy: 0.14, hz: 0.20,
     pitch: 0, yaw: 0, roll: 0, vx: 0, vy: 0, vz: 0, dynamic: false,
+  };
+  let gpuRigid = null;
+  let useVoxelSdf = false;
+  let forceNoUpsample = false;
+  let tearConfig = {
+    enableTear: false, enablePlastic: false,
+    yieldThresh: 1.22, yieldRate: 0.14, tearThresh: 1.50, minDmScale: 1.5,
   };
 
   function addClothGrid({
@@ -366,12 +376,62 @@ function buildScene(preset) {
       });
     }
   } else if (preset === "pull") {
-    sphere = { x: 0, y: 0.08, z: 0, r: 0.14, vx: 0, vy: 0, vz: 0, spin: false, swing: false };
+    sphere = { x: 0, y: 0.08, z: 0, r: 0.14, vx: 0, vy: 0, vz: 0, spin: false, swing: false, dropThrough: false };
     mu = 20.0; ka = 32.0; kb = 1.2e-3; friction = 0.55;
     addClothGrid({ nx: 37, ny: 37, sizeX: 1.10, sizeY: 1.10, y0: 0.28, color: LAYER_PALETTE[0] });
+  } else if (preset === "hammock2way") {
+    // Zero-Readback Two-Way GPU Rigid-Deformable Coupling:
+    // Heavy rigid box drops off-center onto a taut woven cloth hammock, sags it, rebounds & spins on GPU!
+    mu = 64.0; ka = 96.0; kb = 2.0e-3; friction = 0.62; damping = 0.36;
+    contactK = 5500.0; sdfK = 8500.0; contactR = 0.011; queryRadius = 0.022;
+    addClothGrid({
+      nx: 27, ny: 27, sizeX: 1.16, sizeY: 0.90, y0: 0.36,
+      color: [0.30, 0.54, 0.82], density: 0.28,
+      pinFn: (ix, iz, nx, ny) =>
+        (ix === 0 || ix === nx - 1) && (iz <= 3 || iz >= ny - 4 || Math.abs(iz - (ny - 1) * 0.5) <= 2),
+    });
+    const qRaw = [0.16, 0.24, -0.14, 0.946];
+    const qLen = Math.hypot(qRaw[0], qRaw[1], qRaw[2], qRaw[3]);
+    gpuRigid = [{
+      pos: [0.07, 0.72, -0.04],
+      invMass: 0.78,
+      vel: [0.0, -0.45, 0.0],
+      rad: 0.14,
+      quat: qRaw.map((v) => v / qLen),
+      omega: [0.45, 0.85, -0.55],
+      invInertia: 22.0,
+      half: [0.145, 0.105, 0.145],
+      kind: 2.0,
+      impulseGain: 1.15,
+    }];
+  } else if (preset === "torusknot") {
+    // 64^3 rgba16float 3D Texture Voxel SDF: silk ribbon draping over a sculpted (2,3) Torus Knot!
+    useVoxelSdf = true;
+    mu = 22.0; ka = 36.0; kb = 1.3e-3; friction = 0.48; damping = 0.46;
+    contactK = 3600.0; sdfK = 7500.0; contactR = 0.011; queryRadius = 0.022;
+    addClothGrid({
+      nx: 35, ny: 21, sizeX: 0.80, sizeY: 0.44, y0: 0.45, yaw: 0.52,
+      color: [0.88, 0.38, 0.28], density: 0.22,
+    });
+  } else if (preset === "tear") {
+    // Live Cloth Tearing + Elastoplastic Yield: heavy steel sphere tears through a 4-corner crimson silk canopy!
+    forceNoUpsample = true;
+    tearConfig = {
+      enableTear: true, enablePlastic: true,
+      yieldThresh: 1.09, yieldRate: 0.22, tearThresh: 1.24, minDmScale: 1.5,
+    };
+    sphere = { x: 0.0, y: 0.78, z: 0.0, r: 0.16, vx: 0, vy: -1.15, vz: 0, spin: false, swing: false, dropThrough: true };
+    mu = 32.0; ka = 50.0; kb = 1.0e-3; friction = 0.28; damping = 0.34;
+    contactK = 3400.0; sdfK = 10500.0; contactR = 0.011; queryRadius = 0.022;
+    addClothGrid({
+      nx: 35, ny: 35, sizeX: 1.06, sizeY: 1.06, y0: 0.48,
+      color: [0.64, 0.13, 0.17], density: 0.22,
+      pinFn: (ix, iz, nx, ny) =>
+        (ix <= 2 || ix >= nx - 3) && (iz <= 2 || iz >= ny - 3),
+    });
   } else {
     // "curtain"
-    sphere = { x: 0, y: 0.48, z: -0.22, r: 0.17, vx: 0, vy: 0, vz: 0, spin: false, swing: true };
+    sphere = { x: 0, y: 0.48, z: -0.22, r: 0.17, vx: 0, vy: 0, vz: 0, spin: false, swing: true, dropThrough: false };
     mu = 26.0; ka = 42.0; kb = 1.4e-3; friction = 0.45;
     addClothGrid({
       nx: 33, ny: 33, sizeX: 1.05, sizeY: 0.95, y0: 1.08, vertical: true,
@@ -498,6 +558,10 @@ function buildScene(preset) {
   let cPtr = 0;
   for (let c = 0; c < C; c++) for (const nb of cAdjSets[c]) coarseNeighbors[cPtr++] = nb;
 
+  // Level-2 Ultra-Coarse Super-Cluster Graph for Tiny-NeDO v3 (3-Level V-Cycle)
+  const superG = buildCoarseGraph(C, coarseRowPtr, coarseNeighbors, 16);
+  const S2 = superG.numClusters;
+
   // 4x Loop GPU Subdivision Cage Bindings over all visual faces (cloth + tet surface!)
   const edgeMidIdx = new Map();
   const fineBindings = [];
@@ -557,27 +621,31 @@ function buildScene(preset) {
   }
 
   return {
-    preset, N, F, H: hingeWArr.length, E: edgesArr.length / 2, T, C,
+    preset, N, F, H: hingeWArr.length, E: edgesArr.length / 2, T, C, S2,
     positions, restPos, restExclR2, pinned, meta, faces, faceDmInv, faceArea,
     tets, tetDmInv, tetMat,
     hinges: new Uint32Array(Math.max(hingesArr.length, 4)),
     hingeWeight: new Float32Array(Math.max(hingeWArr.length, 4)),
     edges: new Uint32Array(Math.max(edgesArr.length, 4)),
     csrRowPtr, csrNeighbors, clusterId, clusterInvSize, coarseRowPtr, coarseNeighbors,
+    superId: superG.clusterId, superInvSize: superG.clusterInvSize,
+    superRowPtr: superG.coarseRowPtr, superNeighbors: superG.coarseNeighbors,
     coarseDrawIds, fineN, fineF, fineFaces, fineMeta, fineDrawIds, cageBuf,
-    sphere, box, mu, ka, friction, damping, contactK, sdfK, contactR, queryRadius,
+    sphere, box, gpuRigid, useVoxelSdf, forceNoUpsample, tearConfig,
+    mu, ka, friction, damping, contactK, sdfK, contactR, queryRadius,
   };
 }
 
 // --- WebGPU Engine + Renderer ---
 class TinyNedoDemo {
-  constructor(device, context, format, shaders, weightBytes, hasF16) {
+  constructor(device, context, format, shaders, weightBytes, hasF16, isV3 = false) {
     this.device = device;
     this.context = context;
     this.format = format;
     this.shaders = shaders;
     this.weightBytes = weightBytes;
     this.hasF16 = hasF16;
+    this.isV3 = isV3;
 
     this.state = {
       preset: "sphere3",
@@ -629,6 +697,10 @@ class TinyNedoDemo {
     const mPhys = dev.createShaderModule({ label: "physics_grad", code: this.shaders.physics });
     const mTet = dev.createShaderModule({ label: "tet_grad", code: this.shaders.tet });
     const mNedo = dev.createShaderModule({ label: this.hasF16 ? "tiny_nedo_v2_f16" : "tiny_nedo_v2", code: this.shaders.nedo });
+    const mSuper = dev.createShaderModule({ label: "tiny_nedo_v3_super", code: this.shaders.superV3 });
+    const mRigid = dev.createShaderModule({ label: "rigid_couple", code: this.shaders.rigid });
+    const mVoxel = dev.createShaderModule({ label: "voxel_sdf", code: this.shaders.voxel });
+    const mTear = dev.createShaderModule({ label: "tear_plastic", code: this.shaders.tear });
     const mDat = dev.createShaderModule({ label: "planar_dat", code: this.shaders.dat });
     const mUp = dev.createShaderModule({ label: "upsample_cage", code: this.shaders.upsample });
     const mNorm = dev.createShaderModule({ label: "normals", code: this.shaders.normals });
@@ -664,6 +736,10 @@ class TinyNedoDemo {
       ["physics_grad.wgsl", mPhys],
       ["tet_grad.wgsl", mTet],
       [this.hasF16 ? "tiny_nedo_v2_f16.wgsl" : "tiny_nedo_v2.wgsl", mNedo],
+      ["tiny_nedo_v3_super.wgsl", mSuper],
+      ["rigid_couple.wgsl", mRigid],
+      ["voxel_sdf.wgsl", mVoxel],
+      ["tear_plastic.wgsl", mTear],
       ["planar_dat.wgsl", mDat],
       ["upsample_cage.wgsl", mUp],
       ["normals.wgsl", mNorm],
@@ -697,6 +773,21 @@ class TinyNedoDemo {
     this.pNedoUpdate = cp(mNedo, "nedo_update");
     this.pNedoFinish = cp(mNedo, "nedo_finish");
 
+    // Tiny-NeDO v3 Level-2 super-cluster + 2-way GPU rigid + 64^3 3D SDF + tearing pipelines
+    this.pSuperClear = cp(mSuper, "super_clear");
+    this.pSuperRestrict = cp(mSuper, "super_restrict");
+    this.pSuperHop1 = cp(mSuper, "super_hop1");
+    this.pSuperHop2 = cp(mSuper, "super_hop2");
+    this.pSuperProlong = cp(mSuper, "super_prolong");
+    this.pRigidClear = cp(mRigid, "rigid_clear_forces");
+    this.pRigidCouple = cp(mRigid, "rigid_contact_couple");
+    this.pRigidProject = cp(mRigid, "rigid_project_sdf");
+    this.pRigidIntegrate = cp(mRigid, "rigid_integrate");
+    this.pVoxelSdfGrad = cp(mVoxel, "voxel_sdf_grad");
+    this.pVoxelSdfProject = cp(mVoxel, "voxel_sdf_project");
+    this.pTearPlastic = cp(mTear, "cloth_plastic_and_tear");
+    this.pTearHinges = cp(mTear, "cloth_tear_hinges");
+
     this.pDatInit = cp(mDat, "dat_init");
     this.pDatVtTrunc = cp(mDat, "dat_vt_truncate");
     this.pDatEeTrunc = cp(mDat, "dat_ee_truncate");
@@ -710,8 +801,8 @@ class TinyNedoDemo {
     this.pAccumNorm = cp(mNorm, "accum_normals");
     this.pFinalNorm = cp(mNorm, "finalize_normals");
 
-    // Render pipelines (shared 4-binding layout)
-    this.bglRend = dev.createBindGroupLayout({ entries: [un(0), ro(1), ro(2), ro(3)] });
+    // Render pipelines (shared 6-binding layout: cam, pos, norm, meta, face_area, rigid_bodies)
+    this.bglRend = dev.createBindGroupLayout({ entries: [un(0), ro(1), ro(2), ro(3), ro(4), ro(5)] });
     const plRend = dev.createPipelineLayout({ bindGroupLayouts: [this.bglRend] });
     const depthStencil = { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" };
 
@@ -754,6 +845,21 @@ class TinyNedoDemo {
       fragment: { module: mRend, entryPoint: "fs_cloth", targets: [{ format: this.format }] },
       primitive: { topology: "triangle-list", cullMode: "none" }, depthStencil,
     });
+    this.rpSdfMesh = dev.createRenderPipeline({
+      label: "sdf_mesh", layout: plRend,
+      vertex: {
+        module: mRend, entryPoint: "vs_sdf_mesh",
+        buffers: [{
+          arrayStride: 24,
+          attributes: [
+            { shaderLocation: 0, offset: 0, format: "float32x3" },
+            { shaderLocation: 1, offset: 12, format: "float32x3" },
+          ],
+        }],
+      },
+      fragment: { module: mRend, entryPoint: "fs_sdf_mesh", targets: [{ format: this.format }] },
+      primitive: { topology: "triangle-list", cullMode: "none" }, depthStencil,
+    });
 
     const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
     const U = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
@@ -765,8 +871,35 @@ class TinyNedoDemo {
     this.boxVertCount = boxVerts.length / 6;
     this.boxVertBuf = this._mkBuf(boxVerts, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST);
 
+    // Pre-bake 64^3 rgba16float 3D Texture Voxel SDF + matching sculpted Torus Knot mesh ONCE
+    this.torusSdfData = buildTorusKnotVoxelSdf({ res: 64 });
+    const res = this.torusSdfData.res;
+    this.voxelSdfTex = dev.createTexture({
+      size: [res, res, res],
+      dimension: "3d",
+      format: "rgba16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    dev.queue.writeTexture(
+      { texture: this.voxelSdfTex },
+      this.torusSdfData.data,
+      { bytesPerRow: res * 8, rowsPerImage: res },
+      { width: res, height: res, depthOrArrayLayers: res },
+    );
+    this.voxelSdfView = this.voxelSdfTex.createView({ dimension: "3d" });
+    this.voxelSdfSampler = dev.createSampler({
+      magFilter: "linear", minFilter: "linear",
+      addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge", addressModeW: "clamp-to-edge",
+    });
+    const knotVerts = buildTorusKnotRenderMesh({ segs: 128, rings: 20 });
+    this.sdfMeshVertCount = knotVerts.length / 6;
+    this.sdfMeshVertBuf = this._mkBuf(knotVerts, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST);
+
     this.simUniformBuf = this._mkBuf(256, U);
     this.datUniformBuf = this._mkBuf(128, U);
+    this.rigidUniformBuf = this._mkBuf(64, U);
+    this.voxelUniformBuf = this._mkBuf(64, U);
+    this.tearUniformBuf = this._mkBuf(32, U);
     this.capSetBuf = this._mkBuf(1552, U);
     this.camUniformBuf = this._mkBuf(208, U);
     this.hashHeadBuf = this._mkBuf(HASH_TABLE_SIZE * 4, S);
@@ -796,10 +929,19 @@ class TinyNedoDemo {
     this.state.colDragActive = false;
     this.dynSphere = { ...mesh.sphere };
     this.dynBox = { ...mesh.box };
+    if (mesh.forceNoUpsample) {
+      this.state.upsample = false;
+    } else if (this._prevForceNoUpsample) {
+      this.state.upsample = true;
+    }
+    this._prevForceNoUpsample = Boolean(mesh.forceNoUpsample);
 
     if (preset === "curtain") { this.camera.target = [0, 0.56, 0]; this.camera.dist = 1.98; }
     else if (preset === "jelly") { this.camera.target = [0, 0.28, 0]; this.camera.dist = 1.45; }
     else if (preset === "trampoline") { this.camera.target = [0, 0.36, 0]; this.camera.dist = 1.78; }
+    else if (preset === "hammock2way") { this.camera.target = [0, 0.36, 0]; this.camera.dist = 1.72; }
+    else if (preset === "torusknot") { this.camera.target = [0, 0.28, 0]; this.camera.dist = 1.56; }
+    else if (preset === "tear") { this.camera.target = [0, 0.38, 0]; this.camera.dist = 1.72; }
     else { this.camera.target = [0, 0.28, 0]; this.camera.dist = 1.82; }
 
     const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
@@ -851,6 +993,32 @@ class TinyNedoDemo {
     this.coarseAccBuf = this._mkBuf(mesh.C * 32 * 4, S);
     this.coarseHBuf = this._mkBuf(mesh.C * 32 * 4, S);
     this.coarseOutBuf = this._mkBuf(mesh.C * 32 * 4, S);
+
+    // Tiny-NeDO v3 Level-2 Super-Cluster buffers
+    this.superUniformBuf = this._mkBuf(new Uint32Array([mesh.C, mesh.S2, this.hasF16 ? 1 : 0, 0]), U);
+    this.superIdBuf = this._mkBuf(mesh.superId, S);
+    this.superInvBuf = this._mkBuf(mesh.superInvSize, S);
+    this.superRowBuf = this._mkBuf(mesh.superRowPtr, S);
+    this.superNbrBuf = this._mkBuf(mesh.superNeighbors, S);
+    this.superAccBuf = this._mkBuf(Math.max(mesh.S2, 1) * 32 * 4, S);
+    this.superHBuf = this._mkBuf(Math.max(mesh.S2, 1) * 32 * 4, S);
+    this.superOutBuf = this._mkBuf(Math.max(mesh.S2, 1) * 32 * 4, S);
+
+    // Zero-Readback 2-Way GPU Rigid Body state buffer (80 B / body)
+    const numBodies = mesh.gpuRigid ? mesh.gpuRigid.length : 1;
+    const rbInit = new Float32Array(numBodies * 20);
+    if (mesh.gpuRigid) {
+      mesh.gpuRigid.forEach((rb, bi) => {
+        const b = bi * 20;
+        rbInit.set([rb.pos[0], rb.pos[1], rb.pos[2], rb.invMass], b + 0);
+        rbInit.set([rb.vel[0], rb.vel[1], rb.vel[2], rb.rad], b + 4);
+        rbInit.set([rb.quat[0], rb.quat[1], rb.quat[2], rb.quat[3]], b + 8);
+        rbInit.set([rb.omega[0], rb.omega[1], rb.omega[2], rb.invInertia], b + 12);
+        rbInit.set([rb.half[0], rb.half[1], rb.half[2], rb.kind], b + 16);
+      });
+    }
+    this.rigidBodiesBuf = this._mkBuf(rbInit, S);
+    this.rigidAccBuf = this._mkBuf(numBodies * 32, S);
 
     this.primNextBuf = this._mkBuf(Math.max(mesh.F, mesh.E, 1) * 4, S);
     this.fracU32Buf = this._mkBuf(mesh.N * 4, S);
@@ -1020,10 +1188,65 @@ class TinyNedoDemo {
       clearNormFine: [bgAuto(this.pClearNorm, 0, [[0, this.fineNormUniformBuf], [3, this.fineNormAccBuf]])],
       accumNormFine: [bgAuto(this.pAccumNorm, 0, [[0, this.fineNormUniformBuf], [1, this.finePosBuf], [2, this.fineFacesBuf], [3, this.fineNormAccBuf]])],
       finalNormFine: [bgAuto(this.pFinalNorm, 0, [[0, this.fineNormUniformBuf], [3, this.fineNormAccBuf], [4, this.fineNormBuf]])],
+
+      // Tiny-NeDO v3 Level-2 Super-Cluster bind groups
+      superClear: [
+        bgAuto(this.pSuperClear, 0, [[0, this.superUniformBuf]]),
+        bgAuto(this.pSuperClear, 1, [[1, this.superAccBuf]]),
+      ],
+      superRestrict: [
+        bgAuto(this.pSuperRestrict, 0, [[0, this.superUniformBuf], [2, this.superIdBuf]]),
+        bgAuto(this.pSuperRestrict, 1, [[0, this.coarseHBuf], [1, this.superAccBuf]]),
+      ],
+      superHop1: [
+        bgAuto(this.pSuperHop1, 0, [[0, this.superUniformBuf], [1, this.weightsBuf], [3, this.superInvBuf], [4, this.superRowBuf], [5, this.superNbrBuf]]),
+        bgAuto(this.pSuperHop1, 1, [[1, this.superAccBuf], [2, this.superHBuf]]),
+      ],
+      superHop2: [
+        bgAuto(this.pSuperHop2, 0, [[0, this.superUniformBuf], [1, this.weightsBuf], [4, this.superRowBuf], [5, this.superNbrBuf]]),
+        bgAuto(this.pSuperHop2, 1, [[2, this.superHBuf], [3, this.superOutBuf]]),
+      ],
+      superProlong: [
+        bgAuto(this.pSuperProlong, 0, [[0, this.superUniformBuf], [2, this.superIdBuf]]),
+        bgAuto(this.pSuperProlong, 1, [[0, this.coarseHBuf], [3, this.superOutBuf]]),
+      ],
+
+      // 2-Way GPU Rigid-Deformable Coupling bind groups
+      rigidClear: [bgAuto(this.pRigidClear, 0, [[0, this.rigidUniformBuf], [2, this.rigidAccBuf]])],
+      rigidCouple: [bgAuto(this.pRigidCouple, 0, [[0, this.rigidUniformBuf], [1, this.rigidBodiesBuf], [2, this.rigidAccBuf], [3, this.posCurrBuf], [4, this.candidateBuf], [6, this.gradBuf]])],
+      rigidProject: [bgAuto(this.pRigidProject, 0, [[0, this.rigidUniformBuf], [1, this.rigidBodiesBuf], [4, this.candidateBuf], [5, this.velCurrBuf]])],
+      rigidIntegrate: [bgAuto(this.pRigidIntegrate, 0, [[0, this.rigidUniformBuf], [1, this.rigidBodiesBuf], [2, this.rigidAccBuf]])],
+
+      // 64^3 3D Texture Voxel SDF bind groups
+      voxelGrad: [this.device.createBindGroup({
+        layout: this.pVoxelSdfGrad.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.voxelUniformBuf } },
+          { binding: 1, resource: this.voxelSdfView },
+          { binding: 2, resource: this.voxelSdfSampler },
+          { binding: 3, resource: { buffer: this.posCurrBuf } },
+          { binding: 4, resource: { buffer: this.candidateBuf } },
+          { binding: 6, resource: { buffer: this.gradBuf } },
+        ],
+      })],
+      voxelProject: [this.device.createBindGroup({
+        layout: this.pVoxelSdfProject.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.voxelUniformBuf } },
+          { binding: 1, resource: this.voxelSdfView },
+          { binding: 2, resource: this.voxelSdfSampler },
+          { binding: 4, resource: { buffer: this.candidateBuf } },
+          { binding: 5, resource: { buffer: this.velCurrBuf } },
+        ],
+      })],
+
+      // Live Cloth Tearing + Elastoplastic Yield bind groups
+      tearPlastic: [bgAuto(this.pTearPlastic, 0, [[0, this.tearUniformBuf], [1, this.posCurrBuf], [2, this.facesBuf], [3, this.dmBuf], [4, this.areaBuf]])],
+      tearHinges: [bgAuto(this.pTearHinges, 0, [[0, this.tearUniformBuf], [1, this.posCurrBuf], [5, this.hingesBuf], [6, this.hingeWBuf]])],
     };
 
-    this.bgRendCoarse = bgExplicit(this.bglRend, [this.camUniformBuf, this.posCurrBuf, this.coarseNormBuf, this.coarseMetaBuf]);
-    this.bgRendFine = bgExplicit(this.bglRend, [this.camUniformBuf, this.finePosBuf, this.fineNormBuf, this.fineMetaBuf]);
+    this.bgRendCoarse = bgExplicit(this.bglRend, [this.camUniformBuf, this.posCurrBuf, this.coarseNormBuf, this.coarseMetaBuf, this.areaBuf, this.rigidBodiesBuf]);
+    this.bgRendFine = bgExplicit(this.bglRend, [this.camUniformBuf, this.finePosBuf, this.fineNormBuf, this.fineMetaBuf, this.areaBuf, this.rigidBodiesBuf]);
   }
 
   getCameraMatrices(aspect) {
@@ -1204,6 +1427,15 @@ class TinyNedoDemo {
       } else if (sp.swing && !st.colDragActive) {
         sp.z = Math.sin(t * 1.45) * 0.28;
         sp.vx = 0; sp.vy = 0; sp.vz = Math.cos(t * 1.45) * 0.28 * 1.45;
+      } else if (sp.dropThrough && !st.colDragActive) {
+        // Heavy ball plunges through suspended silk sheet, bounces cleanly on floor, then settles
+        sp.vy -= 4.8 * frameDt;
+        sp.y += sp.vy * frameDt;
+        if (sp.y < sp.r) {
+          sp.y = sp.r;
+          sp.vy = -sp.vy * 0.32;
+          if (Math.abs(sp.vy) < 0.08) sp.vy = 0;
+        }
       } else if (sp.thrown && !st.colDragActive) {
         sp.vy -= 9.81 * frameDt;
         sp.x += sp.vx * frameDt; sp.y += sp.vy * frameDt; sp.z += sp.vz * frameDt;
@@ -1269,16 +1501,48 @@ class TinyNedoDemo {
     df32[28] = bxR2[0]; df32[29] = bxR2[1]; df32[30] = bxR2[2]; df32[31] = 0;
     this.device.queue.writeBuffer(this.datUniformBuf, 0, datArr);
 
+    const hasGpuRigid = Boolean(mesh.gpuRigid && mesh.gpuRigid.length > 0);
+    const hasVoxelSdf = Boolean(mesh.useVoxelSdf);
+    const hasTearPlastic = Boolean(mesh.tearConfig && (mesh.tearConfig.enableTear || mesh.tearConfig.enablePlastic));
+
+    if (hasGpuRigid) {
+      const rbArr = new ArrayBuffer(64);
+      const ru = new Uint32Array(rbArr), rf = new Float32Array(rbArr);
+      ru[0] = mesh.N; ru[1] = mesh.gpuRigid.length;
+      rf[2] = dt; rf[3] = 9.81; rf[4] = mesh.contactR; rf[5] = mesh.sdfK;
+      rf[6] = mesh.friction; rf[7] = 0.0; rf[8] = 0.45; rf[9] = 0.18; rf[10] = 0.25;
+      rf[11] = mesh.gpuRigid[0].impulseGain ?? 1.0;
+      this.device.queue.writeBuffer(this.rigidUniformBuf, 0, rbArr);
+    }
+    if (hasVoxelSdf) {
+      const { bmin, bmax } = this.torusSdfData;
+      const vxArr = new Float32Array(16);
+      vxArr.set([bmin[0], bmin[1], bmin[2], 1.0], 0);
+      vxArr.set([1.0 / (bmax[0] - bmin[0]), 1.0 / (bmax[1] - bmin[1]), 1.0 / (bmax[2] - bmin[2]), dt], 4);
+      vxArr.set([mesh.contactR, mesh.sdfK, mesh.friction, mesh.N], 8);
+      this.device.queue.writeBuffer(this.voxelUniformBuf, 0, vxArr);
+    }
+    if (hasTearPlastic) {
+      const tc = mesh.tearConfig;
+      const trArr = new ArrayBuffer(32);
+      const tu = new Uint32Array(trArr), tf = new Float32Array(trArr);
+      tu[0] = mesh.F; tu[1] = mesh.H;
+      tu[2] = tc.enableTear ? 1 : 0; tu[3] = tc.enablePlastic ? 1 : 0;
+      tf[4] = tc.yieldThresh; tf[5] = tc.yieldRate; tf[6] = tc.tearThresh; tf[7] = tc.minDmScale;
+      this.device.queue.writeBuffer(this.tearUniformBuf, 0, trArr);
+    }
+
     const { eye, viewProj } = this.getCameraMatrices(width / Math.max(height, 1));
     const camArr = new Float32Array(52);
     camArr.set(viewProj, 0);
     camArr.set([eye[0], eye[1], eye[2], 1], 16);
     camArr.set([sp.x, sp.y, sp.z, sp.r], 20);
     const wireAlpha = st.wireAlphaOverride !== null ? st.wireAlphaOverride : (st.wireframe ? 0.55 : 0.0);
-    camArr.set([st.sphereYaw, wireAlpha, st.simTime, mesh.F], 24);
+    const cullTorn = (hasTearPlastic && !st.upsample) ? 1.0 : 0.0;
+    camArr.set([st.sphereYaw, wireAlpha, st.simTime, cullTorn], 24);
     camArr.set([st.pullTarget[0], st.pullTarget[1], st.pullTarget[2], st.pullActive ? 1 : 0], 28);
-    camArr.set([bx.x, bx.y, bx.z, bx.active ? 1.0 : 0.0], 32);
-    camArr.set([bx.hx, bx.hy, bx.hz, 0], 36);
+    camArr.set([bx.x, bx.y, bx.z, (bx.active || hasGpuRigid) ? 1.0 : 0.0], 32);
+    camArr.set([bx.hx, bx.hy, bx.hz, hasGpuRigid ? 1.0 : 0.0], 36);
     camArr.set([bxR0[0], bxR0[1], bxR0[2], 0], 40);
     camArr.set([bxR1[0], bxR1[1], bxR1[2], 0], 44);
     camArr.set([bxR2[0], bxR2[1], bxR2[2], 0], 48);
@@ -1290,6 +1554,8 @@ class TinyNedoDemo {
     const wgEdge = Math.ceil(mesh.E / 64);
     const wgT = Math.ceil(mesh.T / 64);
     const wgC = Math.ceil(mesh.C / 64);
+    const wgS2 = Math.ceil(Math.max(mesh.S2, 1) / 64);
+    const wgS2W = Math.ceil((Math.max(mesh.S2, 1) * 32) / 64);
     const wgH = Math.ceil(HASH_TABLE_SIZE / 64);
 
     // ONE GPUCommandEncoder: VT+EE Broadphase + K x [Cloth/Tet Grad -> V-Cycle Tiny-NeDO -> VT+EE Planar-DAT] + Render!
@@ -1330,6 +1596,8 @@ class TinyNedoDemo {
         runInd(this.pDatVtTrunc, this.bgs.datVtTrunc, 0);
         if (enableEE) runInd(this.pDatEeTrunc, this.bgs.datEeTrunc, 16);
         run(this.pDatApplyPred, this.bgs.datApplyPred, wgV);
+        if (hasGpuRigid) run(this.pRigidProject, this.bgs.rigidProject, wgV);
+        if (hasVoxelSdf) run(this.pVoxelSdfProject, this.bgs.voxelProject, wgV);
 
         for (let k = 0; k < iterations; k++) {
           run(this.pVertexGrad, this.bgs.vertexGrad, wgV);
@@ -1337,12 +1605,24 @@ class TinyNedoDemo {
           if (mesh.T > 0) run(this.pTetElastic, this.bgs.tetElastic, wgT);
           runInd(this.pVtContactGrad, this.bgs.vtContactGrad, 0);
           if (enableEE) runInd(this.pEeContactGrad, this.bgs.eeContactGrad, 16);
+          if (hasGpuRigid) {
+            run(this.pRigidClear, this.bgs.rigidClear, 1);
+            run(this.pRigidCouple, this.bgs.rigidCouple, wgV);
+          }
+          if (hasVoxelSdf) run(this.pVoxelSdfGrad, this.bgs.voxelGrad, wgV);
 
-          // Tiny-NeDO v2 (2-Level V-Cycle + f16 SRAM Cache!)
+          // Tiny-NeDO v3 (3-Level Multigrid V-Cycle + f16 SRAM Cache!)
           run(this.pNedoReduce, this.bgs.nedoReduce, wgV);
           run(this.pNedoEncode, this.bgs.nedoEncode, wgV);
           run(this.pNedoRestrict, this.bgs.nedoRestrict, wgV);
           run(this.pNedoCoarse1, this.bgs.nedoCoarse1, wgC);
+          if (this.isV3 && mesh.S2 > 0) {
+            run(this.pSuperClear, this.bgs.superClear, wgS2W);
+            run(this.pSuperRestrict, this.bgs.superRestrict, wgC);
+            run(this.pSuperHop1, this.bgs.superHop1, wgS2);
+            run(this.pSuperHop2, this.bgs.superHop2, wgS2);
+            run(this.pSuperProlong, this.bgs.superProlong, wgC);
+          }
           run(this.pNedoCoarse2, this.bgs.nedoCoarse2, wgC);
           run(this.pNedoProlong, this.bgs.nedoProlong, wgV);
           run(this.pNedoUpdate, this.bgs.nedoUpdate, wgV);
@@ -1353,9 +1633,16 @@ class TinyNedoDemo {
           runInd(this.pDatVtTrunc, this.bgs.datVtTrunc, 0);
           if (enableEE) runInd(this.pDatEeTrunc, this.bgs.datEeTrunc, 16);
           run(this.pDatApply, this.bgs.datApply, wgV);
+          if (hasGpuRigid) run(this.pRigidProject, this.bgs.rigidProject, wgV);
+          if (hasVoxelSdf) run(this.pVoxelSdfProject, this.bgs.voxelProject, wgV);
           run(this.pDatCommitScale, this.bgs.datCommitScale, 1);
         }
         run(this.pFinishStep, this.bgs.finishStep, wgV);
+        if (hasGpuRigid) run(this.pRigidIntegrate, this.bgs.rigidIntegrate, 1);
+        if (hasTearPlastic) {
+          run(this.pTearPlastic, this.bgs.tearPlastic, wgF);
+          if (mesh.H > 0) run(this.pTearHinges, this.bgs.tearHinges, Math.ceil(mesh.H / 64));
+        }
       }
     }
 
@@ -1394,10 +1681,15 @@ class TinyNedoDemo {
       rpass.setVertexBuffer(0, this.sphereVertBuf);
       rpass.draw(this.sphereVertCount);
     }
-    if (bx.active) {
+    if (bx.active || hasGpuRigid) {
       rpass.setPipeline(this.rpBox);
       rpass.setVertexBuffer(0, this.boxVertBuf);
       rpass.draw(this.boxVertCount);
+    }
+    if (hasVoxelSdf) {
+      rpass.setPipeline(this.rpSdfMesh);
+      rpass.setVertexBuffer(0, this.sdfMeshVertBuf);
+      rpass.draw(this.sdfMeshVertCount);
     }
 
     rpass.setPipeline(this.rpCloth);
@@ -1455,40 +1747,60 @@ async function boot() {
       ? "./shaders/tiny_nedo_v2_f16.wgsl"
       : "./shaders/tiny_nedo_v2.wgsl";
 
-  // Prefer Tiny-NeDO v2 (V-Cycle) weights; seamlessly fall back to v1 zero-padded if v2 not yet exported
-  let wModelTag = "v2 V-Cycle";
+  // Prefer Tiny-NeDO v3 (3-Level V-Cycle, 26.8 KB f16); fall back cleanly to v2 (22.5 KB f16)
+  let wModelTag = "v3 3-Level";
+  let isV3 = false;
   let weightBytes = null;
-  const v2Res = await fetch(`./weights/tiny_nedo_v2_w32.${ext}.bin`, noCache);
-  if (v2Res.ok) {
-    weightBytes = await v2Res.arrayBuffer();
-  } else {
-    wModelTag = "v1 (V-Cycle standby)";
-    const v1Res = await fetch(`./weights/tiny_nedo_w32.${ext}.bin`, noCache);
-    if (!v1Res.ok) throw new Error(`Failed to load weights/tiny_nedo_w32.${ext}.bin`);
-    const v1Buf = await v1Res.arrayBuffer();
-    const elemBytes = hasF16 ? 2 : 4;
-    const padded = new Uint8Array(EXPECTED_V2_WEIGHTS * elemBytes);
-    padded.set(new Uint8Array(v1Buf));
-    weightBytes = padded.buffer;
+  const elemBytes = hasF16 ? 2 : 4;
+  const v3Res = await fetch(`./weights/tiny_nedo_v3_w32.${ext}.bin`, noCache);
+  if (v3Res.ok) {
+    const buf = await v3Res.arrayBuffer();
+    if (buf.byteLength === EXPECTED_V3_WEIGHTS * elemBytes) {
+      weightBytes = buf;
+      isV3 = true;
+    }
+  }
+  if (!weightBytes) {
+    wModelTag = "v2 2-Level";
+    const v2Res = await fetch(`./weights/tiny_nedo_v2_w32.${ext}.bin`, noCache);
+    if (v2Res.ok) {
+      weightBytes = await v2Res.arrayBuffer();
+    } else {
+      wModelTag = "v1 (V-Cycle standby)";
+      const v1Res = await fetch(`./weights/tiny_nedo_w32.${ext}.bin`, noCache);
+      if (!v1Res.ok) throw new Error(`Failed to load weights/tiny_nedo_w32.${ext}.bin`);
+      const v1Buf = await v1Res.arrayBuffer();
+      const padded = new Uint8Array(EXPECTED_V2_WEIGHTS * elemBytes);
+      padded.set(new Uint8Array(v1Buf));
+      weightBytes = padded.buffer;
+    }
   }
 
-  const expectedBytes = EXPECTED_V2_WEIGHTS * (hasF16 ? 2 : 4);
+  const expectedBytes = (isV3 ? EXPECTED_V3_WEIGHTS : EXPECTED_V2_WEIGHTS) * elemBytes;
   if (weightBytes.byteLength !== expectedBytes) {
     showErr(`Weight byte mismatch: expected ${expectedBytes} B (${ext}), got ${weightBytes.byteLength} B`);
     return;
   }
 
-  const [physics, tet, nedo, dat, upsample, normals, render] = await Promise.all([
+  const [physics, tet, nedo, superV3, rigid, voxel, tear, dat, upsample, normals, render] = await Promise.all([
     fetch("./shaders/physics_grad.wgsl", noCache).then((r) => r.text()),
     fetch("./shaders/tet_grad.wgsl", noCache).then((r) => r.text()),
     fetch(nedoShaderUrl, noCache).then((r) => r.text()),
+    fetch("./shaders/tiny_nedo_v3_super.wgsl", noCache).then((r) => r.text()),
+    fetch("./shaders/rigid_couple.wgsl", noCache).then((r) => r.text()),
+    fetch("./shaders/voxel_sdf.wgsl", noCache).then((r) => r.text()),
+    fetch("./shaders/tear_plastic.wgsl", noCache).then((r) => r.text()),
     fetch("./shaders/planar_dat.wgsl", noCache).then((r) => r.text()),
     fetch("./shaders/upsample_cage.wgsl", noCache).then((r) => r.text()),
     fetch("./shaders/normals.wgsl", noCache).then((r) => r.text()),
     fetch("./shaders/render.wgsl", noCache).then((r) => r.text()),
   ]);
 
-  const demo = new TinyNedoDemo(device, context, format, { physics, tet, nedo, dat, upsample, normals, render }, weightBytes, hasF16);
+  const demo = new TinyNedoDemo(
+    device, context, format,
+    { physics, tet, nedo, superV3, rigid, voxel, tear, dat, upsample, normals, render },
+    weightBytes, hasF16, isV3,
+  );
   window.__tinyNedoDemo = demo;
 
   // Report exact WGSL diagnostics immediately if any module fails to compile
@@ -1501,8 +1813,9 @@ async function boot() {
 
   const precBadge = document.getElementById("stat-precision");
   const archEl = document.getElementById("stat-arch");
+  const kbStr = (weightBytes.byteLength / 1024).toFixed(1);
   if (precBadge) precBadge.textContent = hasSubgroups ? "FP16 SRAM + SG" : (hasF16 ? "FP16 SRAM" : "FP32");
-  if (archEl) archEl.textContent = `${wModelTag} · ${hasF16 ? "22.5 KB f16" : "45.1 KB f32"} · VT+EE DAT + Tets + ABD`;
+  if (archEl) archEl.textContent = `${wModelTag} · ${kbStr} KB ${ext} · 2-Way Rigid + 3D SDF + Tearing`;
 
   const cleanMode = params.get("clean") === "1";
   const showcaseMode = params.get("showcase") === "1";
@@ -1577,13 +1890,20 @@ async function boot() {
   const statMesh = document.getElementById("stat-mesh");
   const statTime = document.getElementById("stat-time");
 
+  const btnUpsample = document.getElementById("btn-upsample");
+  const syncUpsampleBtn = () => {
+    btnUpsample.classList.toggle("active", demo.state.upsample);
+    btnUpsample.textContent = demo.state.upsample ? "4× Subdiv: ON" : "4× Subdiv: OFF";
+  };
+
   const updateMeshBadge = () => {
     const m = demo.mesh;
     const rendTris = demo.state.upsample ? m.fineF : m.F;
     const tetStr = m.T > 0 ? ` · ${m.T.toLocaleString()} tets` : "";
-    statMesh.textContent = `${m.N.toLocaleString()} verts (${m.C} clusters${tetStr}) → ${rendTris.toLocaleString()} tris`;
+    const supStr = demo.isV3 ? `/${m.S2}` : "";
+    statMesh.textContent = `${m.N.toLocaleString()} verts (${m.C}${supStr} cl${tetStr}) → ${rendTris.toLocaleString()} tris`;
+    syncUpsampleBtn();
   };
-  updateMeshBadge();
 
   const wireGroup = (selector, onSelect) => {
     const btns = Array.from(document.querySelectorAll(selector));
@@ -1598,6 +1918,15 @@ async function boot() {
   wireGroup("[data-iters]", (v) => { demo.state.iterations = Number(v); });
   wireGroup("[data-mode]", (v) => { demo.state.mode = v; });
 
+  const initScene = params.get("scene");
+  if (initScene) {
+    demo.loadScene(initScene);
+    document.querySelectorAll("[data-scene]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.val === initScene);
+    });
+  }
+  updateMeshBadge();
+
   const btnEE = document.getElementById("btn-ee");
   btnEE.addEventListener("click", () => {
     demo.state.enableEE = !demo.state.enableEE;
@@ -1605,11 +1934,8 @@ async function boot() {
     btnEE.textContent = demo.state.enableEE ? "EE Contact: ON" : "EE Contact: OFF";
   });
 
-  const btnUpsample = document.getElementById("btn-upsample");
   btnUpsample.addEventListener("click", () => {
     demo.state.upsample = !demo.state.upsample;
-    btnUpsample.classList.toggle("active", demo.state.upsample);
-    btnUpsample.textContent = demo.state.upsample ? "4× Subdiv: ON" : "4× Subdiv: OFF";
     updateMeshBadge();
   });
 

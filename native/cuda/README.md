@@ -1,6 +1,9 @@
-# tinyNeDO Native NVIDIA CUDA (`wmma` FP16 Tensor Cores + CUDA Graphs)
+# tinyNeDO Native NVIDIA CUDA (`wmma` FP16 Tensor Cores + Batched RL)
 
-Native CUDA + PyTorch C++ extension with `16×16×16` FP16 Tensor Core (`nvcuda::wmma`) MLP kernels (`45.6 KB` static SM shared memory), warp-shuffle reductions, and zero-overhead CUDA Graph capture.
+Native CUDA + PyTorch C++ extensions with `16×16×16` FP16 Tensor Core (`nvcuda::wmma`) MLP kernels (`45.6 KB` static SM shared memory), warp-shuffle reductions, 3-level V-cycle support, and zero-overhead CUDA Graph capture:
+
+- **Single-Mesh Solver (`bench_cuda.py`):** Up to `200K+` vertices (`400K` tris), `498 FPS` on `1.1K` verts and `115 FPS` on `16.4K` verts (`Tesla T4`).
+- **Batched Multi-Env RL (`BatchedTinyNedoEnv` / `bench_batched_rl.py`):** 2D-grid `(ceil(N/64), B)` parallel cloth-folding RL environments (`B = 1..1024`) with selective GPU resets, dual-gripper pin actions `[B, 6]`, dense folding rewards `[B]`, and **25,507 env-steps/s** at `B = 1024` (`262K` verts) in one CUDA Graph.
 
 ## Build & Benchmark
 
@@ -8,4 +11,5 @@ Native CUDA + PyTorch C++ extension with `16×16×16` FP16 Tensor Core (`nvcuda:
 cd native/cuda
 pip install --no-build-isolation -e .
 python3 bench_cuda.py ../../weights/tiny_nedo_v2_w32.f16.bin ../../weights/tiny_nedo_v2_w32.f32.bin cuda_benchmark.json
+python3 bench_batched_rl.py ../../weights/tiny_nedo_v3_w32.f16.bin batched_rl_benchmark.json
 ```
