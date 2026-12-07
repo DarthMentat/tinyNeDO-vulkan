@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tiny-NeDO v2 · 60 FPS WebGPU Physics Sandbox</title>
+  <style>
+    :root {
+      --bg: #131519;
+      --panel: rgba(20, 23, 29, 0.84);
+      --border: rgba(255, 255, 255, 0.10);
+      --text: #eef1f6;
+      --muted: #9aa3b2;
+      --accent: #68a4ff;
+      --accent-bg: rgba(104, 164, 255, 0.18);
+      --ok: #5be0a0;
+      --ok-bg: rgba(91, 224, 160, 0.16);
+      --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: var(--bg); color: var(--text); font-family: var(--sans); }
+    #viewport { width: 100vw; height: 100vh; display: block; cursor: grab; touch-action: none; }
+    #viewport:active { cursor: grabbing; }
+    body.clean .hud { display: none !important; }
+    body.clean #viewport { cursor: none; object-fit: contain; background: var(--bg); }
+
+    .hud {
+      position: fixed;
+      top: 16px;
+      left: 16px;
+      width: 348px;
+      background: var(--panel);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 13px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      user-select: none;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+    }
+    .title-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .title { font-size: 14px; font-weight: 600; letter-spacing: -0.01em; }
+    .badges { display: flex; gap: 5px; align-items: center; }
+    .badge {
+      font-family: var(--mono); font-size: 10.5px; color: var(--accent);
+      background: var(--accent-bg); padding: 2px 7px; border-radius: 999px;
+    }
+    .badge.ok { color: var(--ok); background: var(--ok-bg); }
+    .subtitle { font-size: 11px; color: var(--muted); line-height: 1.35; margin-top: 2px; }
+
+    .stats {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 5px 8px;
+      padding: 8px 10px; border-radius: 8px; background: rgba(255, 255, 255, 0.035);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      font-family: var(--mono); font-size: 10.5px;
+    }
+    .stat-label { color: var(--muted); font-size: 9px; text-transform: uppercase; letter-spacing: 0.05em; }
+    .stat-val { color: var(--text); margin-top: 2px; font-weight: 500; }
+    .stat-wide { grid-column: 1 / -1; }
+
+    .section { display: flex; flex-direction: column; gap: 5px; }
+    .label { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+    .btn-row { display: flex; gap: 5px; flex-wrap: wrap; }
+    .scene-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+    button {
+      flex: 1; min-width: 0;
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 5px 6px;
+      font-size: 11px;
+      font-family: var(--sans);
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    button:hover { background: rgba(255, 255, 255, 0.10); }
+    button.active {
+      background: var(--accent-bg);
+      border-color: rgba(104, 164, 255, 0.55);
+      color: #b7d4ff;
+      font-weight: 500;
+    }
+    .hint { font-size: 10.5px; color: var(--muted); border-top: 1px solid var(--border); padding-top: 7px; line-height: 1.4; }
+    .hint kbd {
+      font-family: var(--mono); font-size: 9.5px; background: rgba(255, 255, 255, 0.08);
+      padding: 1px 4px; border-radius: 4px; color: var(--text);
+    }
+    #error-banner {
+      display: none;
+      position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+      max-width: 720px; padding: 10px 16px; border-radius: 8px;
+      background: rgba(185, 28, 28, 0.92); color: #fff; font-family: var(--mono); font-size: 12px;
+      border: 1px solid rgba(255, 255, 255, 0.2); z-index: 99;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="viewport"></canvas>
+
+  <aside class="hud">
+    <div>
+      <div class="title-row">
+        <span class="title">Tiny-NeDO v2 WebGPU</span>
+        <div class="badges">
+          <span class="badge ok" id="stat-precision">FP16</span>
+          <span class="badge" id="stat-fps">-- FPS</span>
+        </div>
+      </div>
+      <div class="subtitle" id="stat-arch">11.2K params · 2-Level V-Cycle · VT+EE Planar-DAT + Tets + ABD</div>
+    </div>
+
+    <div class="stats">
+      <div>
+        <div class="stat-label">Frame Time</div>
+        <div class="stat-val" id="stat-ms">-- ms</div>
+      </div>
+      <div>
+        <div class="stat-label">Sim Clock</div>
+        <div class="stat-val" id="stat-time">t = 0.00 s</div>
+      </div>
+      <div class="stat-wide">
+        <div class="stat-label">Mesh (Coarse Cage → Render)</div>
+        <div class="stat-val" id="stat-mesh">--</div>
+      </div>
+      <div class="stat-wide">
+        <div class="stat-label">Schedule</div>
+        <div class="stat-val" id="stat-sim">2×1/120s · 6 iters · VT+EE</div>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="label">Scene</div>
+      <div class="scene-grid">
+        <button data-scene data-val="sphere3" class="active">3-Layer Sphere</button>
+        <button data-scene data-val="trampoline">Cloth + Jelly</button>
+        <button data-scene data-val="jelly">Soft Jelly</button>
+        <button data-scene data-val="abd_box">ABD Box + Cloth</button>
+        <button data-scene data-val="curtain">Curtain</button>
+        <button data-scene data-val="pull">Cloth Table</button>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="label">Substeps &amp; Tiny-NeDO Iterations</div>
+      <div class="btn-row">
+        <button data-substeps data-val="1">1×60Hz</button>
+        <button data-substeps data-val="2" class="active">2×120Hz</button>
+        <button data-substeps data-val="3">3×180Hz</button>
+      </div>
+      <div class="btn-row">
+        <button data-iters data-val="4">4 it</button>
+        <button data-iters data-val="6" class="active">6 it</button>
+        <button data-iters data-val="10">10 it</button>
+        <button data-iters data-val="16">16 it</button>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="label">Interaction &amp; Solver</div>
+      <div class="btn-row">
+        <button data-mode data-val="orbit" class="active">Orbit</button>
+        <button data-mode data-val="pull">Pinch Soft</button>
+        <button data-mode data-val="collider">Drag Collider</button>
+      </div>
+      <div class="btn-row">
+        <button id="btn-ee" class="active">EE Contact: ON</button>
+        <button id="btn-upsample" class="active">4× Subdiv: ON</button>
+        <button id="btn-wire">Wireframe</button>
+      </div>
+      <div class="btn-row">
+        <button id="btn-pause">Pause</button>
+        <button id="btn-step">Step</button>
+        <button id="btn-reset">Reset</button>
+      </div>
+    </div>
+
+    <div class="hint">
+      Drag to orbit · <kbd>Shift</kbd>+drag for soft Gaussian pinch · <b>Drag Collider</b> grabs &amp; flings the sphere/ABD block.
+    </div>
+  </aside>
+
+  <div id="error-banner"></div>
+  <script type="module" src="./demo.js"></script>
+</body>
+</html>

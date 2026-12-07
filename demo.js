@@ -1,0 +1,1697 @@
+/**
+ * Tiny-NeDO v2 60 FPS Live WebGPU Interactive Physics Sandbox
+ * ============================================================
+ * - 2-Level Geometric Multigrid V-Cycle Tiny-NeDO v2 (11.2K params)
+ * - Automatic `shader-f16` (22.5 KB) with Stage 1 + Stage 3 on-chip workgroup SRAM caching
+ *   and full `f32` accumulation (zero quality loss, automatic `f32` fallback)
+ * - Zero-readback GPU VT + EE self-contact & Planar-DAT truncation
+ * - Unified Cloth Membranes + Volumetric Heterogeneous Neo-Hookean Tetrahedra + Oriented Rigid ABD Box
+ * - Soft Gaussian finger pinch + interactive 3D Collider grab & throw!
+ */
+
+const EXPECTED_V2_WEIGHTS = 11272;
+const EXPECTED_V1_WEIGHTS = 9160;
+const HASH_TABLE_SIZE = 16384;
+const MAX_VT_PAIRS = 65536;
+const MAX_EE_PAIRS = 65536;
+
+// --- Minimal 3D Linear Algebra (Column-Major Mat4 for WGSL) ---
+function vec3Sub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+function vec3Add(a, b) { return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]; }
+function vec3Scale(a, s) { return [a[0] * s, a[1] * s, a[2] * s]; }
+function vec3Dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+function vec3Cross(a, b) {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+function vec3Len(a) { return Math.hypot(a[0], a[1], a[2]); }
+function vec3Norm(a) { const l = vec3Len(a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; }
+
+function eulerBasis(pitch, yaw, roll) {
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const cy = Math.cos(yaw), sy = Math.sin(yaw);
+  const cr = Math.cos(roll), sr = Math.sin(roll);
+  // R = Ry * Rx * Rz -> columns are local X, Y, Z axes in world space
+  const r0 = [cy * cr + sy * sp * sr, cp * sr, -sy * cr + cy * sp * sr];
+  const r1 = [-cy * sr + sy * sp * cr, cp * cr, sy * sr + cy * sp * cr];
+  const r2 = [sy * cp, -sp, cy * cp];
+  return [vec3Norm(r0), vec3Norm(r1), vec3Norm(r2)];
+}
+
+function mat4Perspective(fovy, aspect, near, far) {
+  const f = 1.0 / Math.tan(fovy * 0.5);
+  const nf = 1.0 / (near - far);
+  return new Float32Array([
+    f / aspect, 0, 0, 0,
+    0, f, 0, 0,
+    0, 0, far * nf, -1,
+    0, 0, far * near * nf, 0,
+  ]);
+}
+
+function mat4LookAt(eye, target, up) {
+  const z = vec3Norm(vec3Sub(eye, target));
+  const x = vec3Norm(vec3Cross(up, z));
+  const y = vec3Cross(z, x);
+  return new Float32Array([
+    x[0], y[0], z[0], 0,
+    x[1], y[1], z[1], 0,
+    x[2], y[2], z[2], 0,
+    -vec3Dot(x, eye), -vec3Dot(y, eye), -vec3Dot(z, eye), 1,
+  ]);
+}
+
+function mat4Mul(a, b) {
+  const out = new Float32Array(16);
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      out[c * 4 + r] =
+        a[0 * 4 + r] * b[c * 4 + 0] +
+        a[1 * 4 + r] * b[c * 4 + 1] +
+        a[2 * 4 + r] * b[c * 4 + 2] +
+        a[3 * 4 + r] * b[c * 4 + 3];
+    }
+  }
+  return out;
+}
+
+// --- Static Render Meshes (Unit Sphere + Unit Box with normals) ---
+function buildUnitSphere(stacks = 28, slices = 44) {
+  const verts = [];
+  for (let i = 0; i < stacks; i++) {
+    const phi0 = (i / stacks) * Math.PI;
+    const phi1 = ((i + 1) / stacks) * Math.PI;
+    for (let j = 0; j < slices; j++) {
+      const th0 = (j / slices) * Math.PI * 2;
+      const th1 = ((j + 1) / slices) * Math.PI * 2;
+      const pt = (p, t) => [Math.sin(p) * Math.cos(t), Math.cos(p), Math.sin(p) * Math.sin(t)];
+      const a = pt(phi0, th0), b = pt(phi1, th0), c = pt(phi1, th1), d = pt(phi0, th1);
+      verts.push(...a, ...b, ...c, ...a, ...c, ...d);
+    }
+  }
+  return new Float32Array(verts);
+}
+
+function buildUnitBox() {
+  const faces = [
+    { n: [1, 0, 0], c: [[1, -1, -1], [1, 1, -1], [1, 1, 1], [1, -1, 1]] },
+    { n: [-1, 0, 0], c: [[-1, -1, 1], [-1, 1, 1], [-1, 1, -1], [-1, -1, -1]] },
+    { n: [0, 1, 0], c: [[-1, 1, -1], [-1, 1, 1], [1, 1, 1], [1, 1, -1]] },
+    { n: [0, -1, 0], c: [[-1, -1, 1], [-1, -1, -1], [1, -1, -1], [1, -1, 1]] },
+    { n: [0, 0, 1], c: [[-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]] },
+    { n: [0, 0, -1], c: [[1, -1, -1], [-1, -1, -1], [-1, 1, -1], [1, 1, -1]] },
+  ];
+  const out = [];
+  for (const f of faces) {
+    const [a, b, c, d] = f.c;
+    for (const v of [a, b, c, a, c, d]) out.push(...v, ...f.n);
+  }
+  return new Float32Array(out);
+}
+
+// --- Unified Scene Builder (Cloth + Volumetric Neo-Hookean Tets + 2-Level V-Cycle Graph) ---
+const LAYER_PALETTE = [
+  [0.82, 0.36, 0.28], // Warm terracotta
+  [0.32, 0.56, 0.80], // Studio cobalt
+  [0.88, 0.84, 0.74], // Warm linen ivory
+];
+
+function buildScene(preset) {
+  const posArr = [];      // [N * 4]: x, y, z, mass
+  const restArr = [];     // [N * 4]: rx, ry, rz, layer_id
+  const pinArr = [];      // [N]
+  const metaArr = [];     // [N * 4]: r, g, b, mat_type (0.5=cloth, 0.9=jelly)
+  const clusterIdArr = [];// [N]
+  const faceList = [];    // { a, b, c, isCloth }
+  const tetList = [];     // { v: [4], E, nu }
+  const graphEdges = [];  // all fine edges (cloth + interior tet) for Tiny-NeDO CSR
+  const surfEdgeMap = new Map();
+
+  let layerCounter = 0;
+  let clusterOffset = 0;
+  let mu = 24.0, ka = 40.0, kb = 1.6e-3, friction = 0.65, damping = 0.55;
+  let contactK = 3200.0, sdfK = 5000.0, contactR = 0.0085, queryRadius = 0.020;
+  let maxEdgeStep = 0.036;
+
+  // Dynamic colliders (both interactive & draggable!)
+  let sphere = { x: 0, y: 0.23, z: 0, r: 0.0, vx: 0, vy: 0, vz: 0, spin: false, swing: false };
+  let box = {
+    active: false, x: 0, y: 0.20, z: 0, hx: 0.20, hy: 0.14, hz: 0.20,
+    pitch: 0, yaw: 0, roll: 0, vx: 0, vy: 0, vz: 0, dynamic: false,
+  };
+
+  function addClothGrid({
+    nx, ny, sizeX, sizeY, y0, vertical = false, color, pinFn = () => false,
+    density = 0.22, yaw = 0, scale = 1.0,
+  }) {
+    const vOff = posArr.length / 4;
+    const layerId = layerCounter++;
+    const patch = 4;
+    const cx = Math.ceil(nx / patch), cy = Math.ceil(ny / patch);
+    const cosY = Math.cos(yaw), sinY = Math.sin(yaw);
+    maxEdgeStep = Math.max(maxEdgeStep, (sizeX * scale) / (nx - 1), (sizeY * scale) / (ny - 1));
+
+    for (let ix = 0; ix < nx; ix++) {
+      for (let iz = 0; iz < ny; iz++) {
+        const u = ix / (nx - 1) - 0.5;
+        const w = iz / (ny - 1) - 0.5;
+        let px, py, pz;
+        if (!vertical) {
+          const rx = u * sizeX * scale;
+          const rz = w * sizeY * scale;
+          px = cosY * rx - sinY * rz;
+          py = y0;
+          pz = sinY * rx + cosY * rz;
+        } else {
+          px = u * sizeX * scale;
+          py = y0 - (iz / (ny - 1)) * sizeY * scale;
+          pz = 0.02 * Math.sin(u * 6.0);
+        }
+        posArr.push(px, py, pz, 0);
+        restArr.push(px, py, pz, layerId);
+        pinArr.push(pinFn(ix, iz, nx, ny) ? 1.0 : 0.0);
+        metaArr.push(color[0], color[1], color[2], 0.5);
+        clusterIdArr.push(clusterOffset + Math.floor(ix / patch) * cy + Math.floor(iz / patch));
+      }
+    }
+    clusterOffset += cx * cy;
+
+    const localFaces = [];
+    for (let ix = 0; ix < nx - 1; ix++) {
+      for (let iz = 0; iz < ny - 1; iz++) {
+        const i00 = vOff + ix * ny + iz;
+        const i10 = vOff + (ix + 1) * ny + iz;
+        const i01 = vOff + ix * ny + (iz + 1);
+        const i11 = vOff + (ix + 1) * ny + (iz + 1);
+        if ((ix + iz) % 2 === 0) {
+          localFaces.push([i00, i10, i11], [i00, i11, i01]);
+        } else {
+          localFaces.push([i00, i10, i01], [i10, i11, i01]);
+        }
+      }
+    }
+    // Accumulate vertex mass from triangle areas
+    const getP = (i) => [posArr[i * 4], posArr[i * 4 + 1], posArr[i * 4 + 2]];
+    for (const [a, b, c] of localFaces) {
+      faceList.push({ a, b, c, isCloth: true });
+      const area = Math.max(0.5 * vec3Len(vec3Cross(vec3Sub(getP(b), getP(a)), vec3Sub(getP(c), getP(a)))), 1e-8);
+      posArr[a * 4 + 3] += (area / 3) * density;
+      posArr[b * 4 + 3] += (area / 3) * density;
+      posArr[c * 4 + 3] += (area / 3) * density;
+    }
+    for (let i = vOff; i < posArr.length / 4; i++) {
+      posArr[i * 4 + 3] = Math.max(posArr[i * 4 + 3], 1e-5);
+    }
+  }
+
+  function addTetCube({
+    nx, ny, nz, sizeX, sizeY, sizeZ, center, density = 600.0,
+    E_outer = 16000.0, E_core = 240000.0, nu = 0.37,
+    outerColor = [0.22, 0.78, 0.64], coreColor = [0.95, 0.52, 0.25],
+    tilt = [0.18, 0.35, -0.14],
+  }) {
+    const vOff = posArr.length / 4;
+    const layerId = layerCounter++;
+    const patch = 2;
+    const cy = Math.ceil(ny / patch), cz = Math.ceil(nz / patch);
+    const [ax, ay, az] = eulerBasis(tilt[0], tilt[1], tilt[2]);
+    maxEdgeStep = Math.max(maxEdgeStep, sizeX / (nx - 1), sizeY / (ny - 1), sizeZ / (nz - 1));
+
+    const idx = (i, j, k) => vOff + i * (ny * nz) + j * nz + k;
+    for (let i = 0; i < nx; i++) {
+      for (let j = 0; j < ny; j++) {
+        for (let k = 0; k < nz; k++) {
+          const lx = (i / (nx - 1) - 0.5) * sizeX;
+          const ly = (j / (ny - 1) - 0.5) * sizeY;
+          const lz = (k / (nz - 1) - 0.5) * sizeZ;
+          const px = center[0] + lx * ax[0] + ly * ay[0] + lz * az[0];
+          const py = center[1] + lx * ax[1] + ly * ay[1] + lz * az[1];
+          const pz = center[2] + lx * ax[2] + ly * ay[2] + lz * az[2];
+          posArr.push(px, py, pz, 0);
+          restArr.push(px, py, pz, layerId);
+          pinArr.push(0.0);
+          // Visual gradient showing softer outer shell vs stiffer inner core feel
+          const radial = Math.hypot(i / (nx - 1) - 0.5, j / (ny - 1) - 0.5, k / (nz - 1) - 0.5);
+          const blend = Math.max(0, Math.min(1, (radial - 0.22) * 2.5));
+          const col = [
+            coreColor[0] * (1 - blend) + outerColor[0] * blend,
+            coreColor[1] * (1 - blend) + outerColor[1] * blend,
+            coreColor[2] * (1 - blend) + outerColor[2] * blend,
+          ];
+          metaArr.push(col[0], col[1], col[2], 0.92); // mat_type >= 0.75 => glossy jelly PBR
+          clusterIdArr.push(clusterOffset + Math.floor(i / patch) * (cy * cz) + Math.floor(j / patch) * cz + Math.floor(k / patch));
+        }
+      }
+    }
+    clusterOffset += Math.ceil(nx / patch) * cy * cz;
+
+    const getP = (i) => [posArr[i * 4], posArr[i * 4 + 1], posArr[i * 4 + 2]];
+    const bFaceMap = new Map();
+    const regTet = (raw) => {
+      let [v0, v1, v2, v3] = raw;
+      const p0 = getP(v0), p1 = getP(v1), p2 = getP(v2), p3 = getP(v3);
+      let det = vec3Dot(vec3Sub(p1, p0), vec3Cross(vec3Sub(p2, p0), vec3Sub(p3, p0)));
+      if (det < 0) { const tmp = v1; v1 = v2; v2 = tmp; det = -det; }
+      const vol = Math.max(det / 6.0, 1e-8);
+      // Heterogeneous stiffness: inner 35% core is E_core (up to 15:1 contrast!)
+      const cxT = (p0[0] + p1[0] + p2[0] + p3[0]) * 0.25 - center[0];
+      const cyT = (p0[1] + p1[1] + p2[1] + p3[1]) * 0.25 - center[1];
+      const czT = (p0[2] + p1[2] + p2[2] + p3[2]) * 0.25 - center[2];
+      const rNorm = Math.hypot(cxT / (sizeX * 0.5), cyT / (sizeY * 0.5), czT / (sizeZ * 0.5));
+      const E = rNorm < 0.52 ? E_core : E_outer;
+      tetList.push({ v: [v0, v1, v2, v3], E, nu });
+
+      const mShare = (vol * density) / 4.0;
+      posArr[v0 * 4 + 3] += mShare; posArr[v1 * 4 + 3] += mShare;
+      posArr[v2 * 4 + 3] += mShare; posArr[v3 * 4 + 3] += mShare;
+
+      // Register all 6 tet edges in fine GNN graph
+      const vs = [v0, v1, v2, v3];
+      for (let a = 0; a < 4; a++) {
+        for (let b = a + 1; b < 4; b++) graphEdges.push([vs[a], vs[b]]);
+      }
+      // Track exterior boundary faces (appear in exactly 1 tet)
+      const tetFaces = [[v0, v1, v2, v3], [v0, v3, v1, v2], [v0, v2, v3, v1], [v1, v3, v2, v0]];
+      for (const [a, b, c, opp] of tetFaces) {
+        const key = [a, b, c].sort((x, y) => x - y).join("_");
+        if (bFaceMap.has(key)) bFaceMap.get(key).count++;
+        else bFaceMap.set(key, { a, b, c, opp, count: 1 });
+      }
+    };
+
+    for (let i = 0; i < nx - 1; i++) {
+      for (let j = 0; j < ny - 1; j++) {
+        for (let k = 0; k < nz - 1; k++) {
+          const v000 = idx(i, j, k), v100 = idx(i + 1, j, k);
+          const v010 = idx(i, j + 1, k), v110 = idx(i + 1, j + 1, k);
+          const v001 = idx(i, j, k + 1), v101 = idx(i + 1, j, k + 1);
+          const v011 = idx(i, j + 1, k + 1), v111 = idx(i + 1, j + 1, k + 1);
+          if ((i + j + k) % 2 === 0) {
+            regTet([v000, v100, v110, v101]); regTet([v000, v110, v010, v011]);
+            regTet([v000, v001, v101, v011]); regTet([v111, v110, v101, v011]);
+            regTet([v000, v110, v101, v011]);
+          } else {
+            regTet([v100, v110, v010, v111]); regTet([v000, v100, v010, v001]);
+            regTet([v100, v101, v111, v001]); regTet([v010, v011, v111, v001]);
+            regTet([v100, v010, v111, v001]);
+          }
+        }
+      }
+    }
+    for (let i = vOff; i < posArr.length / 4; i++) {
+      posArr[i * 4 + 3] = Math.max(posArr[i * 4 + 3], 1e-4);
+    }
+    // Orient boundary triangles outward & register as visual/contact faces (isCloth = false!)
+    for (const bf of bFaceMap.values()) {
+      if (bf.count !== 1) continue;
+      let { a, b, c, opp } = bf;
+      const pa = getP(a), pb = getP(b), pc = getP(c), po = getP(opp);
+      const n = vec3Cross(vec3Sub(pb, pa), vec3Sub(pc, pa));
+      if (vec3Dot(n, vec3Sub(pa, po)) < 0) { const tmp = b; b = c; c = tmp; }
+      faceList.push({ a, b, c, isCloth: false });
+    }
+  }
+
+  // --- Scene Presets ---
+  if (preset === "sphere3") {
+    sphere = { x: 0, y: 0.23, z: 0, r: 0.21, vx: 0, vy: 0, vz: 0, spin: true, swing: false };
+    mu = 24.0; ka = 40.0; kb = 1.8e-3; friction = 0.72;
+    for (let l = 0; l < 3; l++) {
+      addClothGrid({
+        nx: 27, ny: 27, sizeX: 1.02, sizeY: 1.02, y0: 0.46 + l * 0.015,
+        color: LAYER_PALETTE[l], yaw: l * 0.26, scale: 1.0 - l * 0.08,
+      });
+    }
+  } else if (preset === "trampoline") {
+    // Coupled Volumetric Neo-Hookean Jelly Cube dropping onto a taut Silk Trampoline!
+    mu = 52.0; ka = 85.0; kb = 2.4e-3; friction = 0.60; damping = 0.55;
+    contactK = 6500.0; sdfK = 8000.0; contactR = 0.010; queryRadius = 0.024;
+    addClothGrid({
+      nx: 25, ny: 25, sizeX: 1.12, sizeY: 1.12, y0: 0.34,
+      color: [0.34, 0.56, 0.82], density: 0.32,
+      pinFn: (ix, iz, nx, ny) =>
+        (ix <= 1 || ix >= nx - 2) && (iz <= 1 || iz >= ny - 2),
+    });
+    addTetCube({
+      nx: 6, ny: 6, nz: 6, sizeX: 0.28, sizeY: 0.28, sizeZ: 0.28,
+      center: [0.0, 0.64, 0.0], density: 42.0,
+      E_outer: 5200.0, E_core: 52000.0, nu: 0.36,
+      outerColor: [0.92, 0.42, 0.32], coreColor: [1.0, 0.78, 0.32],
+      tilt: [0.22, 0.45, -0.18],
+    });
+  } else if (preset === "jelly") {
+    // 8x8x8 Heterogeneous 10:1 Volumetric Neo-Hookean Jello bouncing & tumbling off a tilted ABD ramp!
+    friction = 0.25; damping = 0.22; contactK = 8000.0; sdfK = 28000.0; contactR = 0.009;
+    box = {
+      active: true, x: 0.05, y: 0.14, z: 0.0, hx: 0.26, hy: 0.07, hz: 0.26,
+      pitch: 0.12, yaw: 0.35, roll: -0.34, vx: 0, vy: 0, vz: 0, dynamic: false,
+    };
+    addTetCube({
+      nx: 8, ny: 8, nz: 8, sizeX: 0.34, sizeY: 0.34, sizeZ: 0.34,
+      center: [-0.04, 0.72, 0.0], density: 520.0,
+      E_outer: 4800.0, E_core: 48000.0, nu: 0.37,
+      outerColor: [0.20, 0.80, 0.64], coreColor: [0.95, 0.68, 0.25],
+      tilt: [0.24, 0.55, -0.18],
+    });
+  } else if (preset === "abd_box") {
+    // Hybrid Oriented Rigid ABD Box + 2-Layer Cloth (box tilts/rocks & can be dragged/flung!)
+    mu = 24.0; ka = 42.0; kb = 1.6e-3; friction = 0.68;
+    box = {
+      active: true, x: 0.0, y: 0.20, z: 0.0, hx: 0.22, hy: 0.16, hz: 0.22,
+      pitch: 0.18, yaw: 0.42, roll: 0.10, vx: 0, vy: 0, vz: 0, dynamic: true,
+    };
+    for (let l = 0; l < 2; l++) {
+      addClothGrid({
+        nx: 25, ny: 25, sizeX: 1.04, sizeY: 1.04, y0: 0.44 + l * 0.016,
+        color: LAYER_PALETTE[l + 1], yaw: l * 0.32, scale: 1.0 - l * 0.08,
+      });
+    }
+  } else if (preset === "pull") {
+    sphere = { x: 0, y: 0.08, z: 0, r: 0.14, vx: 0, vy: 0, vz: 0, spin: false, swing: false };
+    mu = 20.0; ka = 32.0; kb = 1.2e-3; friction = 0.55;
+    addClothGrid({ nx: 37, ny: 37, sizeX: 1.10, sizeY: 1.10, y0: 0.28, color: LAYER_PALETTE[0] });
+  } else {
+    // "curtain"
+    sphere = { x: 0, y: 0.48, z: -0.22, r: 0.17, vx: 0, vy: 0, vz: 0, spin: false, swing: true };
+    mu = 26.0; ka = 42.0; kb = 1.4e-3; friction = 0.45;
+    addClothGrid({
+      nx: 33, ny: 33, sizeX: 1.05, sizeY: 0.95, y0: 1.08, vertical: true,
+      color: LAYER_PALETTE[0],
+      pinFn: (ix, iz, nx) => iz === 0 && (ix === 0 || ix === nx - 1 || ix === Math.floor(nx / 2)),
+    });
+  }
+
+  const N = posArr.length / 4;
+  const F = faceList.length;
+  const T = tetList.length;
+  const positions = new Float32Array(posArr);
+  const restPos = new Float32Array(restArr);
+  const pinned = new Float32Array(pinArr);
+  const meta = new Float32Array(metaArr);
+  const clusterId = new Uint32Array(clusterIdArr);
+  const C = Math.max(1, clusterOffset);
+  const restExclR2 = (maxEdgeStep * 2.25) ** 2;
+
+  const faces = new Uint32Array(Math.max(F, 1) * 4);
+  const faceDmInv = new Float32Array(Math.max(F, 1) * 4);
+  const faceArea = new Float32Array(Math.max(F, 1));
+  const getP = (i) => [positions[i * 4], positions[i * 4 + 1], positions[i * 4 + 2]];
+
+  for (let fi = 0; fi < F; fi++) {
+    const { a, b, c, isCloth } = faceList[fi];
+    faces[fi * 4 + 0] = a; faces[fi * 4 + 1] = b; faces[fi * 4 + 2] = c; faces[fi * 4 + 3] = 0;
+
+    const p0 = getP(a), p1 = getP(b), p2 = getP(c);
+    const e1 = vec3Sub(p1, p0), e2 = vec3Sub(p2, p0);
+    const cr = vec3Cross(e1, e2);
+    const area = Math.max(0.5 * vec3Len(cr), 1e-8);
+    faceArea[fi] = isCloth ? area : 0.0; // 0 => skip in cloth_elastic_grad!
+
+    if (isCloth) {
+      const uAx = vec3Norm(e1);
+      const nAx = vec3Norm(cr);
+      const vAx = vec3Cross(nAx, uAx);
+      const dm00 = vec3Dot(e1, uAx), dm01 = vec3Dot(e2, uAx);
+      const dm10 = vec3Dot(e1, vAx), dm11 = vec3Dot(e2, vAx);
+      const invDet = 1.0 / (dm00 * dm11 - dm01 * dm10);
+      faceDmInv[fi * 4 + 0] = dm11 * invDet;
+      faceDmInv[fi * 4 + 1] = -dm10 * invDet;
+      faceDmInv[fi * 4 + 2] = -dm01 * invDet;
+      faceDmInv[fi * 4 + 3] = dm00 * invDet;
+    }
+
+    for (const [u, v, opp] of [[a, b, c], [b, c, a], [c, a, b]]) {
+      const k = u < v ? `${u}_${v}` : `${v}_${u}`;
+      if (!surfEdgeMap.has(k)) surfEdgeMap.set(k, { u: Math.min(u, v), v: Math.max(u, v), opps: [], norms: [], isCloth });
+      const rec = surfEdgeMap.get(k);
+      rec.opps.push(opp);
+      rec.norms.push(vec3Norm(cr));
+      rec.isCloth = rec.isCloth && isCloth;
+    }
+  }
+
+  // Build Tetrahedral GPU arrays (tets, tetDmInv rows, tetMat = [vol, mu, lam, 0])
+  const tets = new Uint32Array(Math.max(T, 1) * 4);
+  const tetDmInv = new Float32Array(Math.max(T, 1) * 12); // 3 vec4/tet
+  const tetMat = new Float32Array(Math.max(T, 1) * 4);
+  for (let ti = 0; ti < T; ti++) {
+    const { v: [v0, v1, v2, v3], E, nu } = tetList[ti];
+    tets[ti * 4 + 0] = v0; tets[ti * 4 + 1] = v1; tets[ti * 4 + 2] = v2; tets[ti * 4 + 3] = v3;
+    const p0 = getP(v0), d1 = vec3Sub(getP(v1), p0), d2 = vec3Sub(getP(v2), p0), d3 = vec3Sub(getP(v3), p0);
+    const c0 = vec3Cross(d2, d3), c1 = vec3Cross(d3, d1), c2 = vec3Cross(d1, d2);
+    const det = Math.max(vec3Dot(d1, c0), 1e-10);
+    const invDet = 1.0 / det;
+    tetDmInv[ti * 12 + 0] = c0[0] * invDet; tetDmInv[ti * 12 + 1] = c0[1] * invDet; tetDmInv[ti * 12 + 2] = c0[2] * invDet;
+    tetDmInv[ti * 12 + 4] = c1[0] * invDet; tetDmInv[ti * 12 + 5] = c1[1] * invDet; tetDmInv[ti * 12 + 6] = c1[2] * invDet;
+    tetDmInv[ti * 12 + 8] = c2[0] * invDet; tetDmInv[ti * 12 + 9] = c2[1] * invDet; tetDmInv[ti * 12 + 10] = c2[2] * invDet;
+    const vol = det / 6.0;
+    const tMu = E / (2.0 * (1.0 + nu));
+    const tLam = (E * nu) / ((1.0 + nu) * (1.0 - 2.0 * nu));
+    tetMat[ti * 4 + 0] = vol; tetMat[ti * 4 + 1] = tMu; tetMat[ti * 4 + 2] = tLam;
+  }
+
+  // Surface edges (for EE contact) + dihedral cloth hinges + full fine CSR graph + 2-level coarse CSR
+  const edgesArr = [];
+  const hingesArr = [];
+  const hingeWArr = [];
+  const adjSets = Array.from({ length: N }, (_, i) => new Set([i]));
+
+  for (const e of surfEdgeMap.values()) {
+    edgesArr.push(e.u, e.v);
+    adjSets[e.u].add(e.v);
+    adjSets[e.v].add(e.u);
+    if (e.isCloth && e.opps.length === 2) {
+      hingesArr.push(e.opps[0], e.opps[1], e.u, e.v);
+      hingeWArr.push(kb * vec3Len(vec3Sub(getP(e.v), getP(e.u))));
+    }
+  }
+  for (const [u, v] of graphEdges) {
+    adjSets[u].add(v);
+    adjSets[v].add(u);
+  }
+
+  const csrRowPtr = new Uint32Array(N + 1);
+  let totalNbr = 0;
+  for (let i = 0; i < N; i++) { csrRowPtr[i] = totalNbr; totalNbr += adjSets[i].size; }
+  csrRowPtr[N] = totalNbr;
+  const csrNeighbors = new Uint32Array(totalNbr);
+  let ptr = 0;
+  for (let i = 0; i < N; i++) for (const nb of adjSets[i]) csrNeighbors[ptr++] = nb;
+
+  // Coarse 2-level V-cycle cluster graph (matching train_tiny_nedo_v2.py!)
+  const cCounts = new Float32Array(C);
+  const cAdjSets = Array.from({ length: C }, (_, c) => new Set([c]));
+  for (let i = 0; i < N; i++) {
+    const cu = clusterId[i];
+    cCounts[cu] += 1;
+    for (const nb of adjSets[i]) {
+      const cv = clusterId[nb];
+      if (cu !== cv) cAdjSets[cu].add(cv);
+    }
+  }
+  const clusterInvSize = new Float32Array(C);
+  for (let c = 0; c < C; c++) clusterInvSize[c] = 1.0 / Math.max(cCounts[c], 1.0);
+  const coarseRowPtr = new Uint32Array(C + 1);
+  let cTotalNbr = 0;
+  for (let c = 0; c < C; c++) { coarseRowPtr[c] = cTotalNbr; cTotalNbr += cAdjSets[c].size; }
+  coarseRowPtr[C] = cTotalNbr;
+  const coarseNeighbors = new Uint32Array(Math.max(cTotalNbr, 1));
+  let cPtr = 0;
+  for (let c = 0; c < C; c++) for (const nb of cAdjSets[c]) coarseNeighbors[cPtr++] = nb;
+
+  // 4x Loop GPU Subdivision Cage Bindings over all visual faces (cloth + tet surface!)
+  const edgeMidIdx = new Map();
+  const fineBindings = [];
+  for (let i = 0; i < N; i++) {
+    fineBindings.push({
+      idx: [i, i, i, i], w: [1, 0, 0, 0],
+      meta: [meta[i * 4], meta[i * 4 + 1], meta[i * 4 + 2], meta[i * 4 + 3]],
+    });
+  }
+  for (const [k, e] of surfEdgeMap.entries()) {
+    const mid = fineBindings.length;
+    edgeMidIdx.set(k, mid);
+    const m = [meta[e.u * 4], meta[e.u * 4 + 1], meta[e.u * 4 + 2], meta[e.u * 4 + 3]];
+    // Crease-preserving Loop stencil: sharp edges (e.g. 90 deg cube creases) use linear midpoint (zero sawtooth!)
+    const isSmoothInterior = e.opps.length === 2 && vec3Dot(e.norms[0], e.norms[1]) > 0.72;
+    if (isSmoothInterior) {
+      fineBindings.push({ idx: [e.u, e.v, e.opps[0], e.opps[1]], w: [0.375, 0.375, 0.125, 0.125], meta: m });
+    } else {
+      fineBindings.push({ idx: [e.u, e.v, e.u, e.v], w: [0.5, 0.5, 0.0, 0.0], meta: m });
+    }
+  }
+  const fineFacesArr = [];
+  const getMid = (u, v) => edgeMidIdx.get(u < v ? `${u}_${v}` : `${v}_${u}`);
+  for (let fi = 0; fi < F; fi++) {
+    const { a, b, c } = faceList[fi];
+    const mab = getMid(a, b), mbc = getMid(b, c), mca = getMid(c, a);
+    fineFacesArr.push(a, mab, mca, 0, mab, b, mbc, 0, mca, mbc, c, 0, mab, mbc, mca, 0);
+  }
+  const fineN = fineBindings.length;
+  const fineF = F * 4;
+  const cageBuf = new ArrayBuffer(fineN * 48);
+  const cageU32 = new Uint32Array(cageBuf), cageF32 = new Float32Array(cageBuf);
+  const fineMeta = new Float32Array(fineN * 4);
+  for (let i = 0; i < fineN; i++) {
+    const b = fineBindings[i];
+    const base = i * 12;
+    cageU32[base + 0] = b.idx[0]; cageU32[base + 1] = b.idx[1];
+    cageU32[base + 2] = b.idx[2]; cageU32[base + 3] = b.idx[3];
+    cageF32[base + 4] = b.w[0]; cageF32[base + 5] = b.w[1];
+    cageF32[base + 6] = b.w[2]; cageF32[base + 7] = b.w[3];
+    fineMeta[i * 4 + 0] = b.meta[0]; fineMeta[i * 4 + 1] = b.meta[1];
+    fineMeta[i * 4 + 2] = b.meta[2]; fineMeta[i * 4 + 3] = b.meta[3];
+  }
+
+  const coarseDrawIds = new Uint32Array(F * 3);
+  for (let fi = 0; fi < F; fi++) {
+    coarseDrawIds[fi * 3 + 0] = faces[fi * 4 + 0];
+    coarseDrawIds[fi * 3 + 1] = faces[fi * 4 + 1];
+    coarseDrawIds[fi * 3 + 2] = faces[fi * 4 + 2];
+  }
+  const fineFaces = new Uint32Array(fineFacesArr);
+  const fineDrawIds = new Uint32Array(fineF * 3);
+  for (let fi = 0; fi < fineF; fi++) {
+    fineDrawIds[fi * 3 + 0] = fineFaces[fi * 4 + 0];
+    fineDrawIds[fi * 3 + 1] = fineFaces[fi * 4 + 1];
+    fineDrawIds[fi * 3 + 2] = fineFaces[fi * 4 + 2];
+  }
+
+  return {
+    preset, N, F, H: hingeWArr.length, E: edgesArr.length / 2, T, C,
+    positions, restPos, restExclR2, pinned, meta, faces, faceDmInv, faceArea,
+    tets, tetDmInv, tetMat,
+    hinges: new Uint32Array(Math.max(hingesArr.length, 4)),
+    hingeWeight: new Float32Array(Math.max(hingeWArr.length, 4)),
+    edges: new Uint32Array(Math.max(edgesArr.length, 4)),
+    csrRowPtr, csrNeighbors, clusterId, clusterInvSize, coarseRowPtr, coarseNeighbors,
+    coarseDrawIds, fineN, fineF, fineFaces, fineMeta, fineDrawIds, cageBuf,
+    sphere, box, mu, ka, friction, damping, contactK, sdfK, contactR, queryRadius,
+  };
+}
+
+// --- WebGPU Engine + Renderer ---
+class TinyNedoDemo {
+  constructor(device, context, format, shaders, weightBytes, hasF16) {
+    this.device = device;
+    this.context = context;
+    this.format = format;
+    this.shaders = shaders;
+    this.weightBytes = weightBytes;
+    this.hasF16 = hasF16;
+
+    this.state = {
+      preset: "sphere3",
+      paused: false,
+      substeps: 2,
+      iterations: 6,
+      enableEE: true,
+      upsample: true,
+      wireframe: false,
+      wireAlphaOverride: null,
+      mode: "orbit", // "orbit" | "pull" | "collider"
+      simTime: 0,
+      sphereYaw: 0,
+      pullActive: false,
+      pullVertex: 0,
+      pullTarget: [0, 0.5, 0],
+      pullPlaneDist: 1.5,
+      colDragActive: false,
+      colDragKind: "none", // "sphere" | "box"
+      colDragPlaneDist: 1.5,
+      colLastPos: [0, 0.25, 0],
+      colThrowVel: [0, 0, 0],
+    };
+
+    this.camera = { yaw: 0.65, pitch: 0.44, dist: 1.82, target: [0, 0.30, 0] };
+    this._initSharedPipelines();
+    this.loadScene("sphere3");
+  }
+
+  _mkBuf(data, usage) {
+    const bytes = data.byteLength ?? data;
+    const size = Math.max(16, Math.ceil(bytes / 16) * 16);
+    if (typeof data === "number") return this.device.createBuffer({ size, usage });
+    const buf = this.device.createBuffer({ size, usage, mappedAtCreation: true });
+    const src = data instanceof ArrayBuffer
+      ? new Uint8Array(data)
+      : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    new Uint8Array(buf.getMappedRange()).set(src);
+    buf.unmap();
+    return buf;
+  }
+
+  _initSharedPipelines() {
+    const dev = this.device;
+    const VR = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
+    const ro = (b) => ({ binding: b, visibility: VR, buffer: { type: "read-only-storage" } });
+    const un = (b) => ({ binding: b, visibility: VR, buffer: { type: "uniform" } });
+
+    const mPhys = dev.createShaderModule({ label: "physics_grad", code: this.shaders.physics });
+    const mTet = dev.createShaderModule({ label: "tet_grad", code: this.shaders.tet });
+    const mNedo = dev.createShaderModule({ label: this.hasF16 ? "tiny_nedo_v2_f16" : "tiny_nedo_v2", code: this.shaders.nedo });
+    const mDat = dev.createShaderModule({ label: "planar_dat", code: this.shaders.dat });
+    const mUp = dev.createShaderModule({ label: "upsample_cage", code: this.shaders.upsample });
+    const mNorm = dev.createShaderModule({ label: "normals", code: this.shaders.normals });
+    const mRend = dev.createShaderModule({ label: "render", code: this.shaders.render });
+
+    // Dedicated tiny shader builds indirect dispatch args for BOTH VT (offset 0) & EE (offset 16)
+    const mInd = dev.createShaderModule({
+      label: "build_indirect",
+      code: `
+        struct IndParams { max_vt: u32, max_ee: u32, _p0: u32, _p1: u32 };
+        @group(0) @binding(0) var<uniform> ip: IndParams;
+        @group(0) @binding(1) var<storage, read_write> pair_counts: array<atomic<u32>>;
+        @group(0) @binding(2) var<storage, read_write> indirect_args: array<u32>;
+        @compute @workgroup_size(1)
+        fn build_indirect_args() {
+          let vt_n = min(atomicLoad(&pair_counts[0]), ip.max_vt);
+          atomicStore(&pair_counts[0], vt_n);
+          indirect_args[0] = (vt_n + 63u) / 64u;
+          indirect_args[1] = 1u;
+          indirect_args[2] = 1u;
+          indirect_args[3] = 0u;
+          let ee_n = min(atomicLoad(&pair_counts[1]), ip.max_ee);
+          atomicStore(&pair_counts[1], ee_n);
+          indirect_args[4] = (ee_n + 63u) / 64u;
+          indirect_args[5] = 1u;
+          indirect_args[6] = 1u;
+          indirect_args[7] = 0u;
+        }
+      `,
+    });
+
+    this._shaderModules = [
+      ["physics_grad.wgsl", mPhys],
+      ["tet_grad.wgsl", mTet],
+      [this.hasF16 ? "tiny_nedo_v2_f16.wgsl" : "tiny_nedo_v2.wgsl", mNedo],
+      ["planar_dat.wgsl", mDat],
+      ["upsample_cage.wgsl", mUp],
+      ["normals.wgsl", mNorm],
+      ["render.wgsl", mRend],
+      ["build_indirect.wgsl", mInd],
+    ];
+
+    const cp = (module, entryPoint) =>
+      dev.createComputePipeline({ label: entryPoint, layout: "auto", compute: { module, entryPoint } });
+
+    this.pPrepare = cp(mPhys, "prepare_step");
+    this.pVertexGrad = cp(mPhys, "vertex_grad_sdf");
+    this.pElasticGrad = cp(mPhys, "cloth_elastic_grad");
+    this.pTetElastic = cp(mTet, "tet_elastic_grad");
+    this.pHashClear = cp(mPhys, "hash_clear");
+    this.pHashClearEE = cp(mPhys, "hash_clear_ee");
+    this.pHashInsert = cp(mPhys, "hash_insert_faces");
+    this.pHashQuery = cp(mPhys, "hash_query_vt");
+    this.pHashInsertEE = cp(mPhys, "hash_insert_edges");
+    this.pHashQueryEE = cp(mPhys, "hash_query_ee");
+    this.pBuildIndirect = cp(mInd, "build_indirect_args");
+    this.pVtContactGrad = cp(mPhys, "cloth_vt_contact_grad");
+    this.pEeContactGrad = cp(mPhys, "cloth_ee_contact_grad");
+
+    this.pNedoReduce = cp(mNedo, "nedo_reduce");
+    this.pNedoEncode = cp(mNedo, "nedo_encode");
+    this.pNedoRestrict = cp(mNedo, "nedo_restrict");
+    this.pNedoCoarse1 = cp(mNedo, "nedo_coarse1");
+    this.pNedoCoarse2 = cp(mNedo, "nedo_coarse2");
+    this.pNedoProlong = cp(mNedo, "nedo_prolong");
+    this.pNedoUpdate = cp(mNedo, "nedo_update");
+    this.pNedoFinish = cp(mNedo, "nedo_finish");
+
+    this.pDatInit = cp(mDat, "dat_init");
+    this.pDatVtTrunc = cp(mDat, "dat_vt_truncate");
+    this.pDatEeTrunc = cp(mDat, "dat_ee_truncate");
+    this.pDatApplyPred = cp(mDat, "dat_apply_pred");
+    this.pDatApply = cp(mDat, "dat_apply_and_accept");
+    this.pDatCommitScale = cp(mDat, "dat_commit_scale");
+    this.pFinishStep = cp(mDat, "finish_step");
+
+    this.pUpsample = cp(mUp, "upsample_render_mesh");
+    this.pClearNorm = cp(mNorm, "clear_normals");
+    this.pAccumNorm = cp(mNorm, "accum_normals");
+    this.pFinalNorm = cp(mNorm, "finalize_normals");
+
+    // Render pipelines (shared 4-binding layout)
+    this.bglRend = dev.createBindGroupLayout({ entries: [un(0), ro(1), ro(2), ro(3)] });
+    const plRend = dev.createPipelineLayout({ bindGroupLayouts: [this.bglRend] });
+    const depthStencil = { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" };
+
+    this.rpFloor = dev.createRenderPipeline({
+      label: "floor", layout: plRend,
+      vertex: { module: mRend, entryPoint: "vs_floor" },
+      fragment: { module: mRend, entryPoint: "fs_floor", targets: [{ format: this.format }] },
+      primitive: { topology: "triangle-list", cullMode: "none" }, depthStencil,
+    });
+    this.rpSphere = dev.createRenderPipeline({
+      label: "sphere", layout: plRend,
+      vertex: {
+        module: mRend, entryPoint: "vs_sphere",
+        buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }] }],
+      },
+      fragment: { module: mRend, entryPoint: "fs_sphere", targets: [{ format: this.format }] },
+      primitive: { topology: "triangle-list", cullMode: "none" }, depthStencil,
+    });
+    this.rpBox = dev.createRenderPipeline({
+      label: "abd_box", layout: plRend,
+      vertex: {
+        module: mRend, entryPoint: "vs_box",
+        buffers: [{
+          arrayStride: 24,
+          attributes: [
+            { shaderLocation: 0, offset: 0, format: "float32x3" },
+            { shaderLocation: 1, offset: 12, format: "float32x3" },
+          ],
+        }],
+      },
+      fragment: { module: mRend, entryPoint: "fs_box", targets: [{ format: this.format }] },
+      primitive: { topology: "triangle-list", cullMode: "none" }, depthStencil,
+    });
+    this.rpCloth = dev.createRenderPipeline({
+      label: "cloth", layout: plRend,
+      vertex: {
+        module: mRend, entryPoint: "vs_cloth",
+        buffers: [{ arrayStride: 4, attributes: [{ shaderLocation: 0, offset: 0, format: "uint32" }] }],
+      },
+      fragment: { module: mRend, entryPoint: "fs_cloth", targets: [{ format: this.format }] },
+      primitive: { topology: "triangle-list", cullMode: "none" }, depthStencil,
+    });
+
+    const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+    const U = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
+    this.weightsBuf = this._mkBuf(this.weightBytes, S);
+    const sphereVerts = buildUnitSphere(28, 44);
+    this.sphereVertCount = sphereVerts.length / 3;
+    this.sphereVertBuf = this._mkBuf(sphereVerts, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST);
+    const boxVerts = buildUnitBox();
+    this.boxVertCount = boxVerts.length / 6;
+    this.boxVertBuf = this._mkBuf(boxVerts, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST);
+
+    this.simUniformBuf = this._mkBuf(224, U);
+    this.datUniformBuf = this._mkBuf(128, U);
+    this.camUniformBuf = this._mkBuf(208, U);
+    this.hashHeadBuf = this._mkBuf(HASH_TABLE_SIZE * 4, S);
+    this.vtPairsBuf = this._mkBuf(MAX_VT_PAIRS * 8, S);
+    this.eePairsBuf = this._mkBuf(MAX_EE_PAIRS * 8, S);
+    this.pairCountsBuf = this._mkBuf(16, S);
+    this.indirectBuf = this._mkBuf(32, S | GPUBufferUsage.INDIRECT);
+    this.indUniformBuf = this._mkBuf(new Uint32Array([MAX_VT_PAIRS, MAX_EE_PAIRS, 0, 0]), U);
+    this.bgInd = dev.createBindGroup({
+      layout: this.pBuildIndirect.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.indUniformBuf } },
+        { binding: 1, resource: { buffer: this.pairCountsBuf } },
+        { binding: 2, resource: { buffer: this.indirectBuf } },
+      ],
+    });
+    this.poolAccBuf = this._mkBuf(32 * 4, S);
+  }
+
+  loadScene(preset) {
+    const mesh = buildScene(preset);
+    this.mesh = mesh;
+    this.state.preset = preset;
+    this.state.simTime = 0;
+    this.state.sphereYaw = 0;
+    this.state.pullActive = false;
+    this.state.colDragActive = false;
+    this.dynSphere = { ...mesh.sphere };
+    this.dynBox = { ...mesh.box };
+
+    if (preset === "curtain") { this.camera.target = [0, 0.56, 0]; this.camera.dist = 1.98; }
+    else if (preset === "jelly") { this.camera.target = [0, 0.28, 0]; this.camera.dist = 1.45; }
+    else if (preset === "trampoline") { this.camera.target = [0, 0.36, 0]; this.camera.dist = 1.78; }
+    else { this.camera.target = [0, 0.28, 0]; this.camera.dist = 1.82; }
+
+    const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
+    const U = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
+    const reduceParts = Math.ceil(mesh.N / 64);
+    this.reduceParts = reduceParts;
+
+    const velInit = new Float32Array(mesh.N * 4);
+    for (let i = 0; i < mesh.N; i++) velInit[i * 4 + 3] = mesh.pinned[i];
+    const initLogS = Math.log(1e-4);
+
+    this.nedoUniformBuf = this._mkBuf(new Uint32Array([mesh.N, reduceParts, mesh.C, 0]), U);
+    this.tetUniformBuf = this._mkBuf(new Uint32Array([mesh.T, 0, 0, 0]), U);
+
+    this.posCurrBuf = this._mkBuf(mesh.positions, S);
+    this.velCurrBuf = this._mkBuf(velInit, S);
+    this.inertialBuf = this._mkBuf(mesh.N * 16, S);
+    this.candidateBuf = this._mkBuf(mesh.positions, S);
+    this.gradBuf = this._mkBuf(mesh.N * 16, S);
+    this.rawGradBuf = this._mkBuf(mesh.N * 16, S);
+    this.lastGradBuf = this._mkBuf(mesh.N * 16, S);
+    this.lastUpdateBuf = this._mkBuf(mesh.N * 16, S);
+    this.logScaleBuf = this._mkBuf(new Float32Array([initLogS, initLogS, initLogS, 0, initLogS, initLogS, initLogS, 0]), S);
+    this.updateOutBuf = this._mkBuf(mesh.N * 16, S);
+
+    this.facesBuf = this._mkBuf(mesh.faces, S);
+    this.restPosBuf = this._mkBuf(mesh.restPos, S);
+    this.dmBuf = this._mkBuf(mesh.faceDmInv, S);
+    this.areaBuf = this._mkBuf(mesh.faceArea, S);
+    this.hingesBuf = this._mkBuf(mesh.hinges, S);
+    this.hingeWBuf = this._mkBuf(mesh.hingeWeight, S);
+    this.edgesBuf = this._mkBuf(mesh.edges, S);
+    this.tetsBuf = this._mkBuf(mesh.tets, S);
+    this.tetDmBuf = this._mkBuf(mesh.tetDmInv, S);
+    this.tetMatBuf = this._mkBuf(mesh.tetMat, S);
+
+    this.csrRowBuf = this._mkBuf(mesh.csrRowPtr, S);
+    this.csrNbrBuf = this._mkBuf(mesh.csrNeighbors, S);
+    this.clusterIdBuf = this._mkBuf(mesh.clusterId, S);
+    this.clusterInvBuf = this._mkBuf(mesh.clusterInvSize, S);
+    this.coarseRowBuf = this._mkBuf(mesh.coarseRowPtr, S);
+    this.coarseNbrBuf = this._mkBuf(mesh.coarseNeighbors, S);
+
+    this.reduceStatsBuf = this._mkBuf(reduceParts * 16, S);
+    this.h0Buf = this._mkBuf(mesh.N * 32 * 4, S);
+    this.vBuf = this._mkBuf(mesh.N * 32 * 4, S);
+    this.dirBuf = this._mkBuf(mesh.N * 16, S);
+    this.coarseAccBuf = this._mkBuf(mesh.C * 32 * 4, S);
+    this.coarseHBuf = this._mkBuf(mesh.C * 32 * 4, S);
+    this.coarseOutBuf = this._mkBuf(mesh.C * 32 * 4, S);
+
+    this.primNextBuf = this._mkBuf(Math.max(mesh.F, mesh.E, 1) * 4, S);
+    this.fracU32Buf = this._mkBuf(mesh.N * 4, S);
+    this.stagingPosBuf = this.device.createBuffer({
+      size: mesh.N * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+
+    this.coarseMetaBuf = this._mkBuf(mesh.meta, S);
+    this.coarseNormAccBuf = this._mkBuf(mesh.N * 16, S);
+    this.coarseNormBuf = this._mkBuf(mesh.N * 16, S);
+    this.coarseDrawBuf = this._mkBuf(mesh.coarseDrawIds, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST);
+    this.coarseNormUniformBuf = this._mkBuf(new Uint32Array([mesh.N, mesh.F, 0, 0]), U);
+
+    this.upUniformBuf = this._mkBuf(new Uint32Array([mesh.fineN, 0, 0, 0]), U);
+    this.cageBindingsBuf = this._mkBuf(mesh.cageBuf, S);
+    this.finePosBuf = this._mkBuf(mesh.fineN * 16, S);
+    this.fineNormTmpBuf = this._mkBuf(mesh.fineN * 16, S);
+    this.fineFacesBuf = this._mkBuf(mesh.fineFaces, S);
+    this.fineMetaBuf = this._mkBuf(mesh.fineMeta, S);
+    this.fineNormAccBuf = this._mkBuf(mesh.fineN * 16, S);
+    this.fineNormBuf = this._mkBuf(mesh.fineN * 16, S);
+    this.fineDrawBuf = this._mkBuf(mesh.fineDrawIds, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST);
+    this.fineNormUniformBuf = this._mkBuf(new Uint32Array([mesh.fineN, mesh.fineF, 0, 0]), U);
+
+    const bgAuto = (pipe, group, pairs) => this.device.createBindGroup({
+      layout: pipe.getBindGroupLayout(group),
+      entries: pairs.map(([binding, buffer]) => ({ binding, resource: { buffer } })),
+    });
+    const bgExplicit = (layout, bufs) => this.device.createBindGroup({
+      layout, entries: bufs.map((buffer, binding) => ({ binding, resource: { buffer } })),
+    });
+
+    this.bgs = {
+      prepare: [
+        bgAuto(this.pPrepare, 0, [[0, this.simUniformBuf]]),
+        bgAuto(this.pPrepare, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.inertialBuf], [3, this.candidateBuf], [5, this.updateOutBuf]]),
+      ],
+      hashClear: [
+        bgAuto(this.pHashClear, 0, [[0, this.simUniformBuf]]),
+        bgAuto(this.pHashClear, 1, []),
+        bgAuto(this.pHashClear, 2, [[0, this.hashHeadBuf], [3, this.pairCountsBuf]]),
+      ],
+      hashClearEE: [
+        bgAuto(this.pHashClearEE, 0, [[0, this.simUniformBuf]]),
+        bgAuto(this.pHashClearEE, 1, []),
+        bgAuto(this.pHashClearEE, 2, [[0, this.hashHeadBuf], [3, this.pairCountsBuf]]),
+      ],
+      hashInsert: [
+        bgAuto(this.pHashInsert, 0, [[0, this.simUniformBuf], [1, this.facesBuf]]),
+        bgAuto(this.pHashInsert, 1, [[3, this.candidateBuf]]),
+        bgAuto(this.pHashInsert, 2, [[0, this.hashHeadBuf], [1, this.primNextBuf]]),
+      ],
+      hashQuery: [
+        bgAuto(this.pHashQuery, 0, [[0, this.simUniformBuf], [1, this.facesBuf], [7, this.restPosBuf]]),
+        bgAuto(this.pHashQuery, 1, [[3, this.candidateBuf]]),
+        bgAuto(this.pHashQuery, 2, [[0, this.hashHeadBuf], [1, this.primNextBuf], [2, this.vtPairsBuf], [3, this.pairCountsBuf]]),
+      ],
+      hashInsertEE: [
+        bgAuto(this.pHashInsertEE, 0, [[0, this.simUniformBuf], [6, this.edgesBuf]]),
+        bgAuto(this.pHashInsertEE, 1, [[3, this.candidateBuf]]),
+        bgAuto(this.pHashInsertEE, 2, [[0, this.hashHeadBuf], [1, this.primNextBuf]]),
+      ],
+      hashQueryEE: [
+        bgAuto(this.pHashQueryEE, 0, [[0, this.simUniformBuf], [6, this.edgesBuf], [7, this.restPosBuf]]),
+        bgAuto(this.pHashQueryEE, 1, [[3, this.candidateBuf]]),
+        bgAuto(this.pHashQueryEE, 2, [[0, this.hashHeadBuf], [1, this.primNextBuf], [3, this.pairCountsBuf], [4, this.eePairsBuf]]),
+      ],
+      vertexGrad: [
+        bgAuto(this.pVertexGrad, 0, [[0, this.simUniformBuf], [7, this.restPosBuf]]),
+        bgAuto(this.pVertexGrad, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.inertialBuf], [3, this.candidateBuf], [4, this.gradBuf]]),
+      ],
+      elasticGrad: [
+        bgAuto(this.pElasticGrad, 0, [[0, this.simUniformBuf], [1, this.facesBuf], [2, this.dmBuf], [3, this.areaBuf], [4, this.hingesBuf], [5, this.hingeWBuf]]),
+        bgAuto(this.pElasticGrad, 1, [[3, this.candidateBuf], [4, this.gradBuf]]),
+      ],
+      tetElastic: [
+        bgAuto(this.pTetElastic, 0, [[0, this.tetUniformBuf], [1, this.tetsBuf], [2, this.tetDmBuf], [3, this.tetMatBuf], [4, this.candidateBuf], [5, this.gradBuf]]),
+      ],
+      vtContactGrad: [
+        bgAuto(this.pVtContactGrad, 0, [[0, this.simUniformBuf], [1, this.facesBuf]]),
+        bgAuto(this.pVtContactGrad, 1, [[0, this.posCurrBuf], [3, this.candidateBuf], [4, this.gradBuf]]),
+        bgAuto(this.pVtContactGrad, 2, [[2, this.vtPairsBuf], [3, this.pairCountsBuf]]),
+      ],
+      eeContactGrad: [
+        bgAuto(this.pEeContactGrad, 0, [[0, this.simUniformBuf], [6, this.edgesBuf]]),
+        bgAuto(this.pEeContactGrad, 1, [[0, this.posCurrBuf], [3, this.candidateBuf], [4, this.gradBuf]]),
+        bgAuto(this.pEeContactGrad, 2, [[3, this.pairCountsBuf], [4, this.eePairsBuf]]),
+      ],
+      nedoReduce: [
+        bgAuto(this.pNedoReduce, 0, [[0, this.nedoUniformBuf]]),
+        bgAuto(this.pNedoReduce, 1, [[0, this.gradBuf], [1, this.rawGradBuf]]),
+        bgAuto(this.pNedoReduce, 2, [[0, this.reduceStatsBuf], [4, this.poolAccBuf], [5, this.coarseAccBuf]]),
+      ],
+      nedoEncode: [
+        bgAuto(this.pNedoEncode, 0, [[0, this.nedoUniformBuf], [1, this.weightsBuf]]),
+        bgAuto(this.pNedoEncode, 1, [[1, this.rawGradBuf], [2, this.lastGradBuf], [3, this.lastUpdateBuf], [4, this.logScaleBuf]]),
+        bgAuto(this.pNedoEncode, 2, [[0, this.reduceStatsBuf], [1, this.h0Buf], [2, this.vBuf]]),
+      ],
+      nedoRestrict: [
+        bgAuto(this.pNedoRestrict, 0, [[0, this.nedoUniformBuf], [4, this.clusterIdBuf]]),
+        bgAuto(this.pNedoRestrict, 1, []),
+        bgAuto(this.pNedoRestrict, 2, [[2, this.vBuf], [5, this.coarseAccBuf]]),
+      ],
+      nedoCoarse1: [
+        bgAuto(this.pNedoCoarse1, 0, [[0, this.nedoUniformBuf], [1, this.weightsBuf], [5, this.clusterInvBuf], [6, this.coarseRowBuf], [7, this.coarseNbrBuf]]),
+        bgAuto(this.pNedoCoarse1, 1, []),
+        bgAuto(this.pNedoCoarse1, 2, [[5, this.coarseAccBuf], [6, this.coarseHBuf]]),
+      ],
+      nedoCoarse2: [
+        bgAuto(this.pNedoCoarse2, 0, [[0, this.nedoUniformBuf], [1, this.weightsBuf], [6, this.coarseRowBuf], [7, this.coarseNbrBuf]]),
+        bgAuto(this.pNedoCoarse2, 1, []),
+        bgAuto(this.pNedoCoarse2, 2, [[6, this.coarseHBuf], [7, this.coarseOutBuf]]),
+      ],
+      nedoProlong: [
+        bgAuto(this.pNedoProlong, 0, [[0, this.nedoUniformBuf], [4, this.clusterIdBuf]]),
+        bgAuto(this.pNedoProlong, 1, []),
+        bgAuto(this.pNedoProlong, 2, [[1, this.h0Buf], [7, this.coarseOutBuf]]),
+      ],
+      nedoUpdate: [
+        bgAuto(this.pNedoUpdate, 0, [[0, this.nedoUniformBuf], [1, this.weightsBuf], [2, this.csrRowBuf], [3, this.csrNbrBuf]]),
+        bgAuto(this.pNedoUpdate, 1, []),
+        bgAuto(this.pNedoUpdate, 2, [[1, this.h0Buf], [2, this.vBuf], [3, this.dirBuf], [4, this.poolAccBuf]]),
+      ],
+      nedoFinish: [
+        bgAuto(this.pNedoFinish, 0, [[0, this.nedoUniformBuf], [1, this.weightsBuf]]),
+        bgAuto(this.pNedoFinish, 1, [[1, this.rawGradBuf], [4, this.logScaleBuf], [5, this.updateOutBuf]]),
+        bgAuto(this.pNedoFinish, 2, [[3, this.dirBuf], [4, this.poolAccBuf]]),
+      ],
+      datInit: [
+        bgAuto(this.pDatInit, 0, [[0, this.datUniformBuf]]),
+        bgAuto(this.pDatInit, 1, [[8, this.fracU32Buf]]),
+      ],
+      datVtTrunc: [
+        bgAuto(this.pDatVtTrunc, 0, [[0, this.datUniformBuf], [1, this.facesBuf], [2, this.vtPairsBuf], [3, this.pairCountsBuf]]),
+        bgAuto(this.pDatVtTrunc, 1, [[2, this.candidateBuf], [3, this.updateOutBuf], [8, this.fracU32Buf]]),
+      ],
+      datEeTrunc: [
+        bgAuto(this.pDatEeTrunc, 0, [[0, this.datUniformBuf], [3, this.pairCountsBuf], [4, this.edgesBuf], [5, this.eePairsBuf]]),
+        bgAuto(this.pDatEeTrunc, 1, [[2, this.candidateBuf], [3, this.updateOutBuf], [8, this.fracU32Buf]]),
+      ],
+      datApplyPred: [
+        bgAuto(this.pDatApplyPred, 0, [[0, this.datUniformBuf]]),
+        bgAuto(this.pDatApplyPred, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.candidateBuf], [3, this.updateOutBuf], [8, this.fracU32Buf]]),
+      ],
+      datApply: [
+        bgAuto(this.pDatApply, 0, [[0, this.datUniformBuf]]),
+        bgAuto(this.pDatApply, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.candidateBuf], [3, this.updateOutBuf], [4, this.rawGradBuf], [5, this.lastGradBuf], [6, this.lastUpdateBuf], [8, this.fracU32Buf]]),
+      ],
+      datCommitScale: [
+        bgAuto(this.pDatCommitScale, 0, []),
+        bgAuto(this.pDatCommitScale, 1, [[7, this.logScaleBuf]]),
+      ],
+      finishStep: [
+        bgAuto(this.pFinishStep, 0, [[0, this.datUniformBuf]]),
+        bgAuto(this.pFinishStep, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.candidateBuf]]),
+      ],
+      upsample: [
+        bgAuto(this.pUpsample, 0, [[0, this.upUniformBuf], [1, this.posCurrBuf], [2, this.cageBindingsBuf], [3, this.finePosBuf], [4, this.fineNormTmpBuf]]),
+      ],
+      clearNormCoarse: [bgAuto(this.pClearNorm, 0, [[0, this.coarseNormUniformBuf], [3, this.coarseNormAccBuf]])],
+      accumNormCoarse: [bgAuto(this.pAccumNorm, 0, [[0, this.coarseNormUniformBuf], [1, this.posCurrBuf], [2, this.facesBuf], [3, this.coarseNormAccBuf]])],
+      finalNormCoarse: [bgAuto(this.pFinalNorm, 0, [[0, this.coarseNormUniformBuf], [3, this.coarseNormAccBuf], [4, this.coarseNormBuf]])],
+      clearNormFine: [bgAuto(this.pClearNorm, 0, [[0, this.fineNormUniformBuf], [3, this.fineNormAccBuf]])],
+      accumNormFine: [bgAuto(this.pAccumNorm, 0, [[0, this.fineNormUniformBuf], [1, this.finePosBuf], [2, this.fineFacesBuf], [3, this.fineNormAccBuf]])],
+      finalNormFine: [bgAuto(this.pFinalNorm, 0, [[0, this.fineNormUniformBuf], [3, this.fineNormAccBuf], [4, this.fineNormBuf]])],
+    };
+
+    this.bgRendCoarse = bgExplicit(this.bglRend, [this.camUniformBuf, this.posCurrBuf, this.coarseNormBuf, this.coarseMetaBuf]);
+    this.bgRendFine = bgExplicit(this.bglRend, [this.camUniformBuf, this.finePosBuf, this.fineNormBuf, this.fineMetaBuf]);
+  }
+
+  getCameraMatrices(aspect) {
+    const { yaw, pitch, dist, target } = this.camera;
+    const cp = Math.cos(pitch);
+    const eye = [
+      target[0] + dist * cp * Math.sin(yaw),
+      target[1] + dist * Math.sin(pitch),
+      target[2] + dist * cp * Math.cos(yaw),
+    ];
+    const proj = mat4Perspective(42 * Math.PI / 180, aspect, 0.05, 40.0);
+    const view = mat4LookAt(eye, target, [0, 1, 0]);
+    return { eye, viewProj: mat4Mul(proj, view), view, proj };
+  }
+
+  screenRay(ndcX, ndcY, aspect) {
+    const { eye } = this.getCameraMatrices(aspect);
+    const fwd = vec3Norm(vec3Sub(this.camera.target, eye));
+    const right = vec3Norm(vec3Cross(fwd, [0, 1, 0]));
+    const up = vec3Cross(right, fwd);
+    const tanHalf = Math.tan(21 * Math.PI / 180);
+    const dir = vec3Norm(vec3Add(
+      vec3Add(fwd, vec3Scale(right, ndcX * aspect * tanHalf)),
+      vec3Scale(up, ndcY * tanHalf),
+    ));
+    return { origin: eye, dir };
+  }
+
+  // Interactive 3D Collider grab & throw (Sphere or Rigid ABD Box)
+  beginColliderDrag(ndcX, ndcY, aspect) {
+    const ray = this.screenRay(ndcX, ndcY, aspect);
+    const testHit = (pos, rad) => {
+      const toC = vec3Sub(pos, ray.origin);
+      const t = vec3Dot(toC, ray.dir);
+      if (t <= 0.1) return -1;
+      const proj = vec3Add(ray.origin, vec3Scale(ray.dir, t));
+      return vec3Len(vec3Sub(pos, proj)) <= rad * 1.45 ? t : -1;
+    };
+    if (this.dynBox.active) {
+      const r = Math.hypot(this.dynBox.hx, this.dynBox.hy, this.dynBox.hz);
+      const t = testHit([this.dynBox.x, this.dynBox.y, this.dynBox.z], r);
+      if (t > 0) {
+        this.state.colDragActive = true;
+        this.state.colDragKind = "box";
+        this.state.colDragPlaneDist = t;
+        this.state.colLastPos = [this.dynBox.x, this.dynBox.y, this.dynBox.z];
+        this.state.colThrowVel = [0, 0, 0];
+        this.dynBox.vx = this.dynBox.vy = this.dynBox.vz = 0;
+        return true;
+      }
+    }
+    if (this.dynSphere.r > 0) {
+      const t = testHit([this.dynSphere.x, this.dynSphere.y, this.dynSphere.z], this.dynSphere.r);
+      if (t > 0) {
+        this.state.colDragActive = true;
+        this.state.colDragKind = "sphere";
+        this.state.colDragPlaneDist = t;
+        this.state.colLastPos = [this.dynSphere.x, this.dynSphere.y, this.dynSphere.z];
+        this.state.colThrowVel = [0, 0, 0];
+        this.dynSphere.spin = false;
+        this.dynSphere.swing = false;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  moveColliderDrag(ndcX, ndcY, aspect) {
+    if (!this.state.colDragActive) return;
+    const ray = this.screenRay(ndcX, ndcY, aspect);
+    const pt = vec3Add(ray.origin, vec3Scale(ray.dir, this.state.colDragPlaneDist));
+    const minY = this.state.colDragKind === "box" ? this.dynBox.hy : this.dynSphere.r;
+    pt[1] = Math.max(pt[1], minY);
+    const vel = vec3Scale(vec3Sub(pt, this.state.colLastPos), 42.0);
+    this.state.colThrowVel = [
+      Math.max(-3.5, Math.min(3.5, vel[0])),
+      Math.max(-3.5, Math.min(3.5, vel[1])),
+      Math.max(-3.5, Math.min(3.5, vel[2])),
+    ];
+    this.state.colLastPos = pt;
+    if (this.state.colDragKind === "box") {
+      this.dynBox.x = pt[0]; this.dynBox.y = pt[1]; this.dynBox.z = pt[2];
+      this.dynBox.vx = this.state.colThrowVel[0]; this.dynBox.vy = this.state.colThrowVel[1]; this.dynBox.vz = this.state.colThrowVel[2];
+    } else {
+      this.dynSphere.x = pt[0]; this.dynSphere.y = pt[1]; this.dynSphere.z = pt[2];
+      this.dynSphere.vx = this.state.colThrowVel[0]; this.dynSphere.vy = this.state.colThrowVel[1]; this.dynSphere.vz = this.state.colThrowVel[2];
+    }
+  }
+
+  endColliderDrag() {
+    if (!this.state.colDragActive) return;
+    this.state.colDragActive = false;
+    if (this.state.colDragKind === "box") {
+      this.dynBox.dynamic = true;
+    } else if (this.state.colDragKind === "sphere") {
+      this.dynSphere.thrown = true;
+    }
+  }
+
+  // Runs ONCE on pointerdown to pick nearest deformable vertex (cloth or soft jelly)
+  async beginPull(ndcX, ndcY, aspect) {
+    if (this._picking) return;
+    this._picking = true;
+    try {
+      const enc = this.device.createCommandEncoder();
+      enc.copyBufferToBuffer(this.posCurrBuf, 0, this.stagingPosBuf, 0, this.mesh.N * 16);
+      this.device.queue.submit([enc.finish()]);
+      await this.stagingPosBuf.mapAsync(GPUMapMode.READ);
+      const arr = new Float32Array(this.stagingPosBuf.getMappedRange());
+      const ray = this.screenRay(ndcX, ndcY, aspect);
+      let bestIdx = -1, bestDist = 0.12, bestT = 1.5;
+      for (let i = 0; i < this.mesh.N; i++) {
+        const p = [arr[i * 4], arr[i * 4 + 1], arr[i * 4 + 2]];
+        const toP = vec3Sub(p, ray.origin);
+        const t = vec3Dot(toP, ray.dir);
+        if (t <= 0.1) continue;
+        const proj = vec3Add(ray.origin, vec3Scale(ray.dir, t));
+        const d = vec3Len(vec3Sub(p, proj));
+        if (d < bestDist) {
+          bestDist = d; bestIdx = i; bestT = t;
+          this.state.pullTarget = p;
+        }
+      }
+      this.stagingPosBuf.unmap();
+      if (bestIdx >= 0) {
+        this.state.pullVertex = bestIdx;
+        this.state.pullPlaneDist = bestT;
+        this.state.pullActive = true;
+      }
+    } finally {
+      this._picking = false;
+    }
+  }
+
+  movePull(ndcX, ndcY, aspect) {
+    if (!this.state.pullActive) return;
+    const ray = this.screenRay(ndcX, ndcY, aspect);
+    const pt = vec3Add(ray.origin, vec3Scale(ray.dir, this.state.pullPlaneDist));
+    pt[1] = Math.max(pt[1], 0.03);
+    this.state.pullTarget = pt;
+  }
+
+  endPull() { this.state.pullActive = false; }
+
+  ensureDepth(width, height) {
+    if (this.depthTex && this.depthW === width && this.depthH === height) return;
+    if (this.depthTex) this.depthTex.destroy();
+    this.depthW = width; this.depthH = height;
+    this.depthTex = this.device.createTexture({
+      size: [width, height], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+  }
+
+  frame(width, height, forceStep = false) {
+    this.ensureDepth(width, height);
+    const mesh = this.mesh;
+    const st = this.state;
+    const doSim = !st.paused || forceStep;
+    const frameDt = 1.0 / 60.0;
+    const substeps = st.substeps;
+    const dt = frameDt / substeps;
+    const iterations = st.iterations;
+    const queryRadius = mesh.queryRadius;
+    const gamma = 0.85;
+
+    // Update dynamic colliders (Sphere + Oriented Rigid ABD Box)
+    let spinMode = 0.0;
+    const sp = this.dynSphere;
+    const bx = this.dynBox;
+
+    if (doSim) {
+      const t = st.simTime;
+      if (sp.spin && !st.colDragActive) {
+        const omega = (t > 1.0 && t < 5.2) ? 1.65 : 0.0;
+        st.sphereYaw += omega * frameDt;
+        sp.vx = 0; sp.vy = omega; sp.vz = 0;
+        spinMode = 1.0;
+      } else if (sp.swing && !st.colDragActive) {
+        sp.z = Math.sin(t * 1.45) * 0.28;
+        sp.vx = 0; sp.vy = 0; sp.vz = Math.cos(t * 1.45) * 0.28 * 1.45;
+      } else if (sp.thrown && !st.colDragActive) {
+        sp.vy -= 9.81 * frameDt;
+        sp.x += sp.vx * frameDt; sp.y += sp.vy * frameDt; sp.z += sp.vz * frameDt;
+        sp.vx *= 0.985; sp.vz *= 0.985;
+        if (sp.y < sp.r) { sp.y = sp.r; sp.vy = -sp.vy * 0.45; sp.vx *= 0.82; sp.vz *= 0.82; }
+      } else if (!st.colDragActive) {
+        sp.vx *= 0.8; sp.vy *= 0.8; sp.vz *= 0.8;
+      }
+
+      if (bx.active && bx.dynamic && !st.colDragActive) {
+        // Gentle rocking + floor bounce for Hybrid ABD Rigid Box
+        if (Math.hypot(bx.vx, bx.vy, bx.vz) > 0.01 || bx.y > bx.hy + 0.02) {
+          bx.vy -= 9.81 * frameDt;
+          bx.x += bx.vx * frameDt; bx.y += bx.vy * frameDt; bx.z += bx.vz * frameDt;
+          bx.vx *= 0.98; bx.vz *= 0.98;
+          if (bx.y < bx.hy + 0.01) { bx.y = bx.hy + 0.01; bx.vy = -bx.vy * 0.35; bx.vx *= 0.8; bx.vz *= 0.8; }
+        }
+        bx.yaw = 0.42 + 0.55 * Math.sin(t * 0.9);
+        bx.pitch = 0.18 * Math.cos(t * 1.25);
+        bx.roll = 0.14 * Math.sin(t * 1.1);
+      }
+      st.simTime += frameDt;
+    }
+
+    const [bxR0, bxR1, bxR2] = eulerBasis(bx.pitch, bx.yaw, bx.roll);
+
+    // Upload SimParams (224 B), DatParams (128 B), CamUniforms (208 B)
+    const mu = mesh.mu;
+    const bulk = mu + mesh.ka;
+    const slope = (bulk * (1e-10 - 1.0) - mu) / 2e-10;
+    const enableEE = st.enableEE && mesh.E > 0;
+
+    const simArr = new ArrayBuffer(224);
+    const su32 = new Uint32Array(simArr), sf32 = new Float32Array(simArr);
+    su32[0] = mesh.N; su32[1] = mesh.F; su32[2] = mesh.H; su32[3] = mesh.E;
+    sf32[4] = dt; sf32[5] = 9.81; sf32[6] = mesh.damping; sf32[7] = mu;
+    sf32[8] = bulk; sf32[9] = slope; sf32[10] = mesh.contactR; sf32[11] = mesh.contactK;
+    sf32[12] = mesh.friction; sf32[13] = 0.01; sf32[14] = queryRadius; sf32[15] = spinMode;
+    sf32[16] = st.pullTarget[0]; sf32[17] = st.pullTarget[1]; sf32[18] = st.pullTarget[2];
+    sf32[19] = st.pullActive ? 55.0 : 0.0;
+    su32[20] = st.pullVertex; su32[21] = MAX_VT_PAIRS; sf32[22] = mesh.restExclR2; su32[23] = HASH_TABLE_SIZE - 1;
+    sf32[24] = sp.x; sf32[25] = sp.y; sf32[26] = sp.z; sf32[27] = sp.r;
+    sf32[28] = sp.vx; sf32[29] = sp.vy; sf32[30] = sp.vz; sf32[31] = mesh.sdfK;
+    sf32[32] = bx.x; sf32[33] = bx.y; sf32[34] = bx.z; sf32[35] = bx.active ? 1.0 : 0.0;
+    sf32[36] = bx.hx; sf32[37] = bx.hy; sf32[38] = bx.hz; sf32[39] = 0.085; // soft Gaussian pinch radius
+    sf32[40] = bxR0[0]; sf32[41] = bxR0[1]; sf32[42] = bxR0[2]; sf32[43] = bx.vx;
+    sf32[44] = bxR1[0]; sf32[45] = bxR1[1]; sf32[46] = bxR1[2]; sf32[47] = bx.vy;
+    sf32[48] = bxR2[0]; sf32[49] = bxR2[1]; sf32[50] = bxR2[2]; sf32[51] = bx.vz;
+    su32[52] = MAX_EE_PAIRS; su32[53] = enableEE ? 1 : 0; su32[54] = 0; su32[55] = 0;
+    this.device.queue.writeBuffer(this.simUniformBuf, 0, simArr);
+
+    const datArr = new ArrayBuffer(128);
+    const du32 = new Uint32Array(datArr), df32 = new Float32Array(datArr);
+    du32[0] = mesh.N; du32[1] = mesh.F;
+    df32[2] = dt; df32[3] = gamma; df32[4] = 0.5 * gamma * queryRadius; df32[5] = sp.r;
+    df32[8] = sp.x; df32[9] = sp.y; df32[10] = sp.z; df32[11] = 0;
+    df32[12] = bx.x; df32[13] = bx.y; df32[14] = bx.z; df32[15] = bx.active ? 1.0 : 0.0;
+    df32[16] = bx.hx; df32[17] = bx.hy; df32[18] = bx.hz; df32[19] = 0;
+    df32[20] = bxR0[0]; df32[21] = bxR0[1]; df32[22] = bxR0[2]; df32[23] = 0;
+    df32[24] = bxR1[0]; df32[25] = bxR1[1]; df32[26] = bxR1[2]; df32[27] = 0;
+    df32[28] = bxR2[0]; df32[29] = bxR2[1]; df32[30] = bxR2[2]; df32[31] = 0;
+    this.device.queue.writeBuffer(this.datUniformBuf, 0, datArr);
+
+    const { eye, viewProj } = this.getCameraMatrices(width / Math.max(height, 1));
+    const camArr = new Float32Array(52);
+    camArr.set(viewProj, 0);
+    camArr.set([eye[0], eye[1], eye[2], 1], 16);
+    camArr.set([sp.x, sp.y, sp.z, sp.r], 20);
+    const wireAlpha = st.wireAlphaOverride !== null ? st.wireAlphaOverride : (st.wireframe ? 0.55 : 0.0);
+    camArr.set([st.sphereYaw, wireAlpha, st.simTime, mesh.F], 24);
+    camArr.set([st.pullTarget[0], st.pullTarget[1], st.pullTarget[2], st.pullActive ? 1 : 0], 28);
+    camArr.set([bx.x, bx.y, bx.z, bx.active ? 1.0 : 0.0], 32);
+    camArr.set([bx.hx, bx.hy, bx.hz, 0], 36);
+    camArr.set([bxR0[0], bxR0[1], bxR0[2], 0], 40);
+    camArr.set([bxR1[0], bxR1[1], bxR1[2], 0], 44);
+    camArr.set([bxR2[0], bxR2[1], bxR2[2], 0], 48);
+    this.device.queue.writeBuffer(this.camUniformBuf, 0, camArr);
+
+    const wgV = Math.ceil(mesh.N / 64);
+    const wgF = Math.ceil(mesh.F / 64);
+    const wgE = Math.ceil(Math.max(mesh.F, mesh.H) / 64);
+    const wgEdge = Math.ceil(mesh.E / 64);
+    const wgT = Math.ceil(mesh.T / 64);
+    const wgC = Math.ceil(mesh.C / 64);
+    const wgH = Math.ceil(HASH_TABLE_SIZE / 64);
+
+    // ONE GPUCommandEncoder: VT+EE Broadphase + K x [Cloth/Tet Grad -> V-Cycle Tiny-NeDO -> VT+EE Planar-DAT] + Render!
+    const enc = this.device.createCommandEncoder();
+    const cpass = enc.beginComputePass();
+
+    const run = (pipe, bgs, wg) => {
+      if (wg <= 0) return;
+      cpass.setPipeline(pipe);
+      for (let g = 0; g < bgs.length; g++) if (bgs[g]) cpass.setBindGroup(g, bgs[g]);
+      cpass.dispatchWorkgroups(wg);
+    };
+    const runInd = (pipe, bgs, byteOffset = 0) => {
+      cpass.setPipeline(pipe);
+      for (let g = 0; g < bgs.length; g++) if (bgs[g]) cpass.setBindGroup(g, bgs[g]);
+      cpass.dispatchWorkgroupsIndirect(this.indirectBuf, byteOffset);
+    };
+
+    if (doSim) {
+      for (let s = 0; s < substeps; s++) {
+        run(this.pPrepare, this.bgs.prepare, wgV);
+
+        // VT Broadphase
+        run(this.pHashClear, this.bgs.hashClear, wgH);
+        run(this.pHashInsert, this.bgs.hashInsert, wgF);
+        run(this.pHashQuery, this.bgs.hashQuery, wgV);
+
+        // EE Broadphase (reuses hash_head after VT query finishes!)
+        if (enableEE) {
+          run(this.pHashClearEE, this.bgs.hashClearEE, wgH);
+          run(this.pHashInsertEE, this.bgs.hashInsertEE, wgEdge);
+          run(this.pHashQueryEE, this.bgs.hashQueryEE, wgEdge);
+        }
+        run(this.pBuildIndirect, [this.bgInd], 1);
+
+        // Advance ballistic gravity prediction through VT+EE Planar-DAT before iter 0
+        run(this.pDatInit, this.bgs.datInit, wgV);
+        runInd(this.pDatVtTrunc, this.bgs.datVtTrunc, 0);
+        if (enableEE) runInd(this.pDatEeTrunc, this.bgs.datEeTrunc, 16);
+        run(this.pDatApplyPred, this.bgs.datApplyPred, wgV);
+
+        for (let k = 0; k < iterations; k++) {
+          run(this.pVertexGrad, this.bgs.vertexGrad, wgV);
+          run(this.pElasticGrad, this.bgs.elasticGrad, wgE);
+          if (mesh.T > 0) run(this.pTetElastic, this.bgs.tetElastic, wgT);
+          runInd(this.pVtContactGrad, this.bgs.vtContactGrad, 0);
+          if (enableEE) runInd(this.pEeContactGrad, this.bgs.eeContactGrad, 16);
+
+          // Tiny-NeDO v2 (2-Level V-Cycle + f16 SRAM Cache!)
+          run(this.pNedoReduce, this.bgs.nedoReduce, wgV);
+          run(this.pNedoEncode, this.bgs.nedoEncode, wgV);
+          run(this.pNedoRestrict, this.bgs.nedoRestrict, wgV);
+          run(this.pNedoCoarse1, this.bgs.nedoCoarse1, wgC);
+          run(this.pNedoCoarse2, this.bgs.nedoCoarse2, wgC);
+          run(this.pNedoProlong, this.bgs.nedoProlong, wgV);
+          run(this.pNedoUpdate, this.bgs.nedoUpdate, wgV);
+          run(this.pNedoFinish, this.bgs.nedoFinish, wgV);
+
+          // VT + EE Planar-DAT truncation + actual displacement history
+          run(this.pDatInit, this.bgs.datInit, wgV);
+          runInd(this.pDatVtTrunc, this.bgs.datVtTrunc, 0);
+          if (enableEE) runInd(this.pDatEeTrunc, this.bgs.datEeTrunc, 16);
+          run(this.pDatApply, this.bgs.datApply, wgV);
+          run(this.pDatCommitScale, this.bgs.datCommitScale, 1);
+        }
+        run(this.pFinishStep, this.bgs.finishStep, wgV);
+      }
+    }
+
+    if (st.upsample) {
+      run(this.pUpsample, this.bgs.upsample, Math.ceil(mesh.fineN / 64));
+      run(this.pClearNorm, this.bgs.clearNormFine, Math.ceil(mesh.fineN / 64));
+      run(this.pAccumNorm, this.bgs.accumNormFine, Math.ceil(mesh.fineF / 64));
+      run(this.pFinalNorm, this.bgs.finalNormFine, Math.ceil(mesh.fineN / 64));
+    } else {
+      run(this.pClearNorm, this.bgs.clearNormCoarse, wgV);
+      run(this.pAccumNorm, this.bgs.accumNormCoarse, wgF);
+      run(this.pFinalNorm, this.bgs.finalNormCoarse, wgV);
+    }
+    cpass.end();
+
+    const rpass = enc.beginRenderPass({
+      colorAttachments: [{
+        view: this.context.getCurrentTexture().createView(),
+        clearValue: { r: 0.075, g: 0.082, b: 0.098, a: 1.0 },
+        loadOp: "clear", storeOp: "store",
+      }],
+      depthStencilAttachment: {
+        view: this.depthTex.createView(),
+        depthClearValue: 1.0, depthLoadOp: "clear", depthStoreOp: "store",
+      },
+    });
+
+    const activeRenderBG = st.upsample ? this.bgRendFine : this.bgRendCoarse;
+    rpass.setBindGroup(0, activeRenderBG);
+
+    rpass.setPipeline(this.rpFloor);
+    rpass.draw(6);
+
+    if (sp.r > 0) {
+      rpass.setPipeline(this.rpSphere);
+      rpass.setVertexBuffer(0, this.sphereVertBuf);
+      rpass.draw(this.sphereVertCount);
+    }
+    if (bx.active) {
+      rpass.setPipeline(this.rpBox);
+      rpass.setVertexBuffer(0, this.boxVertBuf);
+      rpass.draw(this.boxVertCount);
+    }
+
+    rpass.setPipeline(this.rpCloth);
+    if (st.upsample) {
+      rpass.setVertexBuffer(0, this.fineDrawBuf);
+      rpass.draw(mesh.fineF * 3);
+    } else {
+      rpass.setVertexBuffer(0, this.coarseDrawBuf);
+      rpass.draw(mesh.F * 3);
+    }
+    rpass.end();
+    this.device.queue.submit([enc.finish()]);
+  }
+}
+
+// --- Bootstrap & UI Wiring ---
+async function boot() {
+  const errBox = document.getElementById("error-banner");
+  const seenErrs = [];
+  const showErr = (msg) => {
+    if (seenErrs.length < 8 && !seenErrs.includes(msg)) seenErrs.push(msg);
+    errBox.textContent = seenErrs.join("  |  ");
+    errBox.style.display = "block";
+    console.error("[Tiny-NeDO WebGPU]", msg);
+  };
+
+  if (!navigator.gpu) {
+    showErr("WebGPU is not enabled in this browser. Try Chrome 113+, Edge, or Safari 18+.");
+    return;
+  }
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+  if (!adapter) { showErr("No WebGPU adapter found."); return; }
+
+  const params = new URLSearchParams(window.location.search);
+  const forceF32 = params.get("f32") === "1";
+  const hasF16 = !forceF32 && adapter.features.has("shader-f16");
+  const device = await adapter.requestDevice(hasF16 ? { requiredFeatures: ["shader-f16"] } : undefined);
+  device.addEventListener("uncapturederror", (e) => showErr(`WebGPU error: ${e.error.message}`));
+
+  const canvas = document.getElementById("viewport");
+  const context = canvas.getContext("webgpu");
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  context.configure({ device, format, alphaMode: "opaque" });
+
+  const noCache = { cache: "no-store" };
+  const ext = hasF16 ? "f16" : "f32";
+  const nedoShaderUrl = hasF16 ? "./shaders/tiny_nedo_v2_f16.wgsl" : "./shaders/tiny_nedo_v2.wgsl";
+
+  // Prefer Tiny-NeDO v2 (V-Cycle) weights; seamlessly fall back to v1 zero-padded if v2 not yet exported
+  let wModelTag = "v2 V-Cycle";
+  let weightBytes = null;
+  const v2Res = await fetch(`./weights/tiny_nedo_v2_w32.${ext}.bin`, noCache);
+  if (v2Res.ok) {
+    weightBytes = await v2Res.arrayBuffer();
+  } else {
+    wModelTag = "v1 (V-Cycle standby)";
+    const v1Res = await fetch(`./weights/tiny_nedo_w32.${ext}.bin`, noCache);
+    if (!v1Res.ok) throw new Error(`Failed to load weights/tiny_nedo_w32.${ext}.bin`);
+    const v1Buf = await v1Res.arrayBuffer();
+    const elemBytes = hasF16 ? 2 : 4;
+    const padded = new Uint8Array(EXPECTED_V2_WEIGHTS * elemBytes);
+    padded.set(new Uint8Array(v1Buf));
+    weightBytes = padded.buffer;
+  }
+
+  const expectedBytes = EXPECTED_V2_WEIGHTS * (hasF16 ? 2 : 4);
+  if (weightBytes.byteLength !== expectedBytes) {
+    showErr(`Weight byte mismatch: expected ${expectedBytes} B (${ext}), got ${weightBytes.byteLength} B`);
+    return;
+  }
+
+  const [physics, tet, nedo, dat, upsample, normals, render] = await Promise.all([
+    fetch("./shaders/physics_grad.wgsl", noCache).then((r) => r.text()),
+    fetch("./shaders/tet_grad.wgsl", noCache).then((r) => r.text()),
+    fetch(nedoShaderUrl, noCache).then((r) => r.text()),
+    fetch("./shaders/planar_dat.wgsl", noCache).then((r) => r.text()),
+    fetch("./shaders/upsample_cage.wgsl", noCache).then((r) => r.text()),
+    fetch("./shaders/normals.wgsl", noCache).then((r) => r.text()),
+    fetch("./shaders/render.wgsl", noCache).then((r) => r.text()),
+  ]);
+
+  const demo = new TinyNedoDemo(device, context, format, { physics, tet, nedo, dat, upsample, normals, render }, weightBytes, hasF16);
+  window.__tinyNedoDemo = demo;
+
+  // Report exact WGSL diagnostics immediately if any module fails to compile
+  for (const [name, mod] of demo._shaderModules) {
+    const info = await mod.getCompilationInfo();
+    for (const m of info.messages) {
+      if (m.type === "error") showErr(`WGSL ${name}:${m.lineNum}:${m.linePos}: ${m.message}`);
+    }
+  }
+
+  const precBadge = document.getElementById("stat-precision");
+  const archEl = document.getElementById("stat-arch");
+  if (precBadge) precBadge.textContent = hasF16 ? "FP16 SRAM" : "FP32";
+  if (archEl) archEl.textContent = `${wModelTag} · ${hasF16 ? "22.5 KB f16" : "45.1 KB f32"} · VT+EE DAT + Tets + ABD`;
+
+  const cleanMode = params.get("clean") === "1";
+  const showcaseMode = params.get("showcase") === "1";
+  const fixedW = Number(params.get("w")) || 0;
+  const fixedH = Number(params.get("h")) || 0;
+
+  if (cleanMode) document.body.classList.add("clean");
+
+  const resize = () => {
+    if (fixedW > 0 && fixedH > 0) {
+      if (canvas.width !== fixedW || canvas.height !== fixedH) { canvas.width = fixedW; canvas.height = fixedH; }
+      return;
+    }
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+    const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  };
+  resize();
+  window.addEventListener("resize", resize);
+
+  // Orbit, Soft Gaussian Pinch & Collider Grab/Throw pointer controls
+  let dragging = false, dragMode = "orbit", lastX = 0, lastY = 0;
+  const toNdc = (e) => {
+    const rect = canvas.getBoundingClientRect();
+    return [((e.clientX - rect.left) / rect.width) * 2 - 1, -(((e.clientY - rect.top) / rect.height) * 2 - 1)];
+  };
+
+  canvas.addEventListener("pointerdown", (e) => {
+    canvas.setPointerCapture(e.pointerId);
+    dragging = true; lastX = e.clientX; lastY = e.clientY;
+    const aspect = canvas.width / Math.max(canvas.height, 1);
+    const [nx, ny] = toNdc(e);
+    if (e.button === 0 && demo.state.mode === "collider") {
+      dragMode = demo.beginColliderDrag(nx, ny, aspect) ? "collider" : "orbit";
+    } else if (e.button === 0 && (demo.state.mode === "pull" || e.shiftKey)) {
+      dragMode = "pull";
+      demo.beginPull(nx, ny, aspect);
+    } else {
+      dragMode = "orbit";
+    }
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const aspect = canvas.width / Math.max(canvas.height, 1);
+    if (dragMode === "collider") {
+      const [nx, ny] = toNdc(e);
+      demo.moveColliderDrag(nx, ny, aspect);
+    } else if (dragMode === "pull") {
+      const [nx, ny] = toNdc(e);
+      demo.movePull(nx, ny, aspect);
+    } else {
+      const dx = e.clientX - lastX, dy = e.clientY - lastY;
+      lastX = e.clientX; lastY = e.clientY;
+      demo.camera.yaw -= dx * 0.006;
+      demo.camera.pitch = Math.max(0.06, Math.min(1.45, demo.camera.pitch + dy * 0.006));
+    }
+  });
+  const endDrag = () => { dragging = false; demo.endPull(); demo.endColliderDrag(); };
+  canvas.addEventListener("pointerup", endDrag);
+  canvas.addEventListener("pointercancel", endDrag);
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    demo.camera.dist = Math.max(0.7, Math.min(4.5, demo.camera.dist * (1 + e.deltaY * 0.001)));
+  }, { passive: false });
+
+  // HUD bindings
+  const statFps = document.getElementById("stat-fps");
+  const statMs = document.getElementById("stat-ms");
+  const statSim = document.getElementById("stat-sim");
+  const statMesh = document.getElementById("stat-mesh");
+  const statTime = document.getElementById("stat-time");
+
+  const updateMeshBadge = () => {
+    const m = demo.mesh;
+    const rendTris = demo.state.upsample ? m.fineF : m.F;
+    const tetStr = m.T > 0 ? ` · ${m.T.toLocaleString()} tets` : "";
+    statMesh.textContent = `${m.N.toLocaleString()} verts (${m.C} clusters${tetStr}) → ${rendTris.toLocaleString()} tris`;
+  };
+  updateMeshBadge();
+
+  const wireGroup = (selector, onSelect) => {
+    const btns = Array.from(document.querySelectorAll(selector));
+    btns.forEach((btn) => btn.addEventListener("click", () => {
+      btns.forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      onSelect(btn.dataset.val);
+    }));
+  };
+  wireGroup("[data-scene]", (v) => { demo.loadScene(v); updateMeshBadge(); });
+  wireGroup("[data-substeps]", (v) => { demo.state.substeps = Number(v); });
+  wireGroup("[data-iters]", (v) => { demo.state.iterations = Number(v); });
+  wireGroup("[data-mode]", (v) => { demo.state.mode = v; });
+
+  const btnEE = document.getElementById("btn-ee");
+  btnEE.addEventListener("click", () => {
+    demo.state.enableEE = !demo.state.enableEE;
+    btnEE.classList.toggle("active", demo.state.enableEE);
+    btnEE.textContent = demo.state.enableEE ? "EE Contact: ON" : "EE Contact: OFF";
+  });
+
+  const btnUpsample = document.getElementById("btn-upsample");
+  btnUpsample.addEventListener("click", () => {
+    demo.state.upsample = !demo.state.upsample;
+    btnUpsample.classList.toggle("active", demo.state.upsample);
+    btnUpsample.textContent = demo.state.upsample ? "4× Subdiv: ON" : "4× Subdiv: OFF";
+    updateMeshBadge();
+  });
+
+  const btnWire = document.getElementById("btn-wire");
+  btnWire.addEventListener("click", () => {
+    demo.state.wireframe = !demo.state.wireframe;
+    btnWire.classList.toggle("active", demo.state.wireframe);
+  });
+
+  const btnPause = document.getElementById("btn-pause");
+  btnPause.addEventListener("click", () => {
+    demo.state.paused = !demo.state.paused;
+    btnPause.textContent = demo.state.paused ? "Resume" : "Pause";
+  });
+
+  document.getElementById("btn-step").addEventListener("click", () => {
+    demo.state.paused = true;
+    btnPause.textContent = "Resume";
+    demo.frame(canvas.width, canvas.height, true);
+  });
+  document.getElementById("btn-reset").addEventListener("click", () => {
+    demo.loadScene(demo.state.preset);
+    updateMeshBadge();
+  });
+
+  // Choreographed 4-Act 18s Showcase (3-Layer Sphere -> Cloth+Jelly -> Soft Jelly+ABD -> ABD Box+Cloth)
+  let showcaseAct = -1, showcaseFrames = 0;
+  const smoothstep = (e0, e1, x) => {
+    const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+    return t * t * (3 - 2 * t);
+  };
+  function updateShowcase(frameIdx) {
+    const t = frameIdx / 60.0;
+    if (t < 4.8) {
+      if (showcaseAct !== 0) { showcaseAct = 0; demo.loadScene("sphere3"); demo.state.iterations = 6; }
+      demo.camera.target = [0, 0.25, 0];
+      demo.camera.yaw = 0.55 + t * 0.38;
+      demo.camera.pitch = 0.42 + 0.06 * Math.sin(t * 0.8);
+      demo.camera.dist = 1.44;
+      demo.state.wireAlphaOverride = 0.48 * smoothstep(3.0, 3.3, t) * (1 - smoothstep(3.8, 4.1, t));
+    } else if (t < 9.4) {
+      const tl = t - 4.8;
+      if (showcaseAct !== 1) { showcaseAct = 1; demo.loadScene("trampoline"); demo.state.iterations = 8; }
+      demo.camera.target = [0, 0.34, 0];
+      demo.camera.yaw = 0.65 + tl * 0.32;
+      demo.camera.pitch = 0.34 + 0.05 * Math.sin(tl * 1.1);
+      demo.camera.dist = 1.62;
+      demo.state.wireAlphaOverride = 0.0;
+    } else if (t < 13.8) {
+      const tl = t - 9.4;
+      if (showcaseAct !== 2) { showcaseAct = 2; demo.loadScene("jelly"); demo.state.iterations = 8; }
+      demo.camera.target = [0, 0.26, 0];
+      demo.camera.yaw = 0.50 + tl * 0.36;
+      demo.camera.pitch = 0.32;
+      demo.camera.dist = 1.38;
+      demo.state.wireAlphaOverride = 0.0;
+    } else {
+      const tl = t - 13.8;
+      if (showcaseAct !== 3) { showcaseAct = 3; demo.loadScene("abd_box"); demo.state.iterations = 6; }
+      demo.camera.target = [0, 0.28, 0];
+      demo.camera.yaw = 0.62 + tl * 0.34;
+      demo.camera.pitch = 0.40;
+      demo.camera.dist = 1.56;
+      demo.state.wireAlphaOverride = 0.0;
+    }
+  }
+
+  let lastTs = performance.now(), emaDt = 16.67, frames = 0;
+  function tick(now) {
+    resize();
+    const dtMs = Math.max(0.1, now - lastTs);
+    lastTs = now;
+    if (frames > 2) emaDt = emaDt * 0.9 + dtMs * 0.1;
+
+    if (showcaseMode) {
+      updateShowcase(showcaseFrames);
+      showcaseFrames = (showcaseFrames + 1) % (18 * 60);
+    }
+
+    const t0 = performance.now();
+    demo.frame(canvas.width, canvas.height, false);
+    const encodeMs = performance.now() - t0;
+
+    frames++;
+    if (!cleanMode && frames % 8 === 0) {
+      const fps = 1000 / emaDt;
+      statFps.textContent = `${fps.toFixed(1)} FPS`;
+      statMs.textContent = `${emaDt.toFixed(1)} ms (${encodeMs.toFixed(2)} ms JS)`;
+      const eeTag = demo.state.enableEE ? "VT+EE" : "VT";
+      statSim.textContent = `${demo.state.substeps}×1/${demo.state.substeps * 60}s · ${demo.state.iterations} iters · ${eeTag}`;
+      statTime.textContent = `t = ${demo.state.simTime.toFixed(2)} s`;
+    }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+}
+
+boot().catch((err) => {
+  const box = document.getElementById("error-banner");
+  if (box) { box.textContent = String(err); box.style.display = "block"; }
+  console.error(err);
+});
