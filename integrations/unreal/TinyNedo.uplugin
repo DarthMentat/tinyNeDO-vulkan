@@ -1,0 +1,20 @@
+{
+  "FileVersion": 3,
+  "Version": 2,
+  "VersionName": "0.2.0",
+  "FriendlyName": "tinyNeDO Neural Physics",
+  "Description": "60+ FPS learned neural cloth & soft-body optimizer (22.5 KB FP16 SRAM, 2-level V-cycle) via Unreal Engine 5 Render Dependency Graph (RDG) compute shaders.",
+  "Category": "Physics",
+  "CreatedBy": "wrong-nebula",
+  "CreatedByURL": "https://github.com/wrong-nebula/tinyNeDO",
+  "CanContainContent": false,
+  "IsBetaVersion": false,
+  "Installed": false,
+  "Modules": [
+    {
+      "Name": "TinyNedo",
+      "Type": "Runtime",
+      "LoadingPhase": "PostConfigInit"
+    }
+  ]
+}

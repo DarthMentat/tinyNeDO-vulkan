@@ -1,10 +1,10 @@
 // ============================================================================
-// Zero-Readback Planar-DAT (VT + EE) + Oriented Box/Sphere SDF + Step Finish
+// Zero-Readback Planar-DAT (VT + EE) + Sphere/Box/Capsule SDF + Kinematic Pins
 //
 // Lock-free IEEE-754 atomicMin on non-negative t in [0, 1] truncates every
 // candidate displacement against BOTH Vertex-Triangle (VT) and Edge-Edge (EE)
 // separating planes before applying and feeding ACTUAL displacement into NeDO.
-// Every entry point uses <= 8 storage buffers/stage.
+// Every entry point strictly uses <= 8 storage buffers/stage.
 // ============================================================================
 
 struct DatParams {
@@ -14,8 +14,8 @@ struct DatParams {
     gamma: f32,
     safe_radius: f32,
     sphere_r: f32,
-    _pad0: f32,
-    _pad1: f32,
+    floor_y: f32,
+    num_capsules: u32,
     sphere_pos: vec4<f32>,
     box_pos: vec4<f32>,    // xyz = center, w = active (>0.5)
     box_half: vec4<f32>,   // xyz = half extents, w = 0
@@ -24,12 +24,27 @@ struct DatParams {
     box_rot2: vec4<f32>,   // xyz = local Z axis
 };
 
+struct Capsule {
+    p0_r: vec4<f32>,
+    p1_pad: vec4<f32>,
+    vel: vec4<f32>,
+};
+
+struct CapsuleSet {
+    count: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+    caps: array<Capsule, 32>,
+};
+
 @group(0) @binding(0) var<uniform> dat: DatParams;
 @group(0) @binding(1) var<storage, read> faces: array<vec4<u32>>;
 @group(0) @binding(2) var<storage, read> vt_pairs: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read> pair_counts: array<u32>; // [0]=vt, [1]=ee
 @group(0) @binding(4) var<storage, read> edges: array<vec2<u32>>;
 @group(0) @binding(5) var<storage, read> ee_pairs: array<vec2<u32>>;
+@group(0) @binding(6) var<uniform> cap_set: CapsuleSet;
 
 @group(1) @binding(0) var<storage, read_write> pos_curr: array<vec4<f32>>;
 @group(1) @binding(1) var<storage, read_write> vel_curr: array<vec4<f32>>;
@@ -105,7 +120,7 @@ fn seg_seg_st(p1: vec3<f32>, q1: vec3<f32>, p2: vec3<f32>, q2: vec3<f32>) -> vec
 
 fn project_sdf(p_in: vec3<f32>) -> vec3<f32> {
     var prop = p_in;
-    prop.y = max(prop.y, 0.0);
+    prop.y = max(prop.y, dat.floor_y);
     if (dat.sphere_r > 0.0) {
         let rel = prop - dat.sphere_pos.xyz;
         let d = max(length(rel), 1.0e-6);
@@ -128,6 +143,22 @@ fn project_sdf(p_in: vec3<f32>) -> vec3<f32> {
             else if (q.y >= q.z) { push_l.y = -q.y * sgn.y; }
             else { push_l.z = -q.z * sgn.z; }
             prop += push_l.x * dat.box_rot0.xyz + push_l.y * dat.box_rot1.xyz + push_l.z * dat.box_rot2.xyz;
+        }
+    }
+    let ncap = min(dat.num_capsules, 32u);
+    for (var ci: u32 = 0u; ci < ncap; ci++) {
+        let cap = cap_set.caps[ci];
+        let r = cap.p0_r.w;
+        if (r > 0.0) {
+            let ab = cap.p1_pad.xyz - cap.p0_r.xyz;
+            let ab2 = dot(ab, ab);
+            let t = select(0.0, clamp(dot(prop - cap.p0_r.xyz, ab) / ab2, 0.0, 1.0), ab2 > 1.0e-10);
+            let q = cap.p0_r.xyz + t * ab;
+            let rel = prop - q;
+            let d = max(length(rel), 1.0e-6);
+            if (d < r) {
+                prop = q + rel * (r / d);
+            }
         }
     }
     return prop;
@@ -237,7 +268,7 @@ fn dat_ee_truncate(@builtin(global_invocation_id) gid: vec3<u32>) {
     clip_vertex(eb.y, q2, dq2, -n, plane);
 }
 
-// 2c. Apply Planar-DAT truncated ballistic prediction BEFORE Tiny-NeDO iter 0
+// 2c. Apply Planar-DAT truncated ballistic prediction (or kinematic bone pin move)
 @compute @workgroup_size(64)
 fn dat_apply_pred(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -245,7 +276,10 @@ fn dat_apply_pred(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cur = pos_curr[i].xyz;
     let pinned = vel_curr[i].w > 0.5;
     var prop = cur;
-    if (!pinned) {
+    if (pinned) {
+        // Kinematic bone pins follow update_in directly (0 for static pins)
+        prop = cur + update_in[i].xyz;
+    } else {
         let t = bitcast<f32>(atomicLoad(&frac_u32[i]));
         var disp = update_in[i].xyz * t;
         let dlen = length(disp);
@@ -289,15 +323,14 @@ fn dat_commit_scale() {
     log_scale[0] = log_scale[1];
 }
 
-// 4. Finish substep: commit velocity & position
+// 4. Finish substep: commit velocity (including kinematic bone velocity) & position
 @compute @workgroup_size(64)
 fn finish_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= dat.num_verts) { return; }
     let prev = pos_curr[i];
     let next = candidate[i];
-    let pinned = vel_curr[i].w > 0.5;
-    let v_new = select((next.xyz - prev.xyz) / dat.dt, vec3<f32>(0.0), pinned);
+    let v_new = (next.xyz - prev.xyz) / dat.dt;
     pos_curr[i] = vec4<f32>(next.xyz, prev.w);
     vel_curr[i] = vec4<f32>(v_new, vel_curr[i].w);
 }

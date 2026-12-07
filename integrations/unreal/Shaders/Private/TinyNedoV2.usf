@@ -1,0 +1,149 @@
+// ============================================================================
+// Tiny-NeDO v2 — Unreal Engine 5 USF/HLSL Compute Shader (SM5 / SM6 / Metal / Vulkan)
+// Reads 22.5 KB packed `tiny_nedo_v2_w32.f16.bin` into groupshared SRAM (12.8 KB).
+// For all 8 entry points auto-generated from one source, see `shaders/slang/tiny_nedo_v2.slang`.
+// ============================================================================
+#include "/Engine/Public/Platform.ush"
+
+#define W 32u
+#define HIDDEN 64u
+#define WG_SIZE 64u
+#define NORM_EPS 1.0e-5f
+#define POOL_SCALE 4096.0f
+#define S3_BASE_U32 768u
+#define S3_COUNT_U32 3218u
+#define OFF_PROJ_W 0u
+#define OFF_PROJ_B 1024u
+#define OFF_W3 1056u
+#define OFF_B3 3104u
+#define OFF_W4 3168u
+#define OFF_B4 5216u
+#define OFF_D1_W 5248u
+#define OFF_D1_B 6272u
+#define OFF_D2_W 6304u
+#define OFF_D2_B 6432u
+
+uint NumVerts;
+uint NumReduceParts;
+uint NumClusters;
+
+StructuredBuffer<uint> WeightsPacked;
+StructuredBuffer<uint> CsrRowPtr;
+StructuredBuffer<uint> CsrNeighbors;
+StructuredBuffer<float> H0Buf;
+StructuredBuffer<float> VBuf;
+RWStructuredBuffer<float4> DirBuf;
+RWStructuredBuffer<int> PoolAcc;
+
+groupshared uint gs_s3[S3_COUNT_U32];
+groupshared float gs_pool[512];
+
+float S3W(uint idx)
+{
+    uint pair = gs_s3[idx >> 1u];
+    return f16tof32(((idx & 1u) == 0u) ? (pair & 0xffffu) : (pair >> 16u));
+}
+
+float SafeTanh(float x) { return tanh(clamp(x, -15.0f, 15.0f)); }
+float SiLU(float x) { return x / (1.0f + exp(-clamp(x, -20.0f, 20.0f))); }
+float ApproxErf(float x)
+{
+    float s = x >= 0.0f ? 1.0f : -1.0f;
+    float ax = abs(x);
+    float t = 1.0f / (1.0f + 0.3275911f * ax);
+    float poly = (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+    return s * (1.0f - poly * exp(-ax * ax));
+}
+float GELU(float x)
+{
+    return 0.5f * x * (1.0f + ApproxErf(x * 0.7071067811865476f));
+}
+
+[numthreads(64, 1, 1)]
+void NedoUpdateCS(uint3 gid : SV_DispatchThreadID, uint3 lid : SV_GroupThreadID)
+{
+    uint i = gid.x, tid = lid.x;
+    for (uint idx = tid; idx < S3_COUNT_U32; idx += WG_SIZE)
+    {
+        gs_s3[idx] = WeightsPacked[S3_BASE_U32 + idx];
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float h_ln[32];
+    [unroll] for (uint c = 0u; c < W; ++c) h_ln[c] = 0.0f;
+
+    if (i < NumVerts)
+    {
+        uint st = CsrRowPtr[i], en = CsrRowPtr[i + 1u];
+        float inv_d = 1.0f / float(max(en - st, 1u));
+        float m[32];
+        [unroll] for (uint c = 0u; c < W; ++c) m[c] = 0.0f;
+        for (uint e = st; e < en; ++e)
+        {
+            uint nbb = CsrNeighbors[e] * W;
+            for (uint c = 0u; c < W; ++c) m[c] += VBuf[nbb + c];
+        }
+        for (uint c = 0u; c < W; ++c) m[c] *= inv_d;
+
+        uint base = i * W;
+        float r[32], rm = 0.0f;
+        for (uint o = 0u; o < W; ++o)
+        {
+            float a = H0Buf[base + o] + S3W(OFF_PROJ_B + o);
+            for (uint k = 0u; k < W; ++k) a += m[k] * S3W(OFF_PROJ_W + k * W + o);
+            r[o] = a; rm += a;
+        }
+        rm *= (1.0f / 32.0f);
+        float rv = 0.0f; for (uint o = 0u; o < W; ++o) { float d = r[o] - rm; rv += d * d; }
+        float ris = rsqrt(rv * (1.0f / 32.0f) + NORM_EPS);
+        float r_ln[32]; for (uint o = 0u; o < W; ++o) r_ln[o] = (r[o] - rm) * ris;
+
+        float mid[64];
+        for (uint o = 0u; o < HIDDEN; ++o)
+        {
+            float a = S3W(OFF_B3 + o);
+            for (uint k = 0u; k < W; ++k) a += r_ln[k] * S3W(OFF_W3 + k * HIDDEN + o);
+            mid[o] = GELU(a);
+        }
+        float ho[32], hm = 0.0f;
+        for (uint o = 0u; o < W; ++o)
+        {
+            float a = r[o] + S3W(OFF_B4 + o);
+            for (uint k = 0u; k < HIDDEN; ++k) a += mid[k] * S3W(OFF_W4 + k * W + o);
+            ho[o] = a; hm += a;
+        }
+        hm *= (1.0f / 32.0f);
+        float hv = 0.0f; for (uint o = 0u; o < W; ++o) { float d = ho[o] - hm; hv += d * d; }
+        float his = rsqrt(hv * (1.0f / 32.0f) + NORM_EPS);
+        for (uint o = 0u; o < W; ++o) h_ln[o] = (ho[o] - hm) * his;
+
+        float dh[32];
+        for (uint o = 0u; o < W; ++o)
+        {
+            float a = S3W(OFF_D1_B + o);
+            for (uint k = 0u; k < W; ++k) a += h_ln[k] * S3W(OFF_D1_W + k * W + o);
+            dh[o] = SiLU(a);
+        }
+        float3 d3 = float3(S3W(OFF_D2_B), S3W(OFF_D2_B + 1u), S3W(OFF_D2_B + 2u));
+        for (uint k = 0u; k < W; ++k)
+        {
+            uint row = OFF_D2_W + k * 4u;
+            d3 += dh[k] * float3(S3W(row), S3W(row + 1u), S3W(row + 2u));
+        }
+        DirBuf[i] = float4(SafeTanh(d3.x), SafeTanh(d3.y), SafeTanh(d3.z), 1.0f);
+    }
+
+    for (uint wave = 0u; wave < 4u; ++wave)
+    {
+        uint c0 = wave * 8u, pb = tid * 8u;
+        for (uint j = 0u; j < 8u; ++j) gs_pool[pb + j] = h_ln[c0 + j];
+        GroupMemoryBarrierWithGroupSync();
+        if (tid < 8u)
+        {
+            float sum = 0.0f;
+            for (uint t = 0u; t < WG_SIZE; ++t) sum += gs_pool[t * 8u + tid];
+            InterlockedAdd(PoolAcc[c0 + tid], (int)round(sum * POOL_SCALE));
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+}

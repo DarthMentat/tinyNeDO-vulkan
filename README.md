@@ -1,10 +1,11 @@
 # tinyNeDO
 
-**60 FPS WebGPU learned physics optimizer** — a **22.5 KB** (`FP16` SRAM) 2-level V-cycle variant of [NeDO (Neural Deformable Optimizer)](https://zhoujingyu.com/nedo/) running 100% on-GPU in WGSL with zero CPU–GPU readbacks.
+**60+ FPS neural physics optimizer** — a **22.5 KB** (`FP16` SRAM) 2-level V-cycle variant of [NeDO (Neural Deformable Optimizer)](https://zhoujingyu.com/nedo/) running 100% on-GPU across **WebGPU, Three.js, Apple Metal, NVIDIA CUDA (Tensor Cores + PyTorch), Unity, Godot 4, Unreal Engine 5, and unified Slang**.
 
-**[Live WebGPU Demo → wrong-nebula.github.io/tinyNeDO](https://wrong-nebula.github.io/tinyNeDO/)** *(Chrome 113+, Edge, Safari 18+ · [UI-free showcase](https://wrong-nebula.github.io/tinyNeDO/?clean=1&showcase=1))*
+- **[Live 6-Scene WebGPU Demo → wrong-nebula.github.io/tinyNeDO](https://wrong-nebula.github.io/tinyNeDO/)** *(Chrome 113+, Edge, Safari 18+ · [UI-free showcase](https://wrong-nebula.github.io/tinyNeDO/?clean=1&showcase=1))*
+- **[Live Three.js WebGPU Demo → Cape, 7 Skinned Capsules & Wind](https://wrong-nebula.github.io/tinyNeDO/examples/three/)**
 
-Simulates multi-layer cloth, heterogeneous volumetric Neo-Hookean soft bodies, and oriented rigid ABD colliders with lock-free **VT + EE Planar-DAT** contact safety in a static browser page (zero build step).
+Simulates multi-layer cloth (anisotropic warp/weft + wind/aerodynamics), heterogeneous volumetric Neo-Hookean soft bodies, oriented rigid ABD boxes, dynamic character capsules, and kinematic bone pins with lock-free **VT + EE Planar-DAT** contact safety.
 
 ![tinyNeDO 6 Live WebGPU Scenes](assets/scenes_grid.png)
 
@@ -12,23 +13,21 @@ Simulates multi-layer cloth, heterogeneous volumetric Neo-Hookean soft bodies, a
 
 ## Quick Start
 
-Serve the repository with any static HTTP server and open in a WebGPU browser (Chrome 113+, Edge, Safari 18+):
+Serve the repository with any static HTTP server (zero build step):
 
 ```bash
 git clone https://github.com/wrong-nebula/tinyNeDO.git
 cd tinyNeDO
 python3 -m http.server 8000
-# Open http://localhost:8000/
+# Main 6-scene sandbox: http://localhost:8000/
+# Three.js WebGPU demo: http://localhost:8000/examples/three/
 ```
 
-URL flags:
-- `?clean=1` — hide HUD
-- `?clean=1&showcase=1` — UI-free looping 4-act showcase
-- `?f32=1` — force portable `FP32` weights (`45.1 KB`) instead of `shader-f16` SRAM (`22.5 KB`)
+URL flags: `?clean=1` (hide HUD), `?clean=1&showcase=1` (looping 4-act showcase), `?f32=1` (force `45.1 KB` FP32), `?nosubgroups=1` (disable WebGPU `subgroups`).
 
 ---
 
-## Scenes
+## Scenes & Three.js WebGPU Drop-In
 
 | Scene | Solver & Coupling | Mesh (Physics → 4× Subdiv) | Live FPS |
 | :--- | :--- | :--- | :---: |
@@ -38,20 +37,35 @@ URL flags:
 | [**ABD Box + Cloth**](assets/scenes/scene_abd_box.png) | 2-layer cloth + dynamic machined Rigid ABD box | `1,250 v` → `9,216 tris` | **60.0 FPS** |
 | [**Curtain**](assets/scenes/scene_curtain.png) | Hanging catenary sheet + swinging metallic sphere | `1,089 v` → `8,192 tris` | **60.0 FPS** |
 | [**Cloth Table**](assets/scenes/scene_pull.png) | Single sheet + soft Gaussian multi-vertex finger pinch | `1,369 v` → `10,368 tris` | **59.9 FPS** |
+| [**Three.js Cape**](examples/three/index.html) | Bone-pinned cape · 7 dynamic capsules · wind & anisotropy | `1,015 v` (`THREE.PlaneGeometry`) | **60.0 FPS** |
 
-Controls: drag to **Orbit**, `Shift`+drag (or **Pinch Soft**) for soft Gaussian fabric/jelly pinch, **Drag Collider** to grab and fling the sphere or ABD box.
+![tinyNeDO Three.js WebGPU Cape & Capsules](assets/demo_threejs.png)
+
+Attach any indexed `THREE.BufferGeometry` in ~10 lines via [`@tinynedo/three`](packages/three/README.md) (uses [`mesh.js`](mesh.js) automatic tangent `Dm^-1`, hinges, CSR, and 2-level V-cycle clustering + zero-readback GPU-to-GPU blit into TSL `StorageBufferAttribute`).
 
 ---
 
 ## Benchmarks
 
-### Footprint, Compute & Live WebGPU Throughput
+### Native GPU Backends (Apple M1 Metal vs NVIDIA Tesla T4 CUDA)
+
+Measured end-to-end **full physics + 16 V-cycle iterations/frame** (`2 substeps × 8 iters`, anisotropic cloth + hinges + wind + sphere + capsule) from [`native/metal/metal_benchmark.json`](native/metal/metal_benchmark.json) and [`native/cuda/cuda_benchmark.json`](native/cuda/cuda_benchmark.json):
+
+![Native Metal vs CUDA GPU Scaling Benchmark](assets/benchmark_backends.png)
+
+| Mesh Vertices | Apple M1 Metal (`simdgroup_matrix` MMA) | NVIDIA Tesla T4 CUDA (`wmma` + Graphs) | 1-Iter MLP Speedup vs PyTorch (T4) |
+| :--- | :---: | :---: | :---: |
+| **`1,089`** (`33×33`) | `4.97 ms` (**201 FPS**) | **`2.01 ms`** (**498 FPS**) | **`7.3×`** (`0.32 ms` vs `2.36 ms`) |
+| **`4,096`** (`64×64`) | `7.98 ms` (**125 FPS**) | **`3.21 ms`** (**312 FPS**) | **`8.0×`** (`0.26 ms` vs `2.06 ms`) |
+| **`16,384`** (`128×128`) | `33.31 ms` (**30 FPS** @ 16 it) | **`8.68 ms`** (**115 FPS**) | **`4.1×`** (`0.56 ms` vs `2.30 ms`) |
+| **`65,536`** (`256×256`) | `144.74 ms` (`1.20×` vs scalar) | **`39.95 ms`** (**25 FPS** @ 16 it) | **`2.6×`** (`2.46 ms` vs `6.49 ms`) |
+| **`200,704`** (`448×448`) | — | **`132.82 ms`** (`400K tris`) | **`2.3×`** (`7.97 ms` vs `18.26 ms`) |
+
+Numerical parity vs PyTorch FP32 reference (`weights/tiny_nedo_v2_w32.f32.bin`): WGSL FP32 **`1.16e-9`**, WGSL FP16 SRAM **`2.00e-6`**, Metal `simdgroup_matrix` **`4.01e-6`**, CUDA FP16 Tensor Core `wmma` **`9.10e-6`**.
+
+### Model Footprint, WebGPU Throughput & Unseen Convergence
 
 ![Model Footprint & Live 60 FPS WebGPU Throughput](assets/benchmark_perf.png)
-
-### Unseen Generalization & Convergence
-
-Relative gradient residual `‖∇G_K‖ / ‖∇G_0‖` (lower is better) across 5 unseen scenes and 3 timestep sizes (`weights/benchmark_v2_report.json`). WGSL parity vs PyTorch: **`1.16e-9`** (`FP32`) and **`2.00e-6`** (`FP16` weights → `FP32` accumulators).
 
 ![Unseen Convergence Across 5 Scenes](assets/benchmark_convergence.png)
 
@@ -65,24 +79,30 @@ Relative gradient residual `‖∇G_K‖ / ‖∇G_0‖` (lower is better) acros
 
 ---
 
-## Architecture
+## Engines, Native Backends & Single-Source Shaders
 
-- **2-Level V-Cycle (`11,238` params):** Compact `width=32, mlp_mult=2, depth=1` backbone (`13.2×` fewer FLOPs than NeDO-96) + 2-hop coarse cluster branch (`N/16` clusters) bridging 16–24 fine rings per iteration.
-- **`shader-f16` On-Chip SRAM Cache:** `shaders/tiny_nedo_v2_f16.wgsl` caches Stage-1 (`3.0 KB`) and Stage-3 (`12.6 KB`) `f16` weights inside `< 15 KB` `var<workgroup>` SRAM while keeping all activations, LayerNorms, and reductions in `f32` (automatic fallback to `tiny_nedo_v2.wgsl` when `shader-f16` is unavailable).
-- **Zero-Readback VT + EE Planar-DAT:** Fixed-cadence spatial hash (`hash_query_vt` + `hash_query_ee` with rest-pose 2-ring same-layer exclusion) drives `dispatchWorkgroupsIndirect` and lock-free IEEE-754 `atomicMin` separating-plane truncation. Every pass stays `<= 8` storage buffers/stage.
-- **Unified Multi-Material GPU Loop:** Cloth membranes (`physics_grad.wgsl`), heterogeneous 3D Stable Neo-Hookean tetrahedra (`tet_grad.wgsl`), and oriented Rigid ABD Box colliders share one `GPUCommandEncoder` per frame (`0.1–0.2 ms` JS encode).
+All backends load the **same `22.5 KB` weight file** ([`weights/tiny_nedo_v2_w32.f16.bin`](weights/tiny_nedo_v2_w32.f16.bin)):
+
+| Target | Path | Highlights |
+| :--- | :--- | :--- |
+| **WebGPU Core** | [`engine.ts`](engine.ts) · [`mesh.js`](mesh.js) · [`shaders/`](shaders/) | 3-tier fallback (`f16+subgroups` → `f16` → `f32`), VT+EE Planar-DAT, 32 capsules, bone pins, wind, anisotropy |
+| **Three.js WebGPU** | [`packages/three/`](packages/three/README.md) · [`examples/three/`](examples/three/index.html) | `TinyNedoThreeCloth.fromBufferGeometry`, TSL `StorageBufferAttribute` zero-readback blit |
+| **Apple Metal (`MSL`)** | [`native/metal/`](native/metal/README.md) | `<16 KB` `threadgroup` SRAM + Apple Silicon `simdgroup_half8x8 -> float8x8` MMA + C API |
+| **NVIDIA CUDA + PyTorch** | [`native/cuda/`](native/cuda/README.md) | `16×16×16` FP16 Tensor Core `nvcuda::wmma` + CUDA Graphs + zero-copy PyTorch C++ op |
+| **Unified Slang** | [`shaders/slang/`](shaders/slang/build_shaders.sh) | Verified `slangc` build: all 8 kernels compile with 0 warnings to **SPIR-V, HLSL, MSL, WGSL, and CUDA** |
+| **Unity (UPM)** | [`integrations/unity/`](integrations/unity/README.md) | `TinyNedoCloth` MonoBehaviour, `GraphicsBuffer`, `CapsuleCollider[]`, HLSL ComputeShaders |
+| **Godot 4** | [`integrations/godot/`](integrations/godot/README.md) | `RenderingDevice` compute addon (`tiny_nedo_cloth.gd` + Vulkan/Metal/D3D12 GLSL 450) |
+| **Unreal Engine 5** | [`integrations/unreal/`](integrations/unreal/README.md) | `TinyNedo.uplugin`, `UTinyNedoComponent`, `FGlobalShader` + `FRDGBuilder`, USF compute |
 
 ---
 
 ## Training
 
-Self-supervised batched PyTorch trainer (incremental potential loss + Planar-DAT rollouts + automatic LayerNorm folding and `f16`/`f32` WebGPU export):
+Self-supervised batched PyTorch trainer (incremental potential loss + Planar-DAT rollouts + LayerNorm folding + `f16`/`f32` export & parity check):
 
 ```bash
 TINY_NEDO_STEPS=30000 python3 train/train_tiny_nedo_v2.py
 ```
-
-Outputs `tiny_nedo_v2_w32.f16.bin`, `tiny_nedo_v2_w32.f32.bin`, `tiny_nedo_v2_w32.manifest.json`, and `benchmark_v2_report.json` with built-in WGSL parity verification.
 
 ---
 

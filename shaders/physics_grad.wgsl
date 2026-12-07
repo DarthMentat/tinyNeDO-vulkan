@@ -1,12 +1,14 @@
 // ============================================================================
 // Physics Incremental Potential Gradients + Zero-Readback VT & EE Broadphase (WGSL)
 //
-// Exact NeDO energy formulation + WebGPU extensions:
+// Exact NeDO energy formulation + WebGPU production extensions:
 //   - Inertial + gravity + soft Gaussian multi-vertex finger pinch spring
+//   - Kinematic moving bone pins (per-vertex pin_targets GPU buffer)
 //   - Analytical SDF colliders: Floor + Moving/Spinning Sphere + Oriented Rigid ABD Box
-//   - Stable Neo-Hookean membrane (C^1 clamped) + dihedral hinge bending
-//   - Zero-readback Spatial-Hash Broadphase for BOTH VT (vertex-triangle) & EE (edge-edge)
-//     with rest-pose 2-ring same-layer exclusion & indirect GPU dispatch!
+//     + Dynamic Capsule Set (up to 32 character limb/torso capsules in constant cache)
+//   - Stable Neo-Hookean + Anisotropic Warp/Weft membrane + dihedral hinge bending
+//   - Directional wind + aerodynamic lift & drag per triangle
+//   - Zero-readback Spatial-Hash Broadphase for BOTH VT & EE with indirect GPU dispatch
 // ============================================================================
 
 struct SimParams {
@@ -39,7 +41,23 @@ struct SimParams {
     box_rot0: vec4<f32>,       // xyz = local X axis in world, w = box_vx
     box_rot1: vec4<f32>,       // xyz = local Y axis in world, w = box_vy
     box_rot2: vec4<f32>,       // xyz = local Z axis in world, w = box_vz
-    ee_params: vec4<u32>,      // x = max_ee_pairs, y = enable_ee (>0), z = 0, w = 0
+    ee_params: vec4<u32>,      // x = max_ee_pairs, y = enable_ee, z = num_capsules, w = use_pin_targets
+    wind_vec: vec4<f32>,       // xyz = wind velocity (m/s), w = aero drag coeff (0 = off)
+    aniso_params: vec4<f32>,   // x = warp_scale, y = weft_scale, z = aero_lift, w = floor_y
+};
+
+struct Capsule {
+    p0_r: vec4<f32>,           // xyz = endpoint A, w = radius
+    p1_pad: vec4<f32>,         // xyz = endpoint B, w = 0
+    vel: vec4<f32>,            // xyz = linear velocity, w = 0
+};
+
+struct CapsuleSet {
+    count: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+    caps: array<Capsule, 32>,
 };
 
 // Group 0: Uniforms & static mesh topology
@@ -66,6 +84,10 @@ struct SimParams {
 @group(2) @binding(2) var<storage, read_write> vt_pairs: array<vec2<u32>>;
 @group(2) @binding(3) var<storage, read_write> pair_counts: array<atomic<u32>>; // [0]=vt, [1]=ee
 @group(2) @binding(4) var<storage, read_write> ee_pairs: array<vec2<u32>>;      // [max_ee_pairs]
+
+// Group 3: Dynamic character capsules (uniform) + kinematic moving bone pins (read-only storage)
+@group(3) @binding(0) var<uniform> cap_set: CapsuleSet;
+@group(3) @binding(1) var<storage, read> pin_targets: array<vec4<f32>>; // xyz = target, w > 0.5 active
 
 fn atomicAddF32(idx: u32, delta: f32) {
     if (delta == 0.0) { return; }
@@ -107,6 +129,17 @@ fn eval_contact_and_friction(
     return g;
 }
 
+// Capsule SDF: returns vec4(nx, ny, nz, signed_distance)
+fn eval_capsule_sdf(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, r: f32) -> vec4<f32> {
+    let ab = b - a;
+    let ab2 = dot(ab, ab);
+    let t = select(0.0, clamp(dot(p - a, ab) / ab2, 0.0, 1.0), ab2 > 1.0e-10);
+    let q = a + t * ab;
+    let rel = p - q;
+    let d = max(length(rel), 1.0e-6);
+    return vec4<f32>(rel / d, d - r);
+}
+
 // Oriented Rigid ABD Box SDF: returns vec4(nx, ny, nz, signed_distance)
 fn eval_box_sdf(p: vec3<f32>) -> vec4<f32> {
     let rel = p - sim.box_pos.xyz;
@@ -144,7 +177,7 @@ fn eval_box_sdf(p: vec3<f32>) -> vec4<f32> {
 }
 
 // ============================================================================
-// 1. prepare_step — Ballistic gravity predictor (truncated via Planar-DAT before iter 0!)
+// 1. prepare_step — Ballistic gravity predictor + kinematic bone pins
 // ============================================================================
 @compute @workgroup_size(64)
 fn prepare_step(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -155,32 +188,54 @@ fn prepare_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pinned = v.w > 0.5;
     let damp = exp(-sim.damping * sim.dt);
     let y = p.xyz + (sim.dt * damp) * v.xyz;
-    inertial[i] = vec4<f32>(select(y, p.xyz, pinned), p.w);
 
-    var pred = y;
-    if (!pinned) {
-        pred.y -= sim.gravity * sim.dt * sim.dt;
-        pred.y = max(pred.y, 0.0);
-        if (sim.sphere_pos.w > 0.0) {
-            let rel = pred - sim.sphere_pos.xyz;
-            let dist = max(length(rel), 1.0e-6);
-            if (dist < sim.sphere_pos.w) {
-                pred = sim.sphere_pos.xyz + rel * (sim.sphere_pos.w / dist);
+    if (pinned) {
+        var pin_tgt = p.xyz;
+        if (sim.ee_params.w > 0u) {
+            let pt = pin_targets[i];
+            if (pt.w > 0.5) {
+                pin_tgt = pt.xyz;
             }
         }
-        if (sim.box_pos.w > 0.5) {
-            let bs = eval_box_sdf(pred);
-            if (bs.w < 0.0) {
-                pred -= bs.w * bs.xyz;
+        inertial[i] = vec4<f32>(pin_tgt, p.w);
+        candidate[i] = vec4<f32>(p.xyz, v.w);
+        pred_disp[i] = vec4<f32>(pin_tgt - p.xyz, 1.0);
+        return;
+    }
+
+    inertial[i] = vec4<f32>(y, p.w);
+    var pred = y;
+    pred.y -= sim.gravity * sim.dt * sim.dt;
+    pred.y = max(pred.y, sim.aniso_params.w);
+    if (sim.sphere_pos.w > 0.0) {
+        let rel = pred - sim.sphere_pos.xyz;
+        let dist = max(length(rel), 1.0e-6);
+        if (dist < sim.sphere_pos.w) {
+            pred = sim.sphere_pos.xyz + rel * (sim.sphere_pos.w / dist);
+        }
+    }
+    if (sim.box_pos.w > 0.5) {
+        let bs = eval_box_sdf(pred);
+        if (bs.w < 0.0) {
+            pred -= bs.w * bs.xyz;
+        }
+    }
+    let ncap = min(sim.ee_params.z, 32u);
+    for (var ci: u32 = 0u; ci < ncap; ci++) {
+        let cap = cap_set.caps[ci];
+        if (cap.p0_r.w > 0.0) {
+            let cs = eval_capsule_sdf(pred, cap.p0_r.xyz, cap.p1_pad.xyz, cap.p0_r.w);
+            if (cs.w < 0.0) {
+                pred -= cs.w * cs.xyz;
             }
         }
     }
     candidate[i] = vec4<f32>(p.xyz, v.w);
-    pred_disp[i] = vec4<f32>(select(pred - p.xyz, vec3<f32>(0.0), pinned), 0.0);
+    pred_disp[i] = vec4<f32>(pred - p.xyz, 0.0);
 }
 
 // ============================================================================
-// 2. vertex_grad_sdf — Inertia + gravity + Floor/Sphere/Box SDF + Soft Gaussian pinch
+// 2. vertex_grad_sdf — Inertia + gravity + Floor/Sphere/Box/Capsules + Pinch
 // ============================================================================
 @compute @workgroup_size(64)
 fn vertex_grad_sdf(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -199,9 +254,9 @@ fn vertex_grad_sdf(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let eps = max(sim.friction_eps * sim.dt, 1.0e-6);
 
-    // Floor SDF (y = 0)
+    // Floor SDF (y = floor_y)
     g += eval_contact_and_friction(
-        x.y, vec3<f32>(0.0, 1.0, 0.0), x - x_prev,
+        x.y - sim.aniso_params.w, vec3<f32>(0.0, 1.0, 0.0), x - x_prev,
         sim.contact_r, sim.sphere_vel.w, sim.friction, eps
     );
 
@@ -233,7 +288,23 @@ fn vertex_grad_sdf(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
     }
 
-    // Soft Gaussian multi-vertex finger pinch (smooth rest-space neighborhood, no singular spike!)
+    // Dynamic Capsule Set (skinned character limbs/torso, up to 32 capsules)
+    let ncap = min(sim.ee_params.z, 32u);
+    for (var ci: u32 = 0u; ci < ncap; ci++) {
+        let cap = cap_set.caps[ci];
+        if (cap.p0_r.w > 0.0) {
+            let cs = eval_capsule_sdf(x, cap.p0_r.xyz, cap.p1_pad.xyz, cap.p0_r.w);
+            if (cs.w < sim.contact_r) {
+                let rel_u = (x - x_prev) - sim.dt * cap.vel.xyz;
+                g += eval_contact_and_friction(
+                    cs.w, cs.xyz, rel_u,
+                    sim.contact_r, sim.sphere_vel.w, sim.friction, eps
+                );
+            }
+        }
+    }
+
+    // Soft Gaussian multi-vertex finger pinch
     if (sim.pull_target.w > 0.0 && sim.pull_vertex < sim.num_verts) {
         let rp = rest_pos[sim.pull_vertex];
         let rv = rest_pos[i];
@@ -258,7 +329,7 @@ fn vertex_grad_sdf(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ============================================================================
-// 3. cloth_elastic_grad — Stable Neo-Hookean membrane + dihedral hinge bending
+// 3. cloth_elastic_grad — Anisotropic Neo-Hookean + Wind/Aero + Hinge Bending
 // ============================================================================
 fn normal_deriv(n: vec3<f32>, len: f32, g: vec3<f32>) -> vec3<f32> {
     return (g - n * dot(n, g)) / len;
@@ -270,7 +341,6 @@ fn cloth_elastic_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if (idx < sim.num_faces) {
         let area = face_area[idx];
-        // area > 0 distinguishes cloth triangles from pure visual boundary triangles of tet meshes!
         if (area > 0.0) {
             let f = faces[idx];
             let x0 = candidate[f.x].xyz;
@@ -283,19 +353,58 @@ fn cloth_elastic_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
             let cr = cross(f0, f1);
             let det = dot(cr, cr);
             let ratio = sqrt(max(det, 1.0e-20));
+
+            // Isotropic base + rest-zero anisotropic warp (u) / weft (v) fiber stiffness
+            let warp_s = select(1.0, sim.aniso_params.x, sim.aniso_params.x > 0.0);
+            let weft_s = select(1.0, sim.aniso_params.y, sim.aniso_params.y > 0.0);
+            let base_s = min(warp_s, weft_s);
+            let mu_eff = sim.mu * base_s;
+            let bulk_eff = sim.bulk * base_s;
             let deriv = select(
-                (sim.bulk * (ratio - 1.0) - sim.mu) / (2.0 * ratio),
-                sim.stretch_slope,
+                (bulk_eff * (ratio - 1.0) - mu_eff) / (2.0 * ratio),
+                sim.stretch_slope * base_s,
                 det < 1.0e-20
             );
-            let p0 = area * (sim.mu * f0 + (2.0 * deriv) * cross(f1, cr));
-            let p1 = area * (sim.mu * f1 + (2.0 * deriv) * cross(cr, f0));
+            var p0 = area * (mu_eff * f0 + (2.0 * deriv) * cross(f1, cr));
+            var p1 = area * (mu_eff * f1 + (2.0 * deriv) * cross(cr, f0));
+
+            let ku = sim.mu * max(warp_s - base_s, 0.0);
+            let kv = sim.mu * max(weft_s - base_s, 0.0);
+            if (ku > 0.0) {
+                let l0 = max(length(f0), 1.0e-6);
+                p0 += (area * ku * (1.0 - 1.0 / l0)) * f0;
+            }
+            if (kv > 0.0) {
+                let l1 = max(length(f1), 1.0e-6);
+                p1 += (area * kv * (1.0 - 1.0 / l1)) * f1;
+            }
+
             let g1 = p0 * dm.x + p1 * dm.z;
             let g2 = p0 * dm.y + p1 * dm.w;
 
-            add_grad_vec3(f.x, -g1 - g2);
-            add_grad_vec3(f.y, g1);
-            add_grad_vec3(f.z, g2);
+            // Directional wind + aerodynamic drag & lift (gradient = -force)
+            var g_aero = vec3<f32>(0.0);
+            if (sim.wind_vec.w > 0.0) {
+                let n_raw = cross(a, b);
+                let n_len = length(n_raw);
+                if (n_len > 1.0e-7) {
+                    let n_hat = n_raw / n_len;
+                    let cur_area = 0.5 * n_len;
+                    let v_face = (vel_curr[f.x].xyz + vel_curr[f.y].xyz + vel_curr[f.z].xyz) * (1.0 / 3.0);
+                    var v_rel = sim.wind_vec.xyz - v_face;
+                    let v_mag = length(v_rel);
+                    if (v_mag > 25.0) { v_rel *= (25.0 / v_mag); }
+                    let vn = dot(v_rel, n_hat);
+                    let v_tan = v_rel - vn * n_hat;
+                    let f_drag = (sim.wind_vec.w * cur_area * abs(vn) * vn) * n_hat;
+                    let f_lift = (sim.aniso_params.z * cur_area * min(v_mag, 25.0)) * v_tan;
+                    g_aero = -(1.0 / 3.0) * (f_drag + f_lift);
+                }
+            }
+
+            add_grad_vec3(f.x, -g1 - g2 + g_aero);
+            add_grad_vec3(f.y, g1 + g_aero);
+            add_grad_vec3(f.z, g2 + g_aero);
         }
     }
 

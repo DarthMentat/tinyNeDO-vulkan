@@ -765,8 +765,9 @@ class TinyNedoDemo {
     this.boxVertCount = boxVerts.length / 6;
     this.boxVertBuf = this._mkBuf(boxVerts, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST);
 
-    this.simUniformBuf = this._mkBuf(224, U);
+    this.simUniformBuf = this._mkBuf(256, U);
     this.datUniformBuf = this._mkBuf(128, U);
+    this.capSetBuf = this._mkBuf(1552, U);
     this.camUniformBuf = this._mkBuf(208, U);
     this.hashHeadBuf = this._mkBuf(HASH_TABLE_SIZE * 4, S);
     this.vtPairsBuf = this._mkBuf(MAX_VT_PAIRS * 8, S);
@@ -812,6 +813,7 @@ class TinyNedoDemo {
 
     this.nedoUniformBuf = this._mkBuf(new Uint32Array([mesh.N, reduceParts, mesh.C, 0]), U);
     this.tetUniformBuf = this._mkBuf(new Uint32Array([mesh.T, 0, 0, 0]), U);
+    this.pinTargetsBuf = this._mkBuf(mesh.N * 16, S);
 
     this.posCurrBuf = this._mkBuf(mesh.positions, S);
     this.velCurrBuf = this._mkBuf(velInit, S);
@@ -885,6 +887,8 @@ class TinyNedoDemo {
       prepare: [
         bgAuto(this.pPrepare, 0, [[0, this.simUniformBuf]]),
         bgAuto(this.pPrepare, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.inertialBuf], [3, this.candidateBuf], [5, this.updateOutBuf]]),
+        bgAuto(this.pPrepare, 2, []),
+        bgAuto(this.pPrepare, 3, [[0, this.capSetBuf], [1, this.pinTargetsBuf]]),
       ],
       hashClear: [
         bgAuto(this.pHashClear, 0, [[0, this.simUniformBuf]]),
@@ -919,10 +923,12 @@ class TinyNedoDemo {
       vertexGrad: [
         bgAuto(this.pVertexGrad, 0, [[0, this.simUniformBuf], [7, this.restPosBuf]]),
         bgAuto(this.pVertexGrad, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.inertialBuf], [3, this.candidateBuf], [4, this.gradBuf]]),
+        bgAuto(this.pVertexGrad, 2, []),
+        bgAuto(this.pVertexGrad, 3, [[0, this.capSetBuf]]),
       ],
       elasticGrad: [
         bgAuto(this.pElasticGrad, 0, [[0, this.simUniformBuf], [1, this.facesBuf], [2, this.dmBuf], [3, this.areaBuf], [4, this.hingesBuf], [5, this.hingeWBuf]]),
-        bgAuto(this.pElasticGrad, 1, [[3, this.candidateBuf], [4, this.gradBuf]]),
+        bgAuto(this.pElasticGrad, 1, [[1, this.velCurrBuf], [3, this.candidateBuf], [4, this.gradBuf]]),
       ],
       tetElastic: [
         bgAuto(this.pTetElastic, 0, [[0, this.tetUniformBuf], [1, this.tetsBuf], [2, this.tetDmBuf], [3, this.tetMatBuf], [4, this.candidateBuf], [5, this.gradBuf]]),
@@ -990,11 +996,11 @@ class TinyNedoDemo {
         bgAuto(this.pDatEeTrunc, 1, [[2, this.candidateBuf], [3, this.updateOutBuf], [8, this.fracU32Buf]]),
       ],
       datApplyPred: [
-        bgAuto(this.pDatApplyPred, 0, [[0, this.datUniformBuf]]),
+        bgAuto(this.pDatApplyPred, 0, [[0, this.datUniformBuf], [6, this.capSetBuf]]),
         bgAuto(this.pDatApplyPred, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.candidateBuf], [3, this.updateOutBuf], [8, this.fracU32Buf]]),
       ],
       datApply: [
-        bgAuto(this.pDatApply, 0, [[0, this.datUniformBuf]]),
+        bgAuto(this.pDatApply, 0, [[0, this.datUniformBuf], [6, this.capSetBuf]]),
         bgAuto(this.pDatApply, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.candidateBuf], [3, this.updateOutBuf], [4, this.rawGradBuf], [5, this.lastGradBuf], [6, this.lastUpdateBuf], [8, this.fracU32Buf]]),
       ],
       datCommitScale: [
@@ -1230,7 +1236,7 @@ class TinyNedoDemo {
     const slope = (bulk * (1e-10 - 1.0) - mu) / 2e-10;
     const enableEE = st.enableEE && mesh.E > 0;
 
-    const simArr = new ArrayBuffer(224);
+    const simArr = new ArrayBuffer(256);
     const su32 = new Uint32Array(simArr), sf32 = new Float32Array(simArr);
     su32[0] = mesh.N; su32[1] = mesh.F; su32[2] = mesh.H; su32[3] = mesh.E;
     sf32[4] = dt; sf32[5] = 9.81; sf32[6] = mesh.damping; sf32[7] = mu;
@@ -1247,6 +1253,8 @@ class TinyNedoDemo {
     sf32[44] = bxR1[0]; sf32[45] = bxR1[1]; sf32[46] = bxR1[2]; sf32[47] = bx.vy;
     sf32[48] = bxR2[0]; sf32[49] = bxR2[1]; sf32[50] = bxR2[2]; sf32[51] = bx.vz;
     su32[52] = MAX_EE_PAIRS; su32[53] = enableEE ? 1 : 0; su32[54] = 0; su32[55] = 0;
+    sf32[56] = 0.0; sf32[57] = 0.0; sf32[58] = 0.0; sf32[59] = 0.0;
+    sf32[60] = 1.0; sf32[61] = 1.0; sf32[62] = 0.35; sf32[63] = 0.0;
     this.device.queue.writeBuffer(this.simUniformBuf, 0, simArr);
 
     const datArr = new ArrayBuffer(128);
@@ -1425,8 +1433,13 @@ async function boot() {
 
   const params = new URLSearchParams(window.location.search);
   const forceF32 = params.get("f32") === "1";
+  const noSubgroups = params.get("nosubgroups") === "1";
   const hasF16 = !forceF32 && adapter.features.has("shader-f16");
-  const device = await adapter.requestDevice(hasF16 ? { requiredFeatures: ["shader-f16"] } : undefined);
+  const hasSubgroups = hasF16 && !noSubgroups && adapter.features.has("subgroups");
+  const requiredFeatures = [];
+  if (hasF16) requiredFeatures.push("shader-f16");
+  if (hasSubgroups) requiredFeatures.push("subgroups");
+  const device = await adapter.requestDevice(requiredFeatures.length ? { requiredFeatures } : undefined);
   device.addEventListener("uncapturederror", (e) => showErr(`WebGPU error: ${e.error.message}`));
 
   const canvas = document.getElementById("viewport");
@@ -1436,7 +1449,11 @@ async function boot() {
 
   const noCache = { cache: "no-store" };
   const ext = hasF16 ? "f16" : "f32";
-  const nedoShaderUrl = hasF16 ? "./shaders/tiny_nedo_v2_f16.wgsl" : "./shaders/tiny_nedo_v2.wgsl";
+  const nedoShaderUrl = hasSubgroups
+    ? "./shaders/tiny_nedo_v2_f16_subgroups.wgsl"
+    : hasF16
+      ? "./shaders/tiny_nedo_v2_f16.wgsl"
+      : "./shaders/tiny_nedo_v2.wgsl";
 
   // Prefer Tiny-NeDO v2 (V-Cycle) weights; seamlessly fall back to v1 zero-padded if v2 not yet exported
   let wModelTag = "v2 V-Cycle";
@@ -1484,7 +1501,7 @@ async function boot() {
 
   const precBadge = document.getElementById("stat-precision");
   const archEl = document.getElementById("stat-arch");
-  if (precBadge) precBadge.textContent = hasF16 ? "FP16 SRAM" : "FP32";
+  if (precBadge) precBadge.textContent = hasSubgroups ? "FP16 SRAM + SG" : (hasF16 ? "FP16 SRAM" : "FP32");
   if (archEl) archEl.textContent = `${wModelTag} · ${hasF16 ? "22.5 KB f16" : "45.1 KB f32"} · VT+EE DAT + Tets + ABD`;
 
   const cleanMode = params.get("clean") === "1";

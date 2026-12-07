@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>tinyNeDO × Three.js WebGPU — Bone-Pinned Cape, Skinned Capsules & Wind</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #0d1017; color: #e8edf5; font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; }
+    #hud {
+      position: fixed; top: 14px; left: 14px; z-index: 10;
+      width: 280px; padding: 14px 16px; border-radius: 12px;
+      background: rgba(15, 19, 28, 0.78); backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      font-size: 12px; line-height: 1.5;
+    }
+    #hud h1 { font-size: 14px; font-weight: 700; letter-spacing: 0.02em; margin-bottom: 2px; display: flex; justify-content: space-between; align-items: center; }
+    .badge { font-size: 10px; padding: 2px 7px; border-radius: 99px; background: rgba(74, 222, 128, 0.16); color: #86efac; font-weight: 600; }
+    .sub { color: #94a3b8; font-size: 11px; margin-bottom: 10px; }
+    .row { display: flex; justify-content: space-between; align-items: center; margin-top: 8px; gap: 8px; }
+    .row label { color: #cbd5e1; font-size: 11px; }
+    input[type=range] { width: 130px; accent-color: #f43f5e; }
+    .btns { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+    button {
+      flex: 1; padding: 6px 8px; border-radius: 7px; border: 1px solid rgba(255,255,255,0.14);
+      background: rgba(255,255,255,0.06); color: #e2e8f0; font-size: 11px; font-weight: 600; cursor: pointer;
+    }
+    button.active { background: #e11d48; border-color: #fb7185; color: #fff; }
+    #stats { margin-top: 10px; padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.08); color: #94a3b8; font-variant-numeric: tabular-nums; display: flex; justify-content: space-between; }
+    #err { position: fixed; bottom: 16px; left: 16px; right: 16px; max-width: 680px; display: none; padding: 12px 14px; border-radius: 10px; background: rgba(153, 27, 27, 0.92); color: #fee2e2; font-size: 12px; z-index: 20; }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.174.0/build/three.webgpu.js",
+        "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.174.0/build/three.webgpu.js",
+        "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.174.0/build/three.tsl.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.174.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="hud">
+    <h1>tinyNeDO × Three.js <span id="badge" class="badge">WebGPU</span></h1>
+    <div class="sub">Bone-pinned cape · 7 dynamic capsules · wind &amp; anisotropy</div>
+    <div class="row">
+      <label for="wind">Wind (<span id="wind-val">3.4</span> m/s)</label>
+      <input id="wind" type="range" min="0" max="10" step="0.2" value="3.4" />
+    </div>
+    <div class="btns" id="aniso-btns">
+      <button data-warp="1.0" data-weft="1.0" class="active">Silk 1:1</button>
+      <button data-warp="3.2" data-weft="1.0">Twill 3:1</button>
+      <button data-warp="0.6" data-weft="2.6">Bias 1:4</button>
+    </div>
+    <div class="btns">
+      <button id="toggle-walk" class="active">Hero Stride: ON</button>
+      <button id="back-link" onclick="location.href='../../index.html'">6-Scene Demo</button>
+    </div>
+    <div id="stats">
+      <span id="fps">-- FPS</span>
+      <span id="verts">1,015 verts</span>
+    </div>
+  </div>
+  <div id="err"></div>
+
+  <script type="module">
+    import * as THREE from "three/webgpu";
+    import * as TSL from "three/tsl";
+    import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+    import { TinyNedoThreeCloth } from "../../packages/three/src/index.js";
+
+    const showErr = (msg) => {
+      const el = document.getElementById("err");
+      el.style.display = "block";
+      el.textContent = msg;
+      console.error("[tinyNeDO Three.js]", msg);
+    };
+
+    const params = new URLSearchParams(location.search);
+    if (params.get("clean") === "1") document.getElementById("hud").style.display = "none";
+
+    async function main() {
+      if (!navigator.gpu) {
+        showErr("WebGPU is required. Open in Chrome 113+, Edge, or Safari 18+.");
+        return;
+      }
+
+      const renderer = new THREE.WebGPURenderer({ antialias: true });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.15;
+      renderer.shadowMap.enabled = true;
+      document.body.appendChild(renderer.domElement);
+      await renderer.init();
+      renderer.backend.device.addEventListener("uncapturederror", (e) => showErr(`WebGPU error: ${e.error.message}`));
+
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x0d1017);
+      scene.fog = new THREE.FogExp2(0x0d1017, 0.14);
+
+      const camera = new THREE.PerspectiveCamera(40, window.innerWidth / window.innerHeight, 0.05, 40);
+      camera.position.set(2.38, 1.48, -1.62);
+
+      const controls = new OrbitControls(camera, renderer.domElement);
+      controls.target.set(0.0, 0.94, -0.25);
+      controls.enableDamping = true;
+      controls.update();
+
+      // Studio lighting (key + warm side fill + cool rim to sculpt flowing cape folds)
+      scene.add(new THREE.HemisphereLight(0xdbeafe, 0x1e2436, 0.9));
+      const keyLight = new THREE.DirectionalLight(0xfff4e6, 2.5);
+      keyLight.position.set(3.2, 4.0, -2.4);
+      keyLight.castShadow = true;
+      keyLight.shadow.mapSize.set(1024, 1024);
+      scene.add(keyLight);
+      const rimLight = new THREE.DirectionalLight(0x93c5fd, 1.5);
+      rimLight.position.set(-2.6, 2.2, 2.5);
+      scene.add(rimLight);
+
+      // Floor + subtle grid
+      const floor = new THREE.Mesh(
+        new THREE.CircleGeometry(6, 64),
+        new THREE.MeshStandardMaterial({ color: 0x151a24, roughness: 0.72, metalness: 0.15 })
+      );
+      floor.rotation.x = -Math.PI / 2;
+      floor.receiveShadow = true;
+      scene.add(floor);
+      const grid = new THREE.GridHelper(6, 24, 0x2d3a54, 0x1c2436);
+      grid.position.y = 0.002;
+      scene.add(grid);
+
+      // Articulated character rig built from 7 dynamic capsules
+      const rigRoot = new THREE.Group();
+      scene.add(rigRoot);
+      const torsoGroup = new THREE.Group();
+      torsoGroup.position.set(0, 1.05, 0);
+      rigRoot.add(torsoGroup);
+
+      const capMat = new THREE.MeshStandardMaterial({
+        color: 0x94a3b8, roughness: 0.28, metalness: 0.78,
+      });
+      const makeCapsuleMesh = (len, radius) => {
+        const m = new THREE.Mesh(new THREE.CapsuleGeometry(radius, len, 10, 20), capMat);
+        m.castShadow = true;
+        return m;
+      };
+
+      const torsoMesh = makeCapsuleMesh(0.36, 0.15);
+      torsoMesh.position.set(0, 0.18, 0);
+      torsoGroup.add(torsoMesh);
+
+      const headMesh = new THREE.Mesh(new THREE.SphereGeometry(0.115, 24, 18), capMat);
+      headMesh.position.set(0, 0.56, 0.02);
+      headMesh.castShadow = true;
+      torsoGroup.add(headMesh);
+
+      const shoulderBar = makeCapsuleMesh(0.36, 0.075);
+      shoulderBar.rotation.z = Math.PI / 2;
+      shoulderBar.position.set(0, 0.36, 0.0);
+      torsoGroup.add(shoulderBar);
+
+      const leftLeg = new THREE.Group();
+      leftLeg.position.set(-0.095, 0.96, 0);
+      rigRoot.add(leftLeg);
+      const leftThigh = makeCapsuleMesh(0.34, 0.075);
+      leftThigh.position.set(0, -0.22, 0);
+      leftLeg.add(leftThigh);
+      const leftShin = makeCapsuleMesh(0.34, 0.062);
+      leftShin.position.set(0, -0.62, 0);
+      leftLeg.add(leftShin);
+
+      const rightLeg = new THREE.Group();
+      rightLeg.position.set(0.095, 0.96, 0);
+      rigRoot.add(rightLeg);
+      const rightThigh = makeCapsuleMesh(0.34, 0.075);
+      rightThigh.position.set(0, -0.22, 0);
+      rightLeg.add(rightThigh);
+      const rightShin = makeCapsuleMesh(0.34, 0.062);
+      rightShin.position.set(0, -0.62, 0);
+      rightLeg.add(rightShin);
+
+      // Build cape geometry directly from THREE.PlaneGeometry (arbitrary BufferGeometry!)
+      const nx = 28, ny = 34;
+      const capeGeo = new THREE.PlaneGeometry(0.76, 1.12, nx, ny);
+      // Position cape behind the shoulders (y = 1.44 down to 0.32, z = -0.17)
+      const posAttr = capeGeo.getAttribute("position");
+      const pinVerts = [];
+      for (let i = 0; i < posAttr.count; i++) {
+        const x = posAttr.getX(i);
+        const y = posAttr.getY(i);
+        // Taper top shoulders cleanly, flare bottom hem slightly
+        const u = (0.56 - y) / 1.12; // 0 at top, 1 at bottom
+        const widthScale = 0.56 + 0.58 * u;
+        const wx = x * widthScale;
+        const wy = 1.43 - u * 1.12;
+        const wz = -0.175 - 0.03 * Math.sin(u * Math.PI);
+        posAttr.setXYZ(i, wx, wy, wz);
+        if (u < 0.025) pinVerts.push(i);
+      }
+      posAttr.needsUpdate = true;
+
+      const capeMat = new THREE.MeshPhysicalNodeMaterial({
+        color: 0xb91c1c,
+        roughness: 0.52,
+        metalness: 0.06,
+        sheen: 0.75,
+        sheenRoughness: 0.45,
+        sheenColor: new THREE.Color(0xfda4af),
+        side: THREE.DoubleSide,
+      });
+
+      const capeMesh = new THREE.Mesh(capeGeo, capeMat);
+      capeMesh.frustumCulled = false;
+      capeMesh.castShadow = true;
+      scene.add(capeMesh);
+
+      const pinSet = new Set(pinVerts);
+      const cloth = await TinyNedoThreeCloth.fromBufferGeometry(renderer, THREE, TSL, capeGeo, {
+        baseUrl: "../..",
+        density: 0.24,
+        kb: 1.3e-4,
+        pinMask: (_x, _y, _z, idx) => pinSet.has(idx),
+        material: capeMat,
+      });
+      cloth.attachVerticesToObject(pinVerts, torsoGroup, THREE);
+      cloth.setWind(0.9, 0.15, -4.5, 0.26, 0.12);
+
+      document.getElementById("badge").textContent = cloth.solver.hasSubgroups
+        ? "FP16 SRAM + SG"
+        : cloth.solver.hasF16 ? "FP16 SRAM" : "FP32";
+      document.getElementById("verts").textContent = `${cloth.solver.numVerts.toLocaleString()} verts`;
+
+      // Capsule descriptors synced from live rig transforms
+      const capsuleDefs = [
+        { obj: torsoGroup, a: [0, 0.02, 0.0], b: [0, 0.36, 0.0], r: 0.162 },
+        { obj: torsoGroup, a: [-0.18, 0.36, 0.0], b: [0.18, 0.36, 0.0], r: 0.085 },
+        { obj: torsoGroup, a: [0, 0.56, 0.02], b: [0, 0.56, 0.02], r: 0.125 },
+        { obj: leftLeg, a: [0, -0.05, 0], b: [0, -0.39, 0], r: 0.088 },
+        { obj: leftLeg, a: [0, -0.45, 0], b: [0, -0.79, 0], r: 0.075 },
+        { obj: rightLeg, a: [0, -0.05, 0], b: [0, -0.39, 0], r: 0.088 },
+        { obj: rightLeg, a: [0, -0.45, 0], b: [0, -0.79, 0], r: 0.075 },
+      ];
+      const prevMids = capsuleDefs.map(() => new THREE.Vector3());
+      const vA = new THREE.Vector3(), vB = new THREE.Vector3(), vMid = new THREE.Vector3();
+
+      let windSpeed = 3.4;
+      let walkOn = true;
+      let simTime = 0;
+
+      const windSlider = document.getElementById("wind");
+      const windVal = document.getElementById("wind-val");
+      windSlider.addEventListener("input", () => {
+        windSpeed = parseFloat(windSlider.value);
+        windVal.textContent = windSpeed.toFixed(1);
+      });
+
+      document.querySelectorAll("#aniso-btns button").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("#aniso-btns button").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          cloth.setAnisotropy(parseFloat(btn.dataset.warp), parseFloat(btn.dataset.weft));
+        });
+      });
+
+      const walkBtn = document.getElementById("toggle-walk");
+      walkBtn.addEventListener("click", () => {
+        walkOn = !walkOn;
+        walkBtn.classList.toggle("active", walkOn);
+        walkBtn.textContent = `Hero Stride: ${walkOn ? "ON" : "OFF"}`;
+      });
+
+      window.addEventListener("resize", () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+      });
+
+      // Prime initial GPU storage buffer allocation in Three.js
+      await renderer.renderAsync(scene, camera);
+
+      let frames = 0, lastFpsTime = performance.now();
+      const fpsEl = document.getElementById("fps");
+      window.__threeDemoReady = true;
+
+      function animate() {
+        requestAnimationFrame(animate);
+        const dt = 1 / 60;
+        if (walkOn) {
+          simTime += dt;
+          const phase = simTime * 3.2;
+          rigRoot.position.y = Math.abs(Math.sin(phase)) * 0.045;
+          rigRoot.rotation.y = Math.sin(simTime * 0.65) * 0.55;
+          torsoGroup.rotation.z = Math.sin(phase) * 0.05;
+          torsoGroup.rotation.x = 0.08 + Math.cos(phase * 2) * 0.025;
+          leftLeg.rotation.x = Math.sin(phase) * 0.48;
+          rightLeg.rotation.x = -Math.sin(phase) * 0.48;
+        }
+        rigRoot.updateMatrixWorld(true);
+
+        const capsules = capsuleDefs.map((cd, idx) => {
+          vA.set(cd.a[0], cd.a[1], cd.a[2]).applyMatrix4(cd.obj.matrixWorld);
+          vB.set(cd.b[0], cd.b[1], cd.b[2]).applyMatrix4(cd.obj.matrixWorld);
+          vMid.addVectors(vA, vB).multiplyScalar(0.5);
+          const vx = (vMid.x - prevMids[idx].x) / dt;
+          const vy = (vMid.y - prevMids[idx].y) / dt;
+          const vz = (vMid.z - prevMids[idx].z) / dt;
+          prevMids[idx].copy(vMid);
+          return { a: [vA.x, vA.y, vA.z], b: [vB.x, vB.y, vB.z], radius: cd.r, vel: [vx, vy, vz] };
+        });
+        cloth.setCapsules(capsules);
+
+        const gust = 0.85 + 0.35 * Math.sin(simTime * 2.2) + 0.2 * Math.cos(simTime * 3.9);
+        const crossWind = 0.45 * windSpeed * Math.sin(simTime * 1.7);
+        cloth.setWind(crossWind, 0.02 * windSpeed, -windSpeed * gust, 0.22, 0.11);
+
+        cloth.step(renderer, dt, THREE, { substeps: 2, iterations: 8, mu: 28.0, ka: 28.0 });
+        controls.update();
+        renderer.render(scene, camera);
+
+        frames++;
+        const now = performance.now();
+        if (now - lastFpsTime >= 500) {
+          fpsEl.textContent = `${((frames * 1000) / (now - lastFpsTime)).toFixed(1)} FPS`;
+          frames = 0;
+          lastFpsTime = now;
+        }
+      }
+      animate();
+    }
+
+    main().catch((e) => showErr(String(e?.stack || e)));
+  </script>
+</body>
+</html>

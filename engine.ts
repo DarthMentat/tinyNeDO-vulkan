@@ -2,10 +2,19 @@
  * Zero-Readback 60 FPS WebGPU Tiny-NeDO v2 Engine Orchestrator
  * ============================================================
  * - 2-Level Geometric Multigrid V-Cycle (11,272 weights: 22.5 KB f16 / 45.1 KB f32)
- * - Automatic `shader-f16` workgroup SRAM caching (with `f32` accumulation & fallback)
+ * - 3-tier shader selection: `shader-f16 + subgroups` -> `shader-f16` -> `f32`
  * - Zero-readback GPU VT + EE self-contact & VT + EE Planar-DAT truncation
- * - Unified Cloth Membranes + Volumetric Heterogeneous Neo-Hookean Tets + Oriented ABD Box
+ * - Unified Cloth (Anisotropic + Wind/Aero) + Volumetric Neo-Hookean Tets
+ * - Colliders: Floor + Sphere + Oriented ABD Box + up to 32 Dynamic Capsules
+ * - Kinematic Moving Bone Pins (`setPinTargets`) for rigged character attachments
  */
+
+export interface TinyNedoCapsule {
+  a: [number, number, number];
+  b: [number, number, number];
+  radius: number;
+  vel?: [number, number, number];
+}
 
 export interface TinyNedoMeshData {
   positions: Float32Array;        // [N * 4] (xyz, mass)
@@ -37,33 +46,45 @@ export interface TinyNedoStepOptions {
   damping?: number;
   mu?: number;
   ka?: number;
+  warpScale?: number;
+  weftScale?: number;
+  wind?: [number, number, number];
+  windDrag?: number;
+  windLift?: number;
+  floorY?: number;
   contactRadius?: number;
   contactStiffness?: number;
+  sdfStiffness?: number;
   friction?: number;
   queryRadius?: number;
   enableEE?: boolean;
+  usePinTargets?: boolean;
   pinchRadius?: number;
   pullVertex?: number;
   pullTarget?: [number, number, number];
   pullStiffness?: number;
   spherePos?: [number, number, number, number];
   sphereVel?: [number, number, number, number];
-  boxPos?: [number, number, number, number];    // xyz, active (>0.5)
+  boxPos?: [number, number, number, number];
   boxHalf?: [number, number, number];
   boxRot0?: [number, number, number];
   boxRot1?: [number, number, number];
   boxRot2?: [number, number, number];
   boxVel?: [number, number, number];
+  capsules?: TinyNedoCapsule[];
 }
 
 const EXPECTED_V2_WEIGHTS = 11272;
 const HASH_TABLE_SIZE = 16384;
 const MAX_VT_PAIRS = 65536;
 const MAX_EE_PAIRS = 65536;
+const MAX_CAPSULES = 32;
+const CAPSULE_UNIFORM_BYTES = 16 + MAX_CAPSULES * 48; // 1552 B
 
 export class TinyNedoWebGPUSolver {
   readonly device: GPUDevice;
   readonly hasF16: boolean;
+  readonly hasSubgroups: boolean;
   readonly numVerts: number;
   readonly numFaces: number;
   readonly numHinges: number;
@@ -77,6 +98,8 @@ export class TinyNedoWebGPUSolver {
   readonly tetUniformBuf: GPUBuffer;
   readonly nedoUniformBuf: GPUBuffer;
   readonly datUniformBuf: GPUBuffer;
+  readonly capSetBuf: GPUBuffer;
+  readonly pinTargetsBuf: GPUBuffer;
   readonly posCurrBuf: GPUBuffer;
   readonly velCurrBuf: GPUBuffer;
   readonly inertialBuf: GPUBuffer;
@@ -88,6 +111,9 @@ export class TinyNedoWebGPUSolver {
   readonly logScaleBuf: GPUBuffer;
   readonly updateOutBuf: GPUBuffer;
   readonly indirectBuf: GPUBuffer;
+
+  private activeCapsules = 0;
+  private hasPinTargets = false;
 
   private pPrepare: GPUComputePipeline;
   private pVertexGrad: GPUComputePipeline;
@@ -102,7 +128,6 @@ export class TinyNedoWebGPUSolver {
   private pBuildIndirect: GPUComputePipeline;
   private pVtContactGrad: GPUComputePipeline;
   private pEeContactGrad: GPUComputePipeline;
-
   private pNedoReduce: GPUComputePipeline;
   private pNedoEncode: GPUComputePipeline;
   private pNedoRestrict: GPUComputePipeline;
@@ -111,7 +136,6 @@ export class TinyNedoWebGPUSolver {
   private pNedoProlong: GPUComputePipeline;
   private pNedoUpdate: GPUComputePipeline;
   private pNedoFinish: GPUComputePipeline;
-
   private pDatInit: GPUComputePipeline;
   private pDatVtTrunc: GPUComputePipeline;
   private pDatEeTrunc: GPUComputePipeline;
@@ -122,79 +146,80 @@ export class TinyNedoWebGPUSolver {
 
   private bgs: Record<string, GPUBindGroup[]>;
 
-  private constructor(
+  constructor(
     device: GPUDevice,
     mesh: TinyNedoMeshData,
     weightBytes: ArrayBuffer,
-    hasF16: boolean,
     shaders: { physics: string; tet: string; nedo: string; dat: string },
+    opts: { hasF16?: boolean; hasSubgroups?: boolean } = {}
   ) {
-    const expectedBytes = EXPECTED_V2_WEIGHTS * (hasF16 ? 2 : 4);
-    if (weightBytes.byteLength !== expectedBytes) {
-      throw new Error(`Expected ${expectedBytes} bytes (${hasF16 ? "f16" : "f32"}), got ${weightBytes.byteLength}`);
-    }
     this.device = device;
-    this.hasF16 = hasF16;
-    this.numVerts = mesh.positions.length / 4;
-    this.numFaces = mesh.faces.length / 4;
-    this.numHinges = mesh.hinges.length / 4;
-    this.numEdges = mesh.edges.length / 2;
-    this.numTets = mesh.tets ? mesh.tets.length / 4 : 0;
-    this.numClusters = mesh.clusterInvSize.length;
-    this.reduceParts = Math.ceil(this.numVerts / 64);
-    this.restExclR2 = mesh.restExclR2 ?? 0.005;
+    this.hasF16 = Boolean(opts.hasF16);
+    this.hasSubgroups = Boolean(opts.hasSubgroups);
+
+    const bytesPerWeight = this.hasF16 ? 2 : 4;
+    if (weightBytes.byteLength !== EXPECTED_V2_WEIGHTS * bytesPerWeight) {
+      throw new Error(
+        `TinyNedoWebGPUSolver: expected ${EXPECTED_V2_WEIGHTS * bytesPerWeight} weight bytes, got ${weightBytes.byteLength}`
+      );
+    }
+
+    const N = mesh.positions.length / 4;
+    const F = mesh.faces.length / 4;
+    const H = mesh.hinges.length / 4;
+    const E = mesh.edges.length / 2;
+    const T = mesh.tets ? mesh.tets.length / 4 : 0;
+    const C = mesh.clusterInvSize.length;
+    this.numVerts = N;
+    this.numFaces = F;
+    this.numHinges = H;
+    this.numEdges = E;
+    this.numTets = T;
+    this.numClusters = C;
+    this.reduceParts = Math.ceil(N / 64);
+    this.restExclR2 = mesh.restExclR2 ?? 0.0064;
 
     const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
+    const V_S = S | GPUBufferUsage.VERTEX; // Allows zero-copy Three.js / WebGPU vertex binding!
     const U = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
 
-    const mkBuf = (data: ArrayBuffer | ArrayBufferView, usage: GPUBufferUsageFlags) => {
-      const buf = device.createBuffer({
-        size: Math.max(16, Math.ceil(data.byteLength / 16) * 16),
-        usage,
-        mappedAtCreation: true,
-      });
-      const src = data instanceof ArrayBuffer
-        ? new Uint8Array(data)
-        : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-      new Uint8Array(buf.getMappedRange()).set(src);
-      buf.unmap();
+    const mkBuf = (dataOrSize: ArrayBufferView | ArrayBuffer | number, usage: number) => {
+      const size = typeof dataOrSize === "number"
+        ? Math.max(16, Math.ceil(dataOrSize / 16) * 16)
+        : Math.max(16, Math.ceil(dataOrSize.byteLength / 16) * 16);
+      const buf = device.createBuffer({ size, usage });
+      if (typeof dataOrSize !== "number") {
+        const bytes = dataOrSize instanceof ArrayBuffer
+          ? new Uint8Array(dataOrSize)
+          : new Uint8Array(dataOrSize.buffer, dataOrSize.byteOffset, dataOrSize.byteLength);
+        device.queue.writeBuffer(buf, 0, bytes);
+      }
       return buf;
     };
-    const mkEmpty = (bytes: number, usage: GPUBufferUsageFlags) =>
-      device.createBuffer({ size: Math.max(16, Math.ceil(bytes / 16) * 16), usage });
 
-    this.simUniformBuf = mkEmpty(224, U);
-    this.tetUniformBuf = mkBuf(new Uint32Array([this.numTets, 0, 0, 0]), U);
-    this.nedoUniformBuf = mkBuf(new Uint32Array([this.numVerts, this.reduceParts, this.numClusters, 0]), U);
-    this.datUniformBuf = mkEmpty(128, U);
-
-    const velInit = new Float32Array(this.numVerts * 4);
-    for (let i = 0; i < this.numVerts; i++) velInit[i * 4 + 3] = mesh.pinned[i];
+    const restPos = mesh.restPos ?? mesh.positions;
+    const velInit = new Float32Array(N * 4);
+    for (let i = 0; i < N; i++) velInit[i * 4 + 3] = mesh.pinned[i];
     const initLogS = Math.log(1e-4);
 
-    this.posCurrBuf = mkBuf(mesh.positions, S | GPUBufferUsage.VERTEX);
-    this.velCurrBuf = mkBuf(velInit, S);
-    this.inertialBuf = mkEmpty(this.numVerts * 16, S);
-    this.candidateBuf = mkBuf(mesh.positions, S);
-    this.gradBuf = mkEmpty(this.numVerts * 16, S);
-    this.rawGradBuf = mkEmpty(this.numVerts * 16, S);
-    this.lastGradBuf = mkEmpty(this.numVerts * 16, S);
-    this.lastUpdateBuf = mkEmpty(this.numVerts * 16, S);
-    this.logScaleBuf = mkBuf(new Float32Array([initLogS, initLogS, initLogS, 0, initLogS, initLogS, initLogS, 0]), S);
-    this.updateOutBuf = mkEmpty(this.numVerts * 16, S);
+    this.simUniformBuf = mkBuf(256, U);
+    this.tetUniformBuf = mkBuf(new Uint32Array([T, 0, 0, 0]), U);
+    this.nedoUniformBuf = mkBuf(new Uint32Array([N, this.reduceParts, C, 0]), U);
+    this.datUniformBuf = mkBuf(128, U);
+    this.capSetBuf = mkBuf(CAPSULE_UNIFORM_BYTES, U);
+    this.pinTargetsBuf = mkBuf(N * 16, S);
 
     const weightsBuf = mkBuf(weightBytes, S);
-    const facesBuf = mkBuf(mesh.faces, S);
-    const restPosBuf = mkBuf(mesh.restPos ?? mesh.positions, S);
-    const dmBuf = mkBuf(mesh.faceDmInv, S);
-    const areaBuf = mkBuf(mesh.faceArea, S);
-    const hingesBuf = mkBuf(mesh.hinges, S);
-    const hingeWBuf = mkBuf(mesh.hingeWeight, S);
-    const edgesBuf = mkBuf(mesh.edges, S);
-    const tetsBuf = mkBuf(mesh.tets ?? new Uint32Array(4), S);
-    const tetDmBuf = mkBuf(mesh.tetDmInv ?? new Float32Array(12), S);
-    const tetMatBuf = mkBuf(mesh.tetMat ?? new Float32Array(4), S);
-
+    const facesBuf = mkBuf(F > 0 ? mesh.faces : new Uint32Array(4), S);
+    const dmBuf = mkBuf(F > 0 ? mesh.faceDmInv : new Float32Array(4), S);
+    const areaBuf = mkBuf(F > 0 ? mesh.faceArea : new Float32Array(4), S);
+    const hingesBuf = mkBuf(H > 0 ? mesh.hinges : new Uint32Array(4), S);
+    const hingeWBuf = mkBuf(H > 0 ? mesh.hingeWeight : new Float32Array(4), S);
+    const edgesBuf = mkBuf(E > 0 ? mesh.edges : new Uint32Array(4), S);
+    const restPosBuf = mkBuf(restPos, S);
+    const tetsBuf = mkBuf(T > 0 && mesh.tets ? mesh.tets : new Uint32Array(4), S);
+    const tetDmBuf = mkBuf(T > 0 && mesh.tetDmInv ? mesh.tetDmInv : new Float32Array(12), S);
+    const tetMatBuf = mkBuf(T > 0 && mesh.tetMat ? mesh.tetMat : new Float32Array(4), S);
     const csrRowBuf = mkBuf(mesh.csrRowPtr, S);
     const csrNbrBuf = mkBuf(mesh.csrNeighbors, S);
     const clusterIdBuf = mkBuf(mesh.clusterId, S);
@@ -202,23 +227,35 @@ export class TinyNedoWebGPUSolver {
     const coarseRowBuf = mkBuf(mesh.coarseRowPtr, S);
     const coarseNbrBuf = mkBuf(mesh.coarseNeighbors, S);
 
-    const reduceStatsBuf = mkEmpty(this.reduceParts * 16, S);
-    const h0Buf = mkEmpty(this.numVerts * 32 * 4, S);
-    const vBuf = mkEmpty(this.numVerts * 32 * 4, S);
-    const dirBuf = mkEmpty(this.numVerts * 16, S);
-    const poolAccBuf = mkEmpty(32 * 4, S);
-    const coarseAccBuf = mkEmpty(this.numClusters * 32 * 4, S);
-    const coarseHBuf = mkEmpty(this.numClusters * 32 * 4, S);
-    const coarseOutBuf = mkEmpty(this.numClusters * 32 * 4, S);
+    this.posCurrBuf = mkBuf(mesh.positions, V_S);
+    this.velCurrBuf = mkBuf(velInit, S);
+    this.inertialBuf = mkBuf(mesh.positions, S);
+    this.candidateBuf = mkBuf(mesh.positions, S);
+    this.gradBuf = mkBuf(N * 16, S);
+    this.rawGradBuf = mkBuf(N * 16, S);
+    this.lastGradBuf = mkBuf(N * 16, S);
+    this.lastUpdateBuf = mkBuf(N * 16, S);
+    this.logScaleBuf = mkBuf(new Float32Array([initLogS, initLogS, initLogS, 0, initLogS, initLogS, initLogS, 0]), S);
+    this.updateOutBuf = mkBuf(N * 16, S);
 
-    const hashHeadBuf = mkEmpty(HASH_TABLE_SIZE * 4, S);
-    const primNextBuf = mkEmpty(Math.max(this.numFaces, this.numEdges, 1) * 4, S);
-    const vtPairsBuf = mkEmpty(MAX_VT_PAIRS * 8, S);
-    const eePairsBuf = mkEmpty(MAX_EE_PAIRS * 8, S);
-    const pairCountsBuf = mkEmpty(16, S);
-    this.indirectBuf = mkEmpty(32, S | GPUBufferUsage.INDIRECT);
+    const predDispBuf = mkBuf(N * 16, S);
+    const reduceStatsBuf = mkBuf(this.reduceParts * 16, S);
+    const h0Buf = mkBuf(N * 32 * 4, S);
+    const vBuf = mkBuf(N * 32 * 4, S);
+    const dirBuf = mkBuf(N * 16, S);
+    const poolAccBuf = mkBuf(32 * 4, S);
+    const coarseAccBuf = mkBuf(C * 32 * 4, S);
+    const coarseHBuf = mkBuf(C * 32 * 4, S);
+    const coarseOutBuf = mkBuf(C * 32 * 4, S);
+    const fracU32Buf = mkBuf(N * 4, S);
+
+    const hashHeadBuf = mkBuf(HASH_TABLE_SIZE * 4, S);
+    const primNextBuf = mkBuf(Math.max(F, E, 1) * 4, S);
+    const vtPairsBuf = mkBuf(MAX_VT_PAIRS * 8, S);
+    const eePairsBuf = mkBuf(MAX_EE_PAIRS * 8, S);
+    const pairCountsBuf = mkBuf(16, S);
+    this.indirectBuf = mkBuf(32, S | GPUBufferUsage.INDIRECT);
     const indUniformBuf = mkBuf(new Uint32Array([MAX_VT_PAIRS, MAX_EE_PAIRS, 0, 0]), U);
-    const fracU32Buf = mkEmpty(this.numVerts * 4, S);
 
     const mPhys = device.createShaderModule({ code: shaders.physics });
     const mTet = device.createShaderModule({ code: shaders.tet });
@@ -228,64 +265,67 @@ export class TinyNedoWebGPUSolver {
       code: `
         struct IndParams { max_vt: u32, max_ee: u32, _p0: u32, _p1: u32 };
         @group(0) @binding(0) var<uniform> ip: IndParams;
-        @group(0) @binding(1) var<storage, read_write> pair_counts: array<atomic<u32>>;
-        @group(0) @binding(2) var<storage, read_write> indirect_args: array<u32>;
+        @group(0) @binding(1) var<storage, read_write> pair_counts: array<u32>;
+        @group(0) @binding(2) var<storage, read_write> indirect: array<u32>;
         @compute @workgroup_size(1)
-        fn build_indirect_args() {
-          let vt_n = min(atomicLoad(&pair_counts[0]), ip.max_vt);
-          atomicStore(&pair_counts[0], vt_n);
-          indirect_args[0] = (vt_n + 63u) / 64u; indirect_args[1] = 1u; indirect_args[2] = 1u; indirect_args[3] = 0u;
-          let ee_n = min(atomicLoad(&pair_counts[1]), ip.max_ee);
-          atomicStore(&pair_counts[1], ee_n);
-          indirect_args[4] = (ee_n + 63u) / 64u; indirect_args[5] = 1u; indirect_args[6] = 1u; indirect_args[7] = 0u;
+        fn build_indirect() {
+          let vt = min(pair_counts[0], ip.max_vt);
+          let ee = min(pair_counts[1], ip.max_ee);
+          pair_counts[0] = vt;
+          pair_counts[1] = ee;
+          indirect[0] = (vt + 63u) / 64u; indirect[1] = 1u; indirect[2] = 1u; indirect[3] = 0u;
+          indirect[4] = (ee + 63u) / 64u; indirect[5] = 1u; indirect[6] = 1u; indirect[7] = 0u;
         }
       `,
     });
 
-    const pipe = (module: GPUShaderModule, entryPoint: string) =>
+    const cp = (module: GPUShaderModule, entryPoint: string) =>
       device.createComputePipeline({ layout: "auto", compute: { module, entryPoint } });
 
-    this.pPrepare = pipe(mPhys, "prepare_step");
-    this.pVertexGrad = pipe(mPhys, "vertex_grad_sdf");
-    this.pElasticGrad = pipe(mPhys, "cloth_elastic_grad");
-    this.pTetElastic = pipe(mTet, "tet_elastic_grad");
-    this.pHashClear = pipe(mPhys, "hash_clear");
-    this.pHashClearEE = pipe(mPhys, "hash_clear_ee");
-    this.pHashInsert = pipe(mPhys, "hash_insert_faces");
-    this.pHashQuery = pipe(mPhys, "hash_query_vt");
-    this.pHashInsertEE = pipe(mPhys, "hash_insert_edges");
-    this.pHashQueryEE = pipe(mPhys, "hash_query_ee");
-    this.pBuildIndirect = pipe(mInd, "build_indirect_args");
-    this.pVtContactGrad = pipe(mPhys, "cloth_vt_contact_grad");
-    this.pEeContactGrad = pipe(mPhys, "cloth_ee_contact_grad");
+    this.pPrepare = cp(mPhys, "prepare_step");
+    this.pVertexGrad = cp(mPhys, "vertex_grad_sdf");
+    this.pElasticGrad = cp(mPhys, "cloth_elastic_grad");
+    this.pTetElastic = cp(mTet, "tet_elastic_grad");
+    this.pHashClear = cp(mPhys, "hash_clear");
+    this.pHashClearEE = cp(mPhys, "hash_clear_ee");
+    this.pHashInsert = cp(mPhys, "hash_insert_faces");
+    this.pHashQuery = cp(mPhys, "hash_query_vt");
+    this.pHashInsertEE = cp(mPhys, "hash_insert_edges");
+    this.pHashQueryEE = cp(mPhys, "hash_query_ee");
+    this.pBuildIndirect = cp(mInd, "build_indirect");
+    this.pVtContactGrad = cp(mPhys, "cloth_vt_contact_grad");
+    this.pEeContactGrad = cp(mPhys, "cloth_ee_contact_grad");
 
-    this.pNedoReduce = pipe(mNedo, "nedo_reduce");
-    this.pNedoEncode = pipe(mNedo, "nedo_encode");
-    this.pNedoRestrict = pipe(mNedo, "nedo_restrict");
-    this.pNedoCoarse1 = pipe(mNedo, "nedo_coarse1");
-    this.pNedoCoarse2 = pipe(mNedo, "nedo_coarse2");
-    this.pNedoProlong = pipe(mNedo, "nedo_prolong");
-    this.pNedoUpdate = pipe(mNedo, "nedo_update");
-    this.pNedoFinish = pipe(mNedo, "nedo_finish");
+    this.pNedoReduce = cp(mNedo, "nedo_reduce");
+    this.pNedoEncode = cp(mNedo, "nedo_encode");
+    this.pNedoRestrict = cp(mNedo, "nedo_restrict");
+    this.pNedoCoarse1 = cp(mNedo, "nedo_coarse1");
+    this.pNedoCoarse2 = cp(mNedo, "nedo_coarse2");
+    this.pNedoProlong = cp(mNedo, "nedo_prolong");
+    this.pNedoUpdate = cp(mNedo, "nedo_update");
+    this.pNedoFinish = cp(mNedo, "nedo_finish");
 
-    this.pDatInit = pipe(mDat, "dat_init");
-    this.pDatVtTrunc = pipe(mDat, "dat_vt_truncate");
-    this.pDatEeTrunc = pipe(mDat, "dat_ee_truncate");
-    this.pDatApplyPred = pipe(mDat, "dat_apply_pred");
-    this.pDatApply = pipe(mDat, "dat_apply_and_accept");
-    this.pDatCommitScale = pipe(mDat, "dat_commit_scale");
-    this.pFinishStep = pipe(mDat, "finish_step");
+    this.pDatInit = cp(mDat, "dat_init");
+    this.pDatVtTrunc = cp(mDat, "dat_vt_truncate");
+    this.pDatEeTrunc = cp(mDat, "dat_ee_truncate");
+    this.pDatApplyPred = cp(mDat, "dat_apply_pred");
+    this.pDatApply = cp(mDat, "dat_apply_and_accept");
+    this.pDatCommitScale = cp(mDat, "dat_commit_scale");
+    this.pFinishStep = cp(mDat, "finish_step");
 
-    const bgAuto = (p: GPUComputePipeline, group: number, pairs: [number, GPUBuffer][]) =>
+    const bgAuto = (pipe: GPUComputePipeline, group: number, pairs: [number, GPUBuffer][]) =>
       device.createBindGroup({
-        layout: p.getBindGroupLayout(group),
+        layout: pipe.getBindGroupLayout(group),
         entries: pairs.map(([binding, buffer]) => ({ binding, resource: { buffer } })),
       });
 
     this.bgs = {
+      ind: [bgAuto(this.pBuildIndirect, 0, [[0, indUniformBuf], [1, pairCountsBuf], [2, this.indirectBuf]])],
       prepare: [
         bgAuto(this.pPrepare, 0, [[0, this.simUniformBuf]]),
-        bgAuto(this.pPrepare, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.inertialBuf], [3, this.candidateBuf], [5, this.updateOutBuf]]),
+        bgAuto(this.pPrepare, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.inertialBuf], [3, this.candidateBuf], [5, predDispBuf]]),
+        bgAuto(this.pPrepare, 2, []),
+        bgAuto(this.pPrepare, 3, [[0, this.capSetBuf], [1, this.pinTargetsBuf]]),
       ],
       hashClear: [
         bgAuto(this.pHashClear, 0, [[0, this.simUniformBuf]]),
@@ -317,16 +357,15 @@ export class TinyNedoWebGPUSolver {
         bgAuto(this.pHashQueryEE, 1, [[3, this.candidateBuf]]),
         bgAuto(this.pHashQueryEE, 2, [[0, hashHeadBuf], [1, primNextBuf], [3, pairCountsBuf], [4, eePairsBuf]]),
       ],
-      buildIndirect: [
-        bgAuto(this.pBuildIndirect, 0, [[0, indUniformBuf], [1, pairCountsBuf], [2, this.indirectBuf]]),
-      ],
       vertexGrad: [
         bgAuto(this.pVertexGrad, 0, [[0, this.simUniformBuf], [7, restPosBuf]]),
         bgAuto(this.pVertexGrad, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.inertialBuf], [3, this.candidateBuf], [4, this.gradBuf]]),
+        bgAuto(this.pVertexGrad, 2, []),
+        bgAuto(this.pVertexGrad, 3, [[0, this.capSetBuf]]),
       ],
       elasticGrad: [
         bgAuto(this.pElasticGrad, 0, [[0, this.simUniformBuf], [1, facesBuf], [2, dmBuf], [3, areaBuf], [4, hingesBuf], [5, hingeWBuf]]),
-        bgAuto(this.pElasticGrad, 1, [[3, this.candidateBuf], [4, this.gradBuf]]),
+        bgAuto(this.pElasticGrad, 1, [[1, this.velCurrBuf], [3, this.candidateBuf], [4, this.gradBuf]]),
       ],
       tetElastic: [
         bgAuto(this.pTetElastic, 0, [[0, this.tetUniformBuf], [1, tetsBuf], [2, tetDmBuf], [3, tetMatBuf], [4, this.candidateBuf], [5, this.gradBuf]]),
@@ -385,20 +424,28 @@ export class TinyNedoWebGPUSolver {
         bgAuto(this.pDatInit, 0, [[0, this.datUniformBuf]]),
         bgAuto(this.pDatInit, 1, [[8, fracU32Buf]]),
       ],
-      datVtTrunc: [
+      datVtPred: [
+        bgAuto(this.pDatVtTrunc, 0, [[0, this.datUniformBuf], [1, facesBuf], [2, vtPairsBuf], [3, pairCountsBuf]]),
+        bgAuto(this.pDatVtTrunc, 1, [[2, this.candidateBuf], [3, predDispBuf], [8, fracU32Buf]]),
+      ],
+      datEePred: [
+        bgAuto(this.pDatEeTrunc, 0, [[0, this.datUniformBuf], [3, pairCountsBuf], [4, edgesBuf], [5, eePairsBuf]]),
+        bgAuto(this.pDatEeTrunc, 1, [[2, this.candidateBuf], [3, predDispBuf], [8, fracU32Buf]]),
+      ],
+      datVt: [
         bgAuto(this.pDatVtTrunc, 0, [[0, this.datUniformBuf], [1, facesBuf], [2, vtPairsBuf], [3, pairCountsBuf]]),
         bgAuto(this.pDatVtTrunc, 1, [[2, this.candidateBuf], [3, this.updateOutBuf], [8, fracU32Buf]]),
       ],
-      datEeTrunc: [
+      datEe: [
         bgAuto(this.pDatEeTrunc, 0, [[0, this.datUniformBuf], [3, pairCountsBuf], [4, edgesBuf], [5, eePairsBuf]]),
         bgAuto(this.pDatEeTrunc, 1, [[2, this.candidateBuf], [3, this.updateOutBuf], [8, fracU32Buf]]),
       ],
       datApplyPred: [
-        bgAuto(this.pDatApplyPred, 0, [[0, this.datUniformBuf]]),
-        bgAuto(this.pDatApplyPred, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.candidateBuf], [3, this.updateOutBuf], [8, fracU32Buf]]),
+        bgAuto(this.pDatApplyPred, 0, [[0, this.datUniformBuf], [6, this.capSetBuf]]),
+        bgAuto(this.pDatApplyPred, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.candidateBuf], [3, predDispBuf], [8, fracU32Buf]]),
       ],
       datApply: [
-        bgAuto(this.pDatApply, 0, [[0, this.datUniformBuf]]),
+        bgAuto(this.pDatApply, 0, [[0, this.datUniformBuf], [6, this.capSetBuf]]),
         bgAuto(this.pDatApply, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.candidateBuf], [3, this.updateOutBuf], [4, this.rawGradBuf], [5, this.lastGradBuf], [6, this.lastUpdateBuf], [8, fracU32Buf]]),
       ],
       datCommitScale: [
@@ -412,113 +459,163 @@ export class TinyNedoWebGPUSolver {
     };
   }
 
-  static async create(
-    device: GPUDevice,
-    mesh: TinyNedoMeshData,
-    weightsUrl: string,
-    shaderUrls: { physics: string; tet: string; nedo: string; dat: string },
-    hasF16 = device.features.has("shader-f16"),
-  ): Promise<TinyNedoWebGPUSolver> {
-    const [wBuf, physics, tet, nedo, dat] = await Promise.all([
-      fetch(weightsUrl).then((r) => r.arrayBuffer()),
-      fetch(shaderUrls.physics).then((r) => r.text()),
-      fetch(shaderUrls.tet).then((r) => r.text()),
-      fetch(shaderUrls.nedo).then((r) => r.text()),
-      fetch(shaderUrls.dat).then((r) => r.text()),
-    ]);
-    return new TinyNedoWebGPUSolver(device, mesh, wBuf, hasF16, { physics, tet, nedo, dat });
+  /** Upload up to 32 dynamic capsule colliders (e.g. skinned character limbs). */
+  setCapsules(capsules: TinyNedoCapsule[]) {
+    const n = Math.min(capsules.length, MAX_CAPSULES);
+    this.activeCapsules = n;
+    const buf = new ArrayBuffer(CAPSULE_UNIFORM_BYTES);
+    const u32 = new Uint32Array(buf);
+    const f32 = new Float32Array(buf);
+    u32[0] = n;
+    for (let i = 0; i < n; i++) {
+      const c = capsules[i];
+      const base = 4 + i * 12;
+      f32[base + 0] = c.a[0]; f32[base + 1] = c.a[1]; f32[base + 2] = c.a[2]; f32[base + 3] = c.radius;
+      f32[base + 4] = c.b[0]; f32[base + 5] = c.b[1]; f32[base + 6] = c.b[2]; f32[base + 7] = 0;
+      const v = c.vel ?? [0, 0, 0];
+      f32[base + 8] = v[0]; f32[base + 9] = v[1]; f32[base + 10] = v[2]; f32[base + 11] = 0;
+    }
+    this.device.queue.writeBuffer(this.capSetBuf, 0, buf);
   }
 
-  encodeFrame(encoder: GPUCommandEncoder, opts: TinyNedoStepOptions = {}): void {
-    const substeps = opts.substeps ?? 2;
-    const iterations = opts.iterations ?? 6;
-    const dt = opts.dt ?? 1 / 120;
-    const mu = opts.mu ?? 24.0;
-    const bulk = mu + (opts.ka ?? 40.0);
-    const slope = (bulk * (1e-10 - 1.0) - mu) / 2e-10;
-    const queryRadius = opts.queryRadius ?? 0.020;
-    const gamma = 0.85;
-    const enableEE = (opts.enableEE ?? true) && this.numEdges > 0;
+  /**
+   * Upload per-vertex kinematic bone pin targets: Float32Array of [N * 4]
+   * where (tx, ty, tz, active > 0.5). Pinned vertices smoothly follow these targets.
+   */
+  setPinTargets(targets: Float32Array) {
+    this.hasPinTargets = true;
+    this.device.queue.writeBuffer(
+      this.pinTargetsBuf, 0, targets.buffer, targets.byteOffset, Math.min(targets.byteLength, this.numVerts * 16)
+    );
+  }
 
-    const simBuf = new ArrayBuffer(224);
-    const u32 = new Uint32Array(simBuf), f32 = new Float32Array(simBuf);
-    u32[0] = this.numVerts; u32[1] = this.numFaces; u32[2] = this.numHinges; u32[3] = this.numEdges;
-    f32[4] = dt; f32[5] = opts.gravity ?? 9.81; f32[6] = opts.damping ?? 0.55; f32[7] = mu;
-    f32[8] = bulk; f32[9] = slope; f32[10] = opts.contactRadius ?? 0.0085; f32[11] = opts.contactStiffness ?? 3200.0;
-    f32[12] = opts.friction ?? 0.68; f32[13] = 0.01; f32[14] = queryRadius; f32[15] = 0.0;
-    const pt = opts.pullTarget ?? [0, 0, 0];
-    f32[16] = pt[0]; f32[17] = pt[1]; f32[18] = pt[2]; f32[19] = opts.pullStiffness ?? 0.0;
-    u32[20] = opts.pullVertex ?? 0; u32[21] = MAX_VT_PAIRS; f32[22] = this.restExclR2; u32[23] = HASH_TABLE_SIZE - 1;
-    const sp = opts.spherePos ?? [0, 0.23, 0, 0.21];
-    const sv = opts.sphereVel ?? [0, 0, 0, 5000.0];
-    f32.set(sp, 24); f32.set(sv, 28);
-    const bp = opts.boxPos ?? [0, 0, 0, 0];
-    const bh = opts.boxHalf ?? [0.2, 0.14, 0.2];
+  static async load(
+    device: GPUDevice,
+    mesh: TinyNedoMeshData,
+    baseUrl = ".",
+    opts: { preferF16?: boolean; preferSubgroups?: boolean } = {}
+  ) {
+    const hasF16 = (opts.preferF16 ?? true) && device.features.has("shader-f16");
+    const hasSubgroups = hasF16 && (opts.preferSubgroups ?? true) && device.features.has("subgroups");
+    const ext = hasF16 ? "f16" : "f32";
+    const nedoPath = hasSubgroups
+      ? `${baseUrl}/shaders/tiny_nedo_v2_f16_subgroups.wgsl`
+      : hasF16
+        ? `${baseUrl}/shaders/tiny_nedo_v2_f16.wgsl`
+        : `${baseUrl}/shaders/tiny_nedo_v2.wgsl`;
+
+    const noCache: RequestInit = { cache: "no-store" };
+    const [weightBytes, physics, tet, nedo, dat] = await Promise.all([
+      fetch(`${baseUrl}/weights/tiny_nedo_v2_w32.${ext}.bin`, noCache).then((r) => r.arrayBuffer()),
+      fetch(`${baseUrl}/shaders/physics_grad.wgsl`, noCache).then((r) => r.text()),
+      fetch(`${baseUrl}/shaders/tet_grad.wgsl`, noCache).then((r) => r.text()),
+      fetch(nedoPath, noCache).then((r) => r.text()),
+      fetch(`${baseUrl}/shaders/planar_dat.wgsl`, noCache).then((r) => r.text()),
+    ]);
+    return new TinyNedoWebGPUSolver(device, mesh, weightBytes, { physics, tet, nedo, dat }, { hasF16, hasSubgroups });
+  }
+
+  encodeStep(encoder: GPUCommandEncoder, opts: TinyNedoStepOptions = {}) {
+    if (opts.capsules) this.setCapsules(opts.capsules);
+    const substeps = opts.substeps ?? 2;
+    const iterations = opts.iterations ?? 8;
+    const dt = (opts.dt ?? 1 / 60) / substeps;
+    const mu = opts.mu ?? 30.0;
+    const ka = opts.ka ?? 30.0;
+    const bulk = mu + ka;
+    const slope = (bulk * (1e-10 - 1.0) - mu) / 2e-10;
+    const queryRadius = opts.queryRadius ?? 0.036;
+    const enableEE = (opts.enableEE ?? true) && this.numEdges > 0;
+    const usePinTargets = opts.usePinTargets ?? this.hasPinTargets;
+    const sp = opts.spherePos ?? [0, -10, 0, 0];
+    const sv = opts.sphereVel ?? [0, 0, 0, opts.sdfStiffness ?? 5e4];
+    const bp = opts.boxPos ?? [0, -10, 0, 0];
+    const bh = opts.boxHalf ?? [0.1, 0.1, 0.1];
     const r0 = opts.boxRot0 ?? [1, 0, 0];
     const r1 = opts.boxRot1 ?? [0, 1, 0];
     const r2 = opts.boxRot2 ?? [0, 0, 1];
     const bv = opts.boxVel ?? [0, 0, 0];
-    f32.set(bp, 32);
-    f32.set([bh[0], bh[1], bh[2], opts.pinchRadius ?? 0.085], 36);
-    f32.set([r0[0], r0[1], r0[2], bv[0]], 40);
-    f32.set([r1[0], r1[1], r1[2], bv[1]], 44);
-    f32.set([r2[0], r2[1], r2[2], bv[2]], 48);
-    u32[52] = MAX_EE_PAIRS; u32[53] = enableEE ? 1 : 0; u32[54] = 0; u32[55] = 0;
+    const pt = opts.pullTarget ?? [0, 0, 0];
+    const wind = opts.wind ?? [0, 0, 0];
+    const floorY = opts.floorY ?? 0.0;
+
+    const simBuf = new ArrayBuffer(256);
+    const u32 = new Uint32Array(simBuf), f32 = new Float32Array(simBuf);
+    u32[0] = this.numVerts; u32[1] = this.numFaces; u32[2] = this.numHinges; u32[3] = this.numEdges;
+    f32[4] = dt; f32[5] = opts.gravity ?? 9.81; f32[6] = opts.damping ?? 0.3; f32[7] = mu;
+    f32[8] = bulk; f32[9] = slope; f32[10] = opts.contactRadius ?? 0.012; f32[11] = opts.contactStiffness ?? 1.8e4;
+    f32[12] = opts.friction ?? 0.35; f32[13] = 0.01; f32[14] = queryRadius; f32[15] = 0.0;
+    f32[16] = pt[0]; f32[17] = pt[1]; f32[18] = pt[2]; f32[19] = opts.pullStiffness ?? 0.0;
+    u32[20] = opts.pullVertex ?? 0; u32[21] = MAX_VT_PAIRS; f32[22] = this.restExclR2; u32[23] = HASH_TABLE_SIZE - 1;
+    f32[24] = sp[0]; f32[25] = sp[1]; f32[26] = sp[2]; f32[27] = sp[3];
+    f32[28] = sv[0]; f32[29] = sv[1]; f32[30] = sv[2]; f32[31] = sv[3];
+    f32[32] = bp[0]; f32[33] = bp[1]; f32[34] = bp[2]; f32[35] = bp[3];
+    f32[36] = bh[0]; f32[37] = bh[1]; f32[38] = bh[2]; f32[39] = opts.pinchRadius ?? 0.085;
+    f32[40] = r0[0]; f32[41] = r0[1]; f32[42] = r0[2]; f32[43] = bv[0];
+    f32[44] = r1[0]; f32[45] = r1[1]; f32[46] = r1[2]; f32[47] = bv[1];
+    f32[48] = r2[0]; f32[49] = r2[1]; f32[50] = r2[2]; f32[51] = bv[2];
+    u32[52] = MAX_EE_PAIRS; u32[53] = enableEE ? 1 : 0; u32[54] = this.activeCapsules; u32[55] = usePinTargets ? 1 : 0;
+    f32[56] = wind[0]; f32[57] = wind[1]; f32[58] = wind[2]; f32[59] = opts.windDrag ?? 0.0;
+    f32[60] = opts.warpScale ?? 1.0; f32[61] = opts.weftScale ?? 1.0; f32[62] = opts.windLift ?? 0.35; f32[63] = floorY;
     this.device.queue.writeBuffer(this.simUniformBuf, 0, simBuf);
 
     const datBuf = new ArrayBuffer(128);
     const du32 = new Uint32Array(datBuf), df32 = new Float32Array(datBuf);
-    du32[0] = this.numVerts; du32[1] = this.numFaces;
-    df32[2] = dt; df32[3] = gamma; df32[4] = 0.5 * gamma * queryRadius; df32[5] = sp[3];
-    df32.set([sp[0], sp[1], sp[2], 0], 8);
-    df32.set(bp, 12);
-    df32.set([bh[0], bh[1], bh[2], 0], 16);
-    df32.set([r0[0], r0[1], r0[2], 0], 20);
-    df32.set([r1[0], r1[1], r1[2], 0], 24);
-    df32.set([r2[0], r2[1], r2[2], 0], 28);
+    du32[0] = this.numVerts; du32[1] = this.numFaces; df32[2] = dt; df32[3] = 0.85;
+    df32[4] = queryRadius * 0.45; df32[5] = sp[3]; df32[6] = floorY; du32[7] = this.activeCapsules;
+    df32[8] = sp[0]; df32[9] = sp[1]; df32[10] = sp[2]; df32[11] = 0;
+    df32[12] = bp[0]; df32[13] = bp[1]; df32[14] = bp[2]; df32[15] = bp[3];
+    df32[16] = bh[0]; df32[17] = bh[1]; df32[18] = bh[2]; df32[19] = 0;
+    df32[20] = r0[0]; df32[21] = r0[1]; df32[22] = r0[2]; df32[23] = 0;
+    df32[24] = r1[0]; df32[25] = r1[1]; df32[26] = r1[2]; df32[27] = 0;
+    df32[28] = r2[0]; df32[29] = r2[1]; df32[30] = r2[2]; df32[31] = 0;
     this.device.queue.writeBuffer(this.datUniformBuf, 0, datBuf);
 
     const wgV = Math.ceil(this.numVerts / 64);
-    const wgF = Math.ceil(this.numFaces / 64);
-    const wgE = Math.ceil(Math.max(this.numFaces, this.numHinges) / 64);
-    const wgEdge = Math.ceil(this.numEdges / 64);
-    const wgT = Math.ceil(this.numTets / 64);
     const wgC = Math.ceil(this.numClusters / 64);
+    const wgF = Math.ceil(Math.max(this.numFaces, 1) / 64);
+    const wgE = Math.ceil(Math.max(this.numEdges, 1) / 64);
+    const wgEl = Math.ceil(Math.max(this.numFaces, this.numHinges, 1) / 64);
+    const wgT = Math.ceil(Math.max(this.numTets, 1) / 64);
     const wgH = Math.ceil(HASH_TABLE_SIZE / 64);
 
     const pass = encoder.beginComputePass();
-    const run = (p: GPUComputePipeline, bgs: GPUBindGroup[], wg: number) => {
-      if (wg <= 0) return;
-      pass.setPipeline(p);
+    const run = (pipe: GPUComputePipeline, bgs: GPUBindGroup[], n: number) => {
+      pass.setPipeline(pipe);
       for (let g = 0; g < bgs.length; g++) pass.setBindGroup(g, bgs[g]);
-      pass.dispatchWorkgroups(wg);
+      pass.dispatchWorkgroups(n);
     };
-    const runInd = (p: GPUComputePipeline, bgs: GPUBindGroup[], off: number) => {
-      pass.setPipeline(p);
+    const runInd = (pipe: GPUComputePipeline, bgs: GPUBindGroup[], offset: number) => {
+      pass.setPipeline(pipe);
       for (let g = 0; g < bgs.length; g++) pass.setBindGroup(g, bgs[g]);
-      pass.dispatchWorkgroupsIndirect(this.indirectBuf, off);
+      pass.dispatchWorkgroupsIndirect(this.indirectBuf, offset);
+    };
+    const broadphase = () => {
+      run(this.pHashClear, this.bgs.hashClear, wgH);
+      if (this.numFaces > 0) {
+        run(this.pHashInsert, this.bgs.hashInsert, wgF);
+        run(this.pHashQuery, this.bgs.hashQuery, wgV);
+      }
+      if (enableEE) {
+        run(this.pHashClearEE, this.bgs.hashClearEE, wgH);
+        run(this.pHashInsertEE, this.bgs.hashInsertEE, wgE);
+        run(this.pHashQueryEE, this.bgs.hashQueryEE, wgE);
+      }
+      run(this.pBuildIndirect, this.bgs.ind, 1);
     };
 
     for (let s = 0; s < substeps; s++) {
       run(this.pPrepare, this.bgs.prepare, wgV);
-      run(this.pHashClear, this.bgs.hashClear, wgH);
-      run(this.pHashInsert, this.bgs.hashInsert, wgF);
-      run(this.pHashQuery, this.bgs.hashQuery, wgV);
-      if (enableEE) {
-        run(this.pHashClearEE, this.bgs.hashClearEE, wgH);
-        run(this.pHashInsertEE, this.bgs.hashInsertEE, wgEdge);
-        run(this.pHashQueryEE, this.bgs.hashQueryEE, wgEdge);
-      }
-      run(this.pBuildIndirect, this.bgs.buildIndirect, 1);
-
+      broadphase();
       run(this.pDatInit, this.bgs.datInit, wgV);
-      runInd(this.pDatVtTrunc, this.bgs.datVtTrunc, 0);
-      if (enableEE) runInd(this.pDatEeTrunc, this.bgs.datEeTrunc, 16);
+      runInd(this.pDatVtTrunc, this.bgs.datVtPred, 0);
+      if (enableEE) runInd(this.pDatEeTrunc, this.bgs.datEePred, 16);
       run(this.pDatApplyPred, this.bgs.datApplyPred, wgV);
 
-      for (let k = 0; k < iterations; k++) {
+      for (let it = 0; it < iterations; it++) {
+        if (it === 0 || (it % 4 === 0)) broadphase();
         run(this.pVertexGrad, this.bgs.vertexGrad, wgV);
-        run(this.pElasticGrad, this.bgs.elasticGrad, wgE);
+        if (this.numFaces > 0 || this.numHinges > 0) run(this.pElasticGrad, this.bgs.elasticGrad, wgEl);
         if (this.numTets > 0) run(this.pTetElastic, this.bgs.tetElastic, wgT);
         runInd(this.pVtContactGrad, this.bgs.vtContactGrad, 0);
         if (enableEE) runInd(this.pEeContactGrad, this.bgs.eeContactGrad, 16);
@@ -533,8 +630,8 @@ export class TinyNedoWebGPUSolver {
         run(this.pNedoFinish, this.bgs.nedoFinish, wgV);
 
         run(this.pDatInit, this.bgs.datInit, wgV);
-        runInd(this.pDatVtTrunc, this.bgs.datVtTrunc, 0);
-        if (enableEE) runInd(this.pDatEeTrunc, this.bgs.datEeTrunc, 16);
+        runInd(this.pDatVtTrunc, this.bgs.datVt, 0);
+        if (enableEE) runInd(this.pDatEeTrunc, this.bgs.datEe, 16);
         run(this.pDatApply, this.bgs.datApply, wgV);
         run(this.pDatCommitScale, this.bgs.datCommitScale, 1);
       }

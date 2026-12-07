@@ -1,0 +1,14 @@
+{
+  "backend": "Apple Metal (Native MSL)",
+  "device": "Apple M1",
+  "parity_mma_vs_scalar_max_diff": 4.00789e-06,
+  "parity_logscale_max_diff": 4.76837e-07,
+  "results": [
+    {"grid": "33x33", "verts": 1089, "faces": 2048, "step_scalar_ms": 4.9675, "step_mma_ms": 5.66033, "fps_mma": 176.668, "fwd1_scalar_ms": 0.250625, "fwd1_mma_ms": 0.231875, "mma_speedup_fwd": 1.08086},
+    {"grid": "48x48", "verts": 2304, "faces": 4418, "step_scalar_ms": 7.70358, "step_mma_ms": 6.92492, "fps_mma": 144.406, "fwd1_scalar_ms": 0.392292, "fwd1_mma_ms": 0.347875, "mma_speedup_fwd": 1.12768},
+    {"grid": "64x64", "verts": 4096, "faces": 7938, "step_scalar_ms": 9.02767, "step_mma_ms": 7.97713, "fps_mma": 125.358, "fwd1_scalar_ms": 0.455, "fwd1_mma_ms": 0.392625, "mma_speedup_fwd": 1.15887},
+    {"grid": "128x128", "verts": 16384, "faces": 32258, "step_scalar_ms": 36.4569, "step_mma_ms": 33.3121, "fps_mma": 30.0191, "fwd1_scalar_ms": 1.98717, "fwd1_mma_ms": 1.81104, "mma_speedup_fwd": 1.09725},
+    {"grid": "181x181", "verts": 32761, "faces": 64800, "step_scalar_ms": 77.4023, "step_mma_ms": 66.1669, "fps_mma": 15.1133, "fwd1_scalar_ms": 4.02333, "fwd1_mma_ms": 3.36313, "mma_speedup_fwd": 1.19631},
+    {"grid": "256x256", "verts": 65536, "faces": 130050, "step_scalar_ms": 172.994, "step_mma_ms": 144.736, "fps_mma": 6.90913, "fwd1_scalar_ms": 9.01854, "fwd1_mma_ms": 7.74437, "mma_speedup_fwd": 1.16453}
+  ]
+}
