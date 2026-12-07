@@ -10,8 +10,10 @@ Would the Three.js team welcome a thin, **MIT-licensed** WebGPU physics addon (`
 
 It integrates [`tinynedo-three`](https://github.com/wrong-nebula/tinyNeDO/tree/main/packages/three) — a **65.8 KB packed**, zero-dependency WebGPU neural cloth & soft-body solver (**Tiny-NeDO v3**, 3-level multigrid V-cycle, **26.8 KB FP16** weights fitting inside GPU on-chip SRAM) that updates Three.js `StorageBufferAttribute` buffers directly on the GPU with zero CPU readbacks.
 
-## Live Demo & Reference
+## Live Demos & Reference
 
+- **Live Preview of This Exact PR Example (`webgpu_physics_tinynedo.html` via jsDelivr CDN):**
+  https://wrong-nebula.github.io/tinyNeDO/packages/three/three-pr/examples/webgpu_physics_tinynedo.html
 - **Live Three.js WebGPU Demo (bone-pinned cape, 7 dynamic capsules, wind & anisotropy):**
   https://wrong-nebula.github.io/tinyNeDO/examples/three/
 - **Full 11-Scene WebGPU Sandbox (cloth, tearing, 2-way rigid, 64³ SDF, Cosserat hair, PPO folding):**
@@ -23,7 +25,7 @@ It integrates [`tinynedo-three`](https://github.com/wrong-nebula/tinyNeDO/tree/m
 
 ## Why This Fits Three.js Cleanly
 
-- **Zero core changes & zero vendored third-party code:** Like `RapierPhysics.js` (whose upstream Rust/WASM engine is also Apache-2.0), Three.js only hosts a tiny MIT wrapper (~95 LOC) that dynamically imports `tinynedo-three` from `cdn.jsdelivr.net`.
+- **Zero core changes & zero vendored third-party code:** Like `RapierPhysics.js` (whose upstream Rust/WASM engine is also Apache-2.0), Three.js only hosts a tiny MIT wrapper (~95 LOC) that dynamically imports the immutable tagged `v0.3.0` bundle (`58.9 KB` gzipped, zero extra fetches) from `cdn.jsdelivr.net`.
 - **Zero CPU–GPU readback:** Deformed vertex positions and smooth normals blit GPU-to-GPU straight into Three.js `StorageBufferAttribute` nodes (`positionNode` / `normalNode` on `MeshStandardNodeMaterial`) so Three.js PBR shadows, lighting, and tone mapping work out of the box at 60 FPS.
 - **Complements existing physics addons:** `RapierPhysics`, `JoltPhysics`, and `AmmoPhysics` cover CPU/WASM rigid bodies; `TinyNedoPhysics` adds stable, high-stiffness WebGPU deformable cloth with Planar-DAT self-contact safety and arbitrary indexed `BufferGeometry` support.
 
@@ -46,4 +48,4 @@ physics.step( 1 / 60 );
 - `examples/webgpu_physics_tinynedo.html` (hanging silk cloth + sweeping metallic sphere collider + `lil-gui` wind & weave presets)
 - `examples/files.json` + screenshot entry
 
-Happy to adjust the API, example scene, or wait until `tinynedo-three` has further npm adoption if preferred!
+Happy to adjust the API, example scene, or publish to npm as well if preferred!

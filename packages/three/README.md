@@ -6,12 +6,12 @@ Self-contained **60 FPS WebGPU neural cloth & soft-body physics** for Three.js `
 - **Zero CPU–GPU readbacks:** Deformed positions and smooth GPU normals copy GPU-to-GPU straight into Three.js `StorageBufferAttribute` buffers for full PBR shadows and lighting.
 - **Live Three.js WebGPU Demo:** https://wrong-nebula.github.io/tinyNeDO/examples/three/
 
-## Quick Start (`TinyNedoPhysics` — High-Level API)
+## Quick Start (`TinyNedoPhysics` — Zero-Install CDN Import)
 
 ```js
 import * as THREE from "three/webgpu";
 import * as TSL from "three/tsl";
-import { TinyNedoPhysics } from "tinynedo-three";
+import { TinyNedoPhysics } from "https://cdn.jsdelivr.net/gh/wrong-nebula/tinyNeDO@v0.3.0/packages/three/dist/index.js";
 
 const renderer = new THREE.WebGPURenderer({ antialias: true });
 await renderer.init();

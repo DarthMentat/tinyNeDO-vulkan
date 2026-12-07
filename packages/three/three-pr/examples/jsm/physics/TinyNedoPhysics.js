@@ -10,7 +10,7 @@
 import * as THREE from 'three/webgpu';
 import * as TSL from 'three/tsl';
 
-const TINYNEDO_PATH = 'https://cdn.jsdelivr.net/npm/tinynedo-three@0.3.0/dist/index.js';
+const TINYNEDO_PATH = 'https://cdn.jsdelivr.net/gh/wrong-nebula/tinyNeDO@v0.3.0/packages/three/dist/index.js';
 
 let cachedModule = null;
 
