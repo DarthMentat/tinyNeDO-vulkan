@@ -2,6 +2,8 @@
 
 **60 FPS WebGPU learned physics optimizer** — a **22.5 KB** (`FP16` SRAM) 2-level V-cycle variant of [NeDO (Neural Deformable Optimizer)](https://zhoujingyu.com/nedo/) running 100% on-GPU in WGSL with zero CPU–GPU readbacks.
 
+**[Live WebGPU Demo → wrong-nebula.github.io/tinyNeDO](https://wrong-nebula.github.io/tinyNeDO/)** *(Chrome 113+, Edge, Safari 18+ · [UI-free showcase](https://wrong-nebula.github.io/tinyNeDO/?clean=1&showcase=1))*
+
 Simulates multi-layer cloth, heterogeneous volumetric Neo-Hookean soft bodies, and oriented rigid ABD colliders with lock-free **VT + EE Planar-DAT** contact safety in a static browser page (zero build step).
 
 ![tinyNeDO 6 Live WebGPU Scenes](assets/scenes_grid.png)
