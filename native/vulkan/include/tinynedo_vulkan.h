@@ -165,6 +165,8 @@ TinyNedoVulkanSolver* tinynedo_vulkan_create_with_device(
 void tinynedo_vulkan_destroy(TinyNedoVulkanSolver* s);
 
 const char* tinynedo_vulkan_device_name(const TinyNedoVulkanSolver* s);
+/* Driver name and version (e.g. "llvmpipe Mesa 25.2.8"); empty when the solver was created on a caller-owned device. */
+const char* tinynedo_vulkan_driver_info(const TinyNedoVulkanSolver* s);
 int tinynedo_vulkan_has_coopmat(const TinyNedoVulkanSolver* s);
 int tinynedo_vulkan_has_coopmat2(const TinyNedoVulkanSolver* s);
 int tinynedo_vulkan_preferred_mode(const TinyNedoVulkanSolver* s);

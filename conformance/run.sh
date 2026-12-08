@@ -6,6 +6,8 @@
 #   conformance/run.sh --bless          # re-record goldens from the reference backend, then check
 #   conformance/run.sh --no-vulkan      # WebGPU only (no native toolchain needed)
 #   conformance/run.sh --no-determinism # skip the run-twice bit-identity check (use on real GPUs)
+#   conformance/run.sh --strict-fingerprints  # fail when output bits differ from those recorded
+#                                             # for this platform (CI uses this)
 #
 # LP_NUM_THREADS=1 makes Mesa lavapipe single-threaded. The solver accumulates
 # gradients with float atomics, so thread scheduling changes rounding order; one
@@ -13,12 +15,13 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-BLESS=0; VULKAN=1; DETERMINISM=1
+BLESS=0; VULKAN=1; DETERMINISM=1; STRICT=0
 for arg in "$@"; do
   case "$arg" in
     --bless) BLESS=1 ;;
     --no-vulkan) VULKAN=0 ;;
     --no-determinism) DETERMINISM=0 ;;
+    --strict-fingerprints) STRICT=1 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -38,7 +41,7 @@ run_backends() { # $1 = output root
   fi
 }
 
-REQUIRE="webgpu-f32"
+REQUIRE="webgpu-f32,webgpu-f32_w16"
 if [ "$VULKAN" = 1 ]; then
   make -s -C "$VK_DIR" build/conformance_vulkan
   REQUIRE="$REQUIRE,vulkan-glsl450,vulkan-scalar_f16"
@@ -48,6 +51,7 @@ run_backends out/results
 [ "$BLESS" = 1 ] && node compare.mjs --bless
 
 COMPARE_ARGS=(--require "$REQUIRE")
+[ "$STRICT" = 1 ] && COMPARE_ARGS+=(--strict-fingerprints)
 if [ "$DETERMINISM" = 1 ]; then
   run_backends out/rerun
   COMPARE_ARGS+=(--rerun out/rerun)

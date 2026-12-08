@@ -88,8 +88,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config libvulkan-dev mesa-vulkan-drivers glslang-tools spirv-tools
 
+      # Bit-exact fingerprints are enforced: two runs on different GitHub runners gave
+      # identical output, and compare.mjs only checks hashes recorded for the same CPU,
+      # driver and toolchain (anything else is reported as a warning, not a failure).
       - name: Cross-backend conformance suite (WebGPU + Vulkan vs goldens)
-        run: conformance/run.sh
+        run: conformance/run.sh --strict-fingerprints
 
       - name: Native Vulkan parity suite
         working-directory: native/vulkan
@@ -110,11 +113,34 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Build native Metal benchmark and validate MSL shader
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build native Metal benchmark + conformance runner and validate MSL shader
         working-directory: native/metal
         run: |
           make all
           xcrun -sdk macosx metal -c shaders/tiny_nedo_v2.metal -o "${RUNNER_TEMP}/tiny_nedo_v2.air"
+
+      # GPU output is not bit-reproducible here (float atomics), so there is no
+      # determinism or fingerprint check: only the tolerance checks against the goldens.
+      - name: Conformance on Metal (native Metal + WebGPU on Metal vs goldens)
+        run: |
+          node conformance/pack_scenes.mjs
+          make -C native/metal conformance
+          (cd conformance && npm ci --no-audit --no-fund && node run_webgpu.mjs)
+          node conformance/compare.mjs --require metal-scalar,metal-mma,webgpu-f32,webgpu-f32_w16
+
+      - name: Upload Metal conformance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-report-metal
+          path: |
+            conformance/out/report.json
+            conformance/out/results
+          if-no-files-found: ignore
 
   verify:
     runs-on: ubuntu-latest

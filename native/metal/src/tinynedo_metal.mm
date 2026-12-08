@@ -475,62 +475,129 @@ double tinynedo_metal_forward_only(
     }
 }
 
+// Sim + DAT uniforms for one substep of length `dt` (shared by step and eval_grad_only).
+static void fillStepUniforms(TinyNedoMetalSolver* s, const TinyNedoMetalStepParams* p, float dt) {
+    float bulk = p->mu + p->ka;
+    float slope = (bulk * (1.0e-10f - 1.0f) - p->mu) / 2.0e-10f;
+
+    auto* sim = static_cast<MetalSimParams*>([s->simBuf contents]);
+    std::memset(sim, 0, sizeof(MetalSimParams));
+    sim->num_verts = s->num_verts;
+    sim->num_faces = s->num_faces;
+    sim->num_hinges = s->num_hinges;
+    sim->num_edges = s->num_edges;
+    sim->dt = dt;
+    sim->gravity = p->gravity;
+    sim->damping = p->damping;
+    sim->mu = p->mu;
+    sim->bulk = bulk;
+    sim->stretch_slope = slope;
+    sim->contact_r = p->contact_r;
+    sim->contact_k = p->contact_k;
+    sim->friction = p->friction;
+    sim->friction_eps = 0.01f;
+    sim->query_radius = p->query_radius;
+    sim->rest_excl_r2 = s->rest_excl_r2;
+    sim->sphere_pos[0] = p->sphere_pos[0]; sim->sphere_pos[1] = p->sphere_pos[1];
+    sim->sphere_pos[2] = p->sphere_pos[2]; sim->sphere_pos[3] = p->sphere_pos[3];
+    sim->sphere_vel[0] = p->sphere_vel[0]; sim->sphere_vel[1] = p->sphere_vel[1];
+    sim->sphere_vel[2] = p->sphere_vel[2]; sim->sphere_vel[3] = p->sdf_k;
+    sim->ee_params[1] = p->enable_ee ? 1u : 0u;
+    sim->ee_params[2] = s->active_capsules;
+    sim->ee_params[3] = s->has_pin_targets;
+    sim->wind_vec[0] = p->wind[0]; sim->wind_vec[1] = p->wind[1];
+    sim->wind_vec[2] = p->wind[2]; sim->wind_vec[3] = p->wind_drag;
+    sim->aniso_params[0] = p->warp_scale > 0.0f ? p->warp_scale : 1.0f;
+    sim->aniso_params[1] = p->weft_scale > 0.0f ? p->weft_scale : 1.0f;
+    sim->aniso_params[2] = p->wind_lift;
+    sim->aniso_params[3] = p->floor_y;
+
+    auto* dat = static_cast<MetalDatParams*>([s->datBuf contents]);
+    std::memset(dat, 0, sizeof(MetalDatParams));
+    dat->num_verts = s->num_verts;
+    dat->num_faces = s->num_faces;
+    dat->dt = dt;
+    dat->gamma = 0.85f;
+    dat->safe_radius = p->query_radius * 0.45f;
+    dat->sphere_r = p->sphere_pos[3];
+    dat->floor_y = p->floor_y;
+    dat->num_capsules = s->active_capsules;
+    dat->sphere_pos[0] = p->sphere_pos[0]; dat->sphere_pos[1] = p->sphere_pos[1];
+    dat->sphere_pos[2] = p->sphere_pos[2];
+}
+
+// The physics gradient at `candidate`: inertia + gravity + colliders, cloth elasticity, tets.
+static void encodePhysicsGradient(TinyNedoMetalSolver* s, id<MTLComputeCommandEncoder> enc) {
+    uint32_t wgV = (s->num_verts + 63u) / 64u;
+    uint32_t wgEl = ((s->num_faces > s->num_hinges ? s->num_faces : s->num_hinges) + 63u) / 64u;
+    uint32_t wgT = (s->num_tets + 63u) / 64u;
+
+    [enc setBuffer:s->simBuf offset:0 atIndex:0];
+    [enc setBuffer:s->posCurrBuf offset:0 atIndex:1];
+    [enc setBuffer:s->velCurrBuf offset:0 atIndex:2];
+    [enc setBuffer:s->inertialBuf offset:0 atIndex:3];
+    [enc setBuffer:s->candidateBuf offset:0 atIndex:4];
+    [enc setBuffer:s->gradBuf offset:0 atIndex:5];
+    [enc setBuffer:s->capBuf offset:0 atIndex:6];
+    dispatch1D(enc, s->pVertexGrad, wgV);
+
+    if (s->num_faces > 0 || s->num_hinges > 0) {
+        [enc setBuffer:s->simBuf offset:0 atIndex:0];
+        [enc setBuffer:s->facesBuf offset:0 atIndex:1];
+        [enc setBuffer:s->dmBuf offset:0 atIndex:2];
+        [enc setBuffer:s->areaBuf offset:0 atIndex:3];
+        [enc setBuffer:s->hingesBuf offset:0 atIndex:4];
+        [enc setBuffer:s->hingeWBuf offset:0 atIndex:5];
+        [enc setBuffer:s->velCurrBuf offset:0 atIndex:6];
+        [enc setBuffer:s->candidateBuf offset:0 atIndex:7];
+        [enc setBuffer:s->gradBuf offset:0 atIndex:8];
+        dispatch1D(enc, s->pElasticGrad, wgEl);
+    }
+
+    if (s->num_tets > 0) {
+        [enc setBuffer:s->tetBuf offset:0 atIndex:0];
+        [enc setBuffer:s->tetsBuf offset:0 atIndex:1];
+        [enc setBuffer:s->tetDmBuf offset:0 atIndex:2];
+        [enc setBuffer:s->tetMatBuf offset:0 atIndex:3];
+        [enc setBuffer:s->candidateBuf offset:0 atIndex:4];
+        [enc setBuffer:s->gradBuf offset:0 atIndex:5];
+        dispatch1D(enc, s->pTetElastic, wgT);
+    }
+}
+
+void tinynedo_metal_eval_grad_only(
+    TinyNedoMetalSolver* s,
+    const TinyNedoMetalStepParams* p,
+    const float* positions_xyzw,
+    float* out_grad_xyzw
+) {
+    @autoreleasepool {
+        uint32_t substeps = p->substeps ? p->substeps : 2;
+        fillStepUniforms(s, p, p->dt / float(substeps));
+        size_t bytes = size_t(s->num_verts) * 16;
+        std::memcpy([s->posCurrBuf contents], positions_xyzw, bytes);
+        std::memcpy([s->candidateBuf contents], positions_xyzw, bytes);
+        std::memcpy([s->inertialBuf contents], positions_xyzw, bytes);
+
+        id<MTLCommandBuffer> cb = [s->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        encodePhysicsGradient(s, enc);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (out_grad_xyzw) std::memcpy(out_grad_xyzw, [s->gradBuf contents], bytes);
+    }
+}
+
 double tinynedo_metal_step(TinyNedoMetalSolver* s, const TinyNedoMetalStepParams* p) {
     @autoreleasepool {
         uint32_t substeps = p->substeps ? p->substeps : 2;
         uint32_t iterations = p->iterations ? p->iterations : 8;
         float dt = p->dt / float(substeps);
-        float bulk = p->mu + p->ka;
-        float slope = (bulk * (1.0e-10f - 1.0f) - p->mu) / 2.0e-10f;
 
-        auto* sim = static_cast<MetalSimParams*>([s->simBuf contents]);
-        std::memset(sim, 0, sizeof(MetalSimParams));
-        sim->num_verts = s->num_verts;
-        sim->num_faces = s->num_faces;
-        sim->num_hinges = s->num_hinges;
-        sim->num_edges = s->num_edges;
-        sim->dt = dt;
-        sim->gravity = p->gravity;
-        sim->damping = p->damping;
-        sim->mu = p->mu;
-        sim->bulk = bulk;
-        sim->stretch_slope = slope;
-        sim->contact_r = p->contact_r;
-        sim->contact_k = p->contact_k;
-        sim->friction = p->friction;
-        sim->friction_eps = 0.01f;
-        sim->query_radius = p->query_radius;
-        sim->rest_excl_r2 = s->rest_excl_r2;
-        sim->sphere_pos[0] = p->sphere_pos[0]; sim->sphere_pos[1] = p->sphere_pos[1];
-        sim->sphere_pos[2] = p->sphere_pos[2]; sim->sphere_pos[3] = p->sphere_pos[3];
-        sim->sphere_vel[0] = p->sphere_vel[0]; sim->sphere_vel[1] = p->sphere_vel[1];
-        sim->sphere_vel[2] = p->sphere_vel[2]; sim->sphere_vel[3] = p->sdf_k;
-        sim->ee_params[1] = p->enable_ee ? 1u : 0u;
-        sim->ee_params[2] = s->active_capsules;
-        sim->ee_params[3] = s->has_pin_targets;
-        sim->wind_vec[0] = p->wind[0]; sim->wind_vec[1] = p->wind[1];
-        sim->wind_vec[2] = p->wind[2]; sim->wind_vec[3] = p->wind_drag;
-        sim->aniso_params[0] = p->warp_scale > 0.0f ? p->warp_scale : 1.0f;
-        sim->aniso_params[1] = p->weft_scale > 0.0f ? p->weft_scale : 1.0f;
-        sim->aniso_params[2] = p->wind_lift;
-        sim->aniso_params[3] = p->floor_y;
-
-        auto* dat = static_cast<MetalDatParams*>([s->datBuf contents]);
-        std::memset(dat, 0, sizeof(MetalDatParams));
-        dat->num_verts = s->num_verts;
-        dat->num_faces = s->num_faces;
-        dat->dt = dt;
-        dat->gamma = 0.85f;
-        dat->safe_radius = p->query_radius * 0.45f;
-        dat->sphere_r = p->sphere_pos[3];
-        dat->floor_y = p->floor_y;
-        dat->num_capsules = s->active_capsules;
-        dat->sphere_pos[0] = p->sphere_pos[0]; dat->sphere_pos[1] = p->sphere_pos[1];
-        dat->sphere_pos[2] = p->sphere_pos[2];
+        fillStepUniforms(s, p, dt);
 
         uint32_t wgV = (s->num_verts + 63u) / 64u;
-        uint32_t wgEl = ((s->num_faces > s->num_hinges ? s->num_faces : s->num_hinges) + 63u) / 64u;
-        uint32_t wgT = (s->num_tets + 63u) / 64u;
 
         id<MTLCommandBuffer> cb = [s->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -560,37 +627,7 @@ double tinynedo_metal_step(TinyNedoMetalSolver* s, const TinyNedoMetalStepParams
             dispatch1D(enc, s->pDatApplyPred, wgV);
 
             for (uint32_t it = 0; it < iterations; ++it) {
-                [enc setBuffer:s->simBuf offset:0 atIndex:0];
-                [enc setBuffer:s->posCurrBuf offset:0 atIndex:1];
-                [enc setBuffer:s->velCurrBuf offset:0 atIndex:2];
-                [enc setBuffer:s->inertialBuf offset:0 atIndex:3];
-                [enc setBuffer:s->candidateBuf offset:0 atIndex:4];
-                [enc setBuffer:s->gradBuf offset:0 atIndex:5];
-                [enc setBuffer:s->capBuf offset:0 atIndex:6];
-                dispatch1D(enc, s->pVertexGrad, wgV);
-
-                if (s->num_faces > 0 || s->num_hinges > 0) {
-                    [enc setBuffer:s->simBuf offset:0 atIndex:0];
-                    [enc setBuffer:s->facesBuf offset:0 atIndex:1];
-                    [enc setBuffer:s->dmBuf offset:0 atIndex:2];
-                    [enc setBuffer:s->areaBuf offset:0 atIndex:3];
-                    [enc setBuffer:s->hingesBuf offset:0 atIndex:4];
-                    [enc setBuffer:s->hingeWBuf offset:0 atIndex:5];
-                    [enc setBuffer:s->velCurrBuf offset:0 atIndex:6];
-                    [enc setBuffer:s->candidateBuf offset:0 atIndex:7];
-                    [enc setBuffer:s->gradBuf offset:0 atIndex:8];
-                    dispatch1D(enc, s->pElasticGrad, wgEl);
-                }
-
-                if (s->num_tets > 0) {
-                    [enc setBuffer:s->tetBuf offset:0 atIndex:0];
-                    [enc setBuffer:s->tetsBuf offset:0 atIndex:1];
-                    [enc setBuffer:s->tetDmBuf offset:0 atIndex:2];
-                    [enc setBuffer:s->tetMatBuf offset:0 atIndex:3];
-                    [enc setBuffer:s->candidateBuf offset:0 atIndex:4];
-                    [enc setBuffer:s->gradBuf offset:0 atIndex:5];
-                    dispatch1D(enc, s->pTetElastic, wgT);
-                }
+                encodePhysicsGradient(s, enc);
 
                 encodeNedoForward(s, enc, p->use_mma);
 

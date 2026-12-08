@@ -102,8 +102,53 @@ static TinyNedoVulkanStepParams paramsFromPack(const tnpk::File& pk, int mode) {
     p.pull_vertex = 0xFFFFFFFFu;
     p.pull_radius = 0.12f;
     p.ee_enabled = pk.scalarU("p.ee_enabled") ? 1 : 0;
+    p.use_pin_targets = pk.has("t.pin_vel") ? 1 : 0;
     p.mode = mode;
     return p;
+}
+
+// a + v * t in double precision, rounded to f32 once: the same arithmetic as
+// capsulesAtFrame() / pinTargetsAtFrame() in conformance/scenes.mjs. The volatile
+// keeps the compiler from fusing the multiply and add, which JavaScript never does.
+static float scripted(float a, float v, double t) {
+    volatile double prod = double(v) * t;
+    return float(double(a) + prod);
+}
+
+// Scripted colliders and pin targets for one frame (1-based).
+static void applyScript(TinyNedoVulkanSolver* s, const tnpk::File& pk, uint32_t frame, uint32_t N) {
+    const double dt = double(pk.scalarF("p.dt"));
+    if (pk.has("p.capsules")) {
+        const uint32_t n = pk.count("p.capsules") / 12u;
+        const float* c0 = pk.f32("p.capsules");
+        const double t = double(frame - 1u) * dt;
+        std::vector<TinyNedoVulkanCapsule> caps(n);
+        for (uint32_t c = 0; c < n; ++c) {
+            const float* row = c0 + c * 12u;
+            for (int k = 0; k < 3; ++k) {
+                caps[c].p0[k] = scripted(row[k], row[8 + k], t);
+                caps[c].p1[k] = scripted(row[4 + k], row[8 + k], t);
+                caps[c].vel[k] = row[8 + k];
+            }
+            caps[c].r = row[3];
+            caps[c]._pad = 0.0f;
+            caps[c]._pad2 = 0.0f;
+        }
+        tinynedo_vulkan_set_capsules(s, caps.data(), n);
+    }
+    if (pk.has("t.pin_vel")) {
+        const float* vel = pk.vecF("t.pin_vel", 3);
+        const float* rest = pk.f32("m.rest_pos");
+        const float* pinned = pk.f32("m.pinned");
+        const double t = double(frame) * dt;
+        std::vector<float> targets(size_t(N) * 4u, 0.0f);
+        for (uint32_t i = 0; i < N; ++i) {
+            if (pinned[i] <= 0.5f) continue;
+            for (int k = 0; k < 3; ++k) targets[i * 4u + k] = scripted(rest[i * 4u + k], vel[k], t);
+            targets[i * 4u + 3u] = 1.0f;
+        }
+        tinynedo_vulkan_set_pin_targets(s, targets.data(), N);
+    }
 }
 
 static bool runScene(const fs::path& packPath, const fs::path& outRoot, const std::string& tag,
@@ -112,14 +157,15 @@ static bool runScene(const fs::path& packPath, const fs::path& outRoot, const st
     const std::string id = packPath.stem().string();
     TinyNedoVulkanMeshDesc desc = meshFromPack(pk);
     const uint32_t N = desc.num_verts;
-    if (N == 0 || pk.count("k.grad_in") != N * 4u || pk.count("k.pos_perturbed") != N * 4u) {
+    if (N == 0 || pk.count("k.grad_in") != N * 4u || pk.count("k2.grad_in") != N * 4u ||
+        pk.count("k.pos_perturbed") != N * 4u || pk.count("p.capsules") % 12u != 0u) {
         std::fprintf(stderr, "[FAIL] %s: malformed scene pack\n", id.c_str());
         return false;
     }
 
     TinyNedoVulkanSolver* s = tinynedo_vulkan_create(&desc, weights, spv);
     if (!s) { std::fprintf(stderr, "[FAIL] %s: solver creation failed\n", id.c_str()); return false; }
-    if (announce) std::printf("Vulkan device: %s\n", tinynedo_vulkan_device_name(s));
+    if (announce) std::printf("Vulkan device: %s / %s\n", tinynedo_vulkan_device_name(s), tinynedo_vulkan_driver_info(s));
     if ((mode == TINYNEDO_VK_MODE_COOPMAT && !tinynedo_vulkan_has_coopmat(s)) ||
         (mode == TINYNEDO_VK_MODE_COOPMAT2 && !tinynedo_vulkan_has_coopmat2(s))) {
         tinynedo_vulkan_destroy(s);
@@ -128,15 +174,18 @@ static bool runScene(const fs::path& packPath, const fs::path& outRoot, const st
     auto t0 = std::chrono::steady_clock::now();
     TinyNedoVulkanStepParams p = paramsFromPack(pk, mode);
 
-    // Kernel test 1: one neural V-cycle forward pass from fixed inputs.
-    std::vector<float> update(N * 4u, 0.0f);
-    float lsOut[3] = {0, 0, 0};
+    // Kernel test 1: one neural V-cycle forward pass from fixed inputs, two input sets.
+    std::vector<float> update(N * 4u, 0.0f), update2(N * 4u, 0.0f);
+    float lsOut[3] = {0, 0, 0}, lsOut2[3] = {0, 0, 0};
     tinynedo_vulkan_forward_only(s, pk.f32("k.grad_in"), pk.f32("k.last_grad"), pk.f32("k.last_update"),
                                  pk.vecF("k.log_scale_in", 3), mode, update.data(), lsOut, nullptr);
+    tinynedo_vulkan_forward_only(s, pk.f32("k2.grad_in"), pk.f32("k2.last_grad"), pk.f32("k2.last_update"),
+                                 pk.vecF("k2.log_scale_in", 3), mode, update2.data(), lsOut2, nullptr);
 
     // Kernel test 2: physics gradient at a perturbed state (candidate = inertial = positions).
     std::vector<float> grad(N * 4u, 0.0f);
     tinynedo_vulkan_reset(s, pk.f32("k.pos_perturbed"), desc.pinned);
+    applyScript(s, pk, 1u, N);
     tinynedo_vulkan_eval_grad_only(s, &p, grad.data());
 
     // Trajectory test: full solver steps from the rest state.
@@ -147,6 +196,7 @@ static bool runScene(const fs::path& packPath, const fs::path& outRoot, const st
     std::vector<float> traj(size_t(numCk) * N * 3u, 0.0f);
     uint32_t c = 0;
     for (uint32_t frame = 1; frame <= frames; ++frame) {
+        applyScript(s, pk, frame, N);
         tinynedo_vulkan_step(s, &p, nullptr);
         if (c < numCk && ck[c] == frame) {
             const float* pos = tinynedo_vulkan_get_pos_ptr(s);
@@ -168,17 +218,24 @@ static bool runScene(const fs::path& packPath, const fs::path& outRoot, const st
     tnpk::File out;
     out.putText("meta.backend", "vulkan");
     out.putText("meta.variant", modeDirName(mode));
-    out.putText("meta.device", tinynedo_vulkan_device_name(s));
+    // The driver version goes into the device string: fingerprints are keyed by it, and the
+    // device name alone does not change when only the driver is updated.
+    std::string device = tinynedo_vulkan_device_name(s);
+    if (*tinynedo_vulkan_driver_info(s)) device += std::string(" / ") + tinynedo_vulkan_driver_info(s);
+    out.putText("meta.device", device);
+    out.putText("meta.weights", "f16"); // the native backend loads the FP16 weight file
     out.putU32("meta.pack_fnv1a64", fnvWords, 2);
     out.putF32("fwd.update", update.data(), update.size());
     out.putF32("fwd.log_scale", lsOut, 3);
+    out.putF32("fwd2.update", update2.data(), update2.size());
+    out.putF32("fwd2.log_scale", lsOut2, 3);
     out.putF32("grad.grad", grad.data(), grad.size());
     out.putU32("traj.checkpoints", ck, numCk);
     out.putF32("traj.pos", traj.data(), traj.size());
     out.write((outDir / (id + ".tnpk")).string());
 
     double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("[ok] %-20s %-13s %.1f s\n", dirName.c_str(), id.c_str(), secs);
+    std::printf("[ok] %-20s %-15s %.1f s\n", dirName.c_str(), id.c_str(), secs);
     tinynedo_vulkan_destroy(s);
     return true;
 }
