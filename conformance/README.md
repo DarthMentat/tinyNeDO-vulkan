@@ -175,7 +175,12 @@ when all of it matches:
 A hash recorded for another platform is never compared, so a developer machine cannot fail
 on CI's hashes or the other way round. CI runs with `--strict-fingerprints`: two runs on
 different GitHub runners (attempts 1 and 2 of the same workflow run) produced byte-identical
-result files, so any difference there is a real change in the output.
+result files, so any difference there is a real change in the output. Two later runs on
+different CPU models (AMD EPYC 9V45 and 9V74) also gave the same 36 hashes. The CPU model
+stays in the key anyway: llvmpipe compiles for the host CPU's features, and two samples do
+not show that every model gives the same bits. GitHub assigns several CPU models, so strict
+checking only applies on a recorded one. A run on another model passes with a warning, and
+recording its report adds that model.
 
 After an intended solver change, the goldens and fingerprints need re-recording:
 
