@@ -234,6 +234,19 @@ double tinynedo_vulkan_step(
     double* out_wall_ms
 );
 
+// Enqueue one complete step without waiting for it. One step may be in flight per solver;
+// subsequent steps, mutations and readbacks wait before reusing its resources.
+// Shared-device callers must synchronize external readers before modifying solver buffers.
+// Rendering on the same queue needs a compute-write -> shader-read dependency.
+void tinynedo_vulkan_step_async(
+    TinyNedoVulkanSolver* s,
+    const TinyNedoVulkanStepParams* params
+);
+
+// Wait for pending solver work and retrieve the latest async/synchronous step's GPU time.
+// Returns zero before the first step. Does not wait for external rendering submissions.
+double tinynedo_vulkan_wait_step(TinyNedoVulkanSolver* s);
+
 // Runs one step with per-pass GPU timestamps for profiling.
 void tinynedo_vulkan_profile_step(
     TinyNedoVulkanSolver* s,
