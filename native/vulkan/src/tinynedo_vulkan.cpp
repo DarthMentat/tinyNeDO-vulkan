@@ -126,6 +126,7 @@ struct TinyNedoVulkanSolver {
     VkFence fence = VK_NULL_HANDLE;
     float timestampPeriodNs = 1.0f;
     std::string deviceName;
+    std::string driverInfo; // driver name + version string; empty for a caller-owned device
     bool hasCoopMat = false;
     bool hasCoopMat2 = false;
     uint32_t coopSubgroupSize = 0;
@@ -859,6 +860,17 @@ TinyNedoVulkanSolver* tinynedo_vulkan_create(
     vkGetPhysicalDeviceProperties(s->phys, &props);
     s->deviceName = props.deviceName;
     s->timestampPeriodNs = props.limits.timestampPeriod;
+    {
+        // Core in Vulkan 1.2; this instance is created for 1.3.
+        VkPhysicalDeviceDriverProperties drv{};
+        drv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+        VkPhysicalDeviceProperties2 props2{};
+        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props2.pNext = &drv;
+        vkGetPhysicalDeviceProperties2(s->phys, &props2);
+        s->driverInfo = drv.driverName;
+        if (drv.driverInfo[0]) s->driverInfo += std::string(" ") + drv.driverInfo;
+    }
 
     int matrixFeatures = queryMatrixFeatures(s->inst, s->phys, s->coopSubgroupSize);
     s->hasCoopMat = (matrixFeatures & TINYNEDO_VK_MATRIX_COOPMAT) != 0;
@@ -1450,6 +1462,10 @@ void tinynedo_vulkan_destroy(TinyNedoVulkanSolver* s) {
 
 const char* tinynedo_vulkan_device_name(const TinyNedoVulkanSolver* s) {
     return s ? s->deviceName.c_str() : "";
+}
+
+const char* tinynedo_vulkan_driver_info(const TinyNedoVulkanSolver* s) {
+    return s ? s->driverInfo.c_str() : "";
 }
 
 int tinynedo_vulkan_has_coopmat(const TinyNedoVulkanSolver* s) {

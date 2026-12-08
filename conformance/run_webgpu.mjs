@@ -6,9 +6,14 @@
  * bindings. On a machine without a GPU this runs on Mesa lavapipe (software
  * Vulkan), which is what CI uses.
  *
- *   node run_webgpu.mjs [--variants f32,f16,f16_subgroups] [--scenes a,b] [--out dir] [--tag name]
+ *   node run_webgpu.mjs [--variants f32,f32_w16,f16,f16_subgroups] [--scenes a,b] [--out dir] [--tag name]
  *
  * Output: <out>/webgpu-<variant>[-<tag>]/<scene>.tnpk (default <out> is out/results)
+ *
+ * `f32` and `f32_w16` are the two reference variants the goldens are recorded from.
+ * Both run the FP32 shader; `f32_w16` feeds it the FP16 weight file widened to FP32,
+ * so that variants which load FP16 weights are compared against a reference that
+ * computed with the same weight values (see "Two goldens" in README.md).
  *
  * The two kernel tests reach into the solver's pipelines and bind groups (there
  * is no public forward-only / gradient-only entry point in engine.js yet). If
@@ -20,6 +25,7 @@ import { fileURLToPath } from "node:url";
 import { create, globals } from "webgpu";
 import { TinyNedoWebGPUSolver } from "../engine.js";
 import { decodeTnpk, writeTnpk, textRecord, fnv1a64Words } from "./lib/tnpk.mjs";
+import { capsulesAtFrame, pinTargetsAtFrame } from "./scenes.mjs";
 
 Object.assign(globalThis, globals);
 
@@ -28,7 +34,7 @@ const repo = join(here, "..");
 const packDir = join(here, "out", "packs");
 
 function parseArgs(argv) {
-  const args = { variants: ["f32", "f16", "f16_subgroups"], scenes: null, tag: "", out: join(here, "out", "results") };
+  const args = { variants: ["f32", "f32_w16", "f16", "f16_subgroups"], scenes: null, tag: "", out: join(here, "out", "results") };
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === "--variants") args.variants = argv[++i].split(",");
     else if (argv[i] === "--scenes") args.scenes = argv[++i].split(",");
@@ -40,13 +46,39 @@ function parseArgs(argv) {
 }
 
 const VARIANTS = {
-  f32: { needs: [], hasF16: false, hasSubgroups: false, nedo: "tiny_nedo_v2.wgsl", weights: "tiny_nedo_v3_w32.f32.bin" },
-  f16: { needs: ["shader-f16"], hasF16: true, hasSubgroups: false, nedo: "tiny_nedo_v2_f16.wgsl", weights: "tiny_nedo_v3_w32.f16.bin" },
+  // `precision` is the precision of the weight values the variant computes with; it selects the golden.
+  f32: { needs: [], hasF16: false, hasSubgroups: false, nedo: "tiny_nedo_v2.wgsl", weights: "tiny_nedo_v3_w32.f32.bin", precision: "f32" },
+  f32_w16: {
+    needs: [], hasF16: false, hasSubgroups: false, nedo: "tiny_nedo_v2.wgsl",
+    weights: "tiny_nedo_v3_w32.f16.bin", widen: true, precision: "f16",
+  },
+  f16: {
+    needs: ["shader-f16"], hasF16: true, hasSubgroups: false, nedo: "tiny_nedo_v2_f16.wgsl",
+    weights: "tiny_nedo_v3_w32.f16.bin", precision: "f16",
+  },
   f16_subgroups: {
     needs: ["shader-f16", "subgroups"], hasF16: true, hasSubgroups: true,
-    nedo: "tiny_nedo_v2_f16_subgroups.wgsl", weights: "tiny_nedo_v3_w32.f16.bin",
+    nedo: "tiny_nedo_v2_f16_subgroups.wgsl", weights: "tiny_nedo_v3_w32.f16.bin", precision: "f16",
   },
 };
+
+/** IEEE 754 binary16 -> number (exact). */
+function halfToFloat(h) {
+  const sign = h & 0x8000 ? -1 : 1, e = (h >> 10) & 0x1f, f = h & 0x3ff;
+  if (e === 0) return sign * 2 ** -14 * (f / 1024);
+  if (e === 31) return f ? NaN : sign * Infinity;
+  return sign * 2 ** (e - 15) * (1 + f / 1024);
+}
+
+function loadWeights(variant) {
+  const wbuf = readFileSync(join(repo, "weights", variant.weights));
+  const bytes = wbuf.buffer.slice(wbuf.byteOffset, wbuf.byteOffset + wbuf.byteLength);
+  if (!variant.widen) return bytes;
+  const half = new Uint16Array(bytes);
+  const wide = new Float32Array(half.length);
+  for (let i = 0; i < half.length; i++) wide[i] = halfToFloat(half[i]);
+  return wide.buffer;
+}
 
 const text = (p) => readFileSync(join(repo, p), "utf8");
 function loadShaders(variant) {
@@ -90,7 +122,7 @@ function stepOpts(pack) {
     floorY: f("floor_y")[0], contactRadius: f("contact_r")[0], contactStiffness: f("contact_k")[0],
     friction: f("friction")[0], queryRadius: f("query_radius")[0],
     spherePos: [...f("sphere")], sphereVel: [...f("sphere_vel"), sdfK],
-    enableEE: f("ee_enabled")[0] !== 0, usePinTargets: false,
+    enableEE: f("ee_enabled")[0] !== 0, usePinTargets: pack.has("t.pin_vel"),
     boxPos: [0, -10, 0, 0], boxHalf: [0.1, 0.1, 0.1], boxRot0: [1, 0, 0], boxRot1: [0, 1, 0], boxRot2: [0, 0, 1],
     boxVel: [0, 0, 0], pullTarget: [0, 0, 0], pullStiffness: 0.0, pullVertex: 0xffffffff, pinchRadius: 0.12,
   };
@@ -111,6 +143,22 @@ async function readBuffer(device, src, floatCount) {
 
 const write = (device, buf, arr) => device.queue.writeBuffer(buf, 0, arr.buffer, arr.byteOffset, arr.byteLength);
 
+/** Scripted colliders and pin targets for one frame (1-based); see scenes.mjs for the motion rules. */
+function applyScript(s, pack, frame) {
+  const dt = pack.get("p.dt")[0];
+  if (pack.has("p.capsules")) {
+    const rows = capsulesAtFrame(pack.get("p.capsules"), frame, dt);
+    const caps = [];
+    for (let c = 0; c < rows.length; c += 12) {
+      caps.push({ a: rows.subarray(c, c + 3), radius: rows[c + 3], b: rows.subarray(c + 4, c + 7), vel: rows.subarray(c + 8, c + 11) });
+    }
+    s.setCapsules(caps);
+  }
+  if (pack.has("t.pin_vel")) {
+    s.setPinTargets(pinTargetsAtFrame(pack.get("m.rest_pos"), pack.get("m.pinned"), pack.get("t.pin_vel"), frame, dt));
+  }
+}
+
 function computePass(device, body) {
   const enc = device.createCommandEncoder();
   const pass = enc.beginComputePass();
@@ -125,12 +173,12 @@ function computePass(device, body) {
 }
 
 /** One neural V-cycle forward pass from fixed inputs (mirrors encodeStep's network section). */
-async function kernelForward(device, s, pack) {
+async function kernelForward(device, s, pack, set) {
   const N = s.numVerts;
-  const ls = pack.get("k.log_scale_in");
-  write(device, s.gradBuf, pack.get("k.grad_in"));
-  write(device, s.lastGradBuf, pack.get("k.last_grad"));
-  write(device, s.lastUpdateBuf, pack.get("k.last_update"));
+  const ls = pack.get(`${set}.log_scale_in`);
+  write(device, s.gradBuf, pack.get(`${set}.grad_in`));
+  write(device, s.lastGradBuf, pack.get(`${set}.last_grad`));
+  write(device, s.lastUpdateBuf, pack.get(`${set}.last_update`));
   write(device, s.logScaleBuf, new Float32Array([ls[0], ls[1], ls[2], 0, 0, 0, 0, 0]));
   const wgV = Math.ceil(N / 64), wgC = Math.ceil(s.numClusters / 64);
   computePass(device, (run) => {
@@ -158,6 +206,7 @@ async function kernelForward(device, s, pack) {
 /** Physics gradient at a perturbed state with candidate = inertial = positions (no inertia term). */
 async function kernelGrad(device, s, pack, opts) {
   const N = s.numVerts;
+  applyScript(s, pack, 1);
   // encodeStep uploads the uniforms as a side effect; the encoder itself is discarded.
   s.encodeStep(device.createCommandEncoder(), opts);
   const pos = pack.get("k.pos_perturbed");
@@ -181,6 +230,7 @@ async function trajectory(device, s, pack, opts) {
   const out = new Float32Array(checkpoints.length * N * 3);
   let c = 0;
   for (let frame = 1; frame <= frames; frame++) {
+    applyScript(s, pack, frame);
     const enc = device.createCommandEncoder();
     s.encodeStep(enc, opts);
     device.queue.submit([enc.finish()]);
@@ -226,8 +276,7 @@ async function main() {
     device.addEventListener("uncapturederror", (e) => gpuErrors.push(e.error?.message ?? String(e)));
 
     const shaders = loadShaders(variant);
-    const wbuf = readFileSync(join(repo, "weights", variant.weights));
-    const weights = wbuf.buffer.slice(wbuf.byteOffset, wbuf.byteOffset + wbuf.byteLength);
+    const weights = loadWeights(variant);
     const solverOpts = { hasF16: variant.hasF16, hasSubgroups: variant.hasSubgroups };
     const outDir = join(args.out, `webgpu-${vName}${args.tag ? "-" + args.tag : ""}`);
 
@@ -240,7 +289,8 @@ async function main() {
 
       const k = new TinyNedoWebGPUSolver(device, mesh, weights, shaders, solverOpts);
       if (!k.isV3) throw new Error("expected the v3 3-level path to be active");
-      const fwd = await kernelForward(device, k, pack);
+      const fwd = await kernelForward(device, k, pack, "k");
+      const fwd2 = await kernelForward(device, k, pack, "k2");
       const grad = await kernelGrad(device, k, pack, opts);
 
       const s = new TinyNedoWebGPUSolver(device, mesh, weights, shaders, solverOpts);
@@ -251,15 +301,18 @@ async function main() {
         ["meta.backend", textRecord("webgpu")],
         ["meta.variant", textRecord(vName)],
         ["meta.device", textRecord(deviceName)],
+        ["meta.weights", textRecord(variant.precision)],
         ["meta.pack_fnv1a64", fnv1a64Words(packBytes)],
         ["fwd.update", fwd.update],
         ["fwd.log_scale", fwd.logScale],
+        ["fwd2.update", fwd2.update],
+        ["fwd2.log_scale", fwd2.logScale],
         ["grad.grad", grad],
         ["traj.checkpoints", pack.get("t.checkpoints")],
         ["traj.pos", traj],
       ]));
       const status = gpuErrors.length ? "GPU-ERROR" : "ok";
-      console.log(`[${status}] webgpu-${vName.padEnd(13)} ${id.padEnd(13)} ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+      console.log(`[${status}] webgpu-${vName.padEnd(13)} ${id.padEnd(15)} ${((performance.now() - t0) / 1000).toFixed(1)} s`);
       if (gpuErrors.length) {
         failed = true;
         for (const m of gpuErrors.splice(0)) console.error(`    ${m.split("\n")[0]}`);

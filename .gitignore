@@ -10,3 +10,7 @@ tiny_nedo_v2_out/
 native/vulkan/build/
 native/vulkan/imgui.ini
 native/vulkan/vulkan_benchmark.json
+
+# Native Metal build artifacts
+native/metal/bench_metal
+native/metal/conformance_metal
