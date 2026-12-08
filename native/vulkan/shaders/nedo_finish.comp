@@ -3,6 +3,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const bool FUSED_DAT_INIT = false;
 
 const uint W = 32u;
 const float MIN_LOG_SCALE = -11.5;
@@ -27,6 +28,7 @@ layout(set = 0, binding = 2, std430) buffer LogScaleBuf         { vec4 log_scale
 layout(set = 0, binding = 3, std430) writeonly buffer UpdateBuf { vec4 update_out[]; };
 layout(set = 0, binding = 4, std430) readonly buffer DirBuf     { vec4 dir_buf[]; };
 layout(set = 0, binding = 5, std430) readonly buffer PoolAccBuf { int pool_acc[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer FracBuf { uint frac_u32[]; };
 
 shared vec3 tg_next_scale;
 
@@ -72,6 +74,7 @@ void main() {
     barrier();
 
     if (i < u.num_verts) {
+        if (FUSED_DAT_INIT) frac_u32[i] = floatBitsToUint(1.0);
         float free_mask = (raw_grad[i].w < 0.5) ? 1.0 : 0.0;
         vec4 d = dir_buf[i];
         update_out[i] = vec4(tg_next_scale * d.xyz * free_mask, free_mask);
