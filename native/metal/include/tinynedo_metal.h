@@ -114,6 +114,16 @@ double tinynedo_metal_forward_only(
     float out_next_log_scale_xyz[3]
 );
 
+// Diagnostic: the physics gradient (inertia + gravity + colliders + cloth + tets, no network) with
+// positions = candidate = inertial = `positions_xyzw`. Overwrites the solver's positions; use a
+// separate solver instance for stepping. Mirrors tinynedo_vulkan_eval_grad_only.
+void tinynedo_metal_eval_grad_only(
+    TinyNedoMetalSolver* solver,
+    const TinyNedoMetalStepParams* params,
+    const float* positions_xyzw,   // [num_verts * 4] (x, y, z, mass)
+    float* out_grad_xyzw           // [num_verts * 4]
+);
+
 // Read back current vertex positions [num_verts * 4] (zero-copy shared storage on Apple Silicon UMA).
 const float* tinynedo_metal_positions_ptr(const TinyNedoMetalSolver* solver);
 

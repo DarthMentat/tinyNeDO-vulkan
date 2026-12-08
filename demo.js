@@ -16,13 +16,12 @@ import {
   buildTorusKnotRenderMesh,
 } from "./mesh.js";
 import { loadMeshFile, normalizeMesh, packObstacleMeshBuffers } from "./mesh_io.js";
+import { SIM_PARAMS, DAT_PARAMS, packUniforms } from "./uniforms.js";
+import { HASH_TABLE_SIZE, MAX_VT_PAIRS, MAX_EE_PAIRS, encodeSubsteps } from "./step_sequence.js";
 
 const EXPECTED_V3_WEIGHTS = 13384;
 const EXPECTED_V2_WEIGHTS = 11272;
 const EXPECTED_V1_WEIGHTS = 9160;
-const HASH_TABLE_SIZE = 16384;
-const MAX_VT_PAIRS = 65536;
-const MAX_EE_PAIRS = 65536;
 
 // --- Minimal 3D Linear Algebra (Column-Major Mat4 for WGSL) ---
 function vec3Sub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
@@ -1778,6 +1777,48 @@ class TinyNedoDemo {
     });
   }
 
+  /** Pipeline and bind groups for each stage of step_sequence.js (bind groups change with the scene). */
+  stepStages() {
+    const b = this.bgs;
+    return {
+      prepare: [this.pPrepare, b.prepare],
+      hashClear: [this.pHashClear, b.hashClear],
+      hashInsert: [this.pHashInsert, b.hashInsert],
+      hashQuery: [this.pHashQuery, b.hashQuery],
+      hashClearEE: [this.pHashClearEE, b.hashClearEE],
+      hashInsertEE: [this.pHashInsertEE, b.hashInsertEE],
+      hashQueryEE: [this.pHashQueryEE, b.hashQueryEE],
+      buildIndirect: [this.pBuildIndirect, [this.bgInd]],
+      datInit: [this.pDatInit, b.datInit],
+      datVtPred: [this.pDatVtTrunc, b.datVtTrunc],
+      datEePred: [this.pDatEeTrunc, b.datEeTrunc],
+      datApplyPred: [this.pDatApplyPred, b.datApplyPred],
+      vertexGrad: [this.pVertexGrad, b.vertexGrad],
+      elasticGrad: [this.pElasticGrad, b.elasticGrad],
+      tetElastic: [this.pTetElastic, b.tetElastic],
+      vtContactGrad: [this.pVtContactGrad, b.vtContactGrad],
+      eeContactGrad: [this.pEeContactGrad, b.eeContactGrad],
+      nedoReduce: [this.pNedoReduce, b.nedoReduce],
+      nedoEncode: [this.pNedoEncode, b.nedoEncode],
+      nedoRestrict: [this.pNedoRestrict, b.nedoRestrict],
+      nedoCoarse1: [this.pNedoCoarse1, b.nedoCoarse1],
+      superClear: [this.pSuperClear, b.superClear],
+      superRestrict: [this.pSuperRestrict, b.superRestrict],
+      superHop1: [this.pSuperHop1, b.superHop1],
+      superHop2: [this.pSuperHop2, b.superHop2],
+      superProlong: [this.pSuperProlong, b.superProlong],
+      nedoCoarse2: [this.pNedoCoarse2, b.nedoCoarse2],
+      nedoProlong: [this.pNedoProlong, b.nedoProlong],
+      nedoUpdate: [this.pNedoUpdate, b.nedoUpdate],
+      nedoFinish: [this.pNedoFinish, b.nedoFinish],
+      datVt: [this.pDatVtTrunc, b.datVtTrunc],
+      datEe: [this.pDatEeTrunc, b.datEeTrunc],
+      datApply: [this.pDatApply, b.datApply],
+      datCommitScale: [this.pDatCommitScale, b.datCommitScale],
+      finishStep: [this.pFinishStep, b.finishStep],
+    };
+  }
+
   frame(width, height, forceStep = false) {
     this.ensureDepth(width, height);
     const mesh = this.mesh;
@@ -1915,37 +1956,36 @@ class TinyNedoDemo {
     const windZ = (mesh.defaultWind?.[2] ?? 0) * gust + st.windSpeed * 0.25 * Math.cos(st.simTime * 1.7);
     const windDrag = Math.max(mesh.defaultWindDrag ?? 0, st.windSpeed > 0.05 ? 0.16 : 0.0);
 
-    const simArr = new ArrayBuffer(256);
-    const su32 = new Uint32Array(simArr), sf32 = new Float32Array(simArr);
-    su32[0] = mesh.N; su32[1] = mesh.F; su32[2] = mesh.H; su32[3] = mesh.E;
-    sf32[4] = dt; sf32[5] = 9.81; sf32[6] = mesh.damping; sf32[7] = mu;
-    sf32[8] = bulk; sf32[9] = slope; sf32[10] = mesh.contactR; sf32[11] = mesh.contactK;
-    sf32[12] = mesh.friction; sf32[13] = 0.01; sf32[14] = queryRadius; sf32[15] = spinMode;
-    sf32[16] = st.pullTarget[0]; sf32[17] = st.pullTarget[1]; sf32[18] = st.pullTarget[2];
-    sf32[19] = st.pullActive ? 55.0 : 0.0;
-    su32[20] = st.pullVertex; su32[21] = MAX_VT_PAIRS; sf32[22] = mesh.restExclR2; su32[23] = HASH_TABLE_SIZE - 1;
-    sf32[24] = sp.x; sf32[25] = sp.y; sf32[26] = sp.z; sf32[27] = sp.r;
-    sf32[28] = sp.vx; sf32[29] = sp.vy; sf32[30] = sp.vz; sf32[31] = mesh.sdfK;
-    sf32[32] = bx.x; sf32[33] = bx.y; sf32[34] = bx.z; sf32[35] = bx.active ? 1.0 : 0.0;
-    sf32[36] = bx.hx; sf32[37] = bx.hy; sf32[38] = bx.hz; sf32[39] = 0.085;
-    sf32[40] = bxR0[0]; sf32[41] = bxR0[1]; sf32[42] = bxR0[2]; sf32[43] = bx.vx;
-    sf32[44] = bxR1[0]; sf32[45] = bxR1[1]; sf32[46] = bxR1[2]; sf32[47] = bx.vy;
-    sf32[48] = bxR2[0]; sf32[49] = bxR2[1]; sf32[50] = bxR2[2]; sf32[51] = bx.vz;
-    su32[52] = MAX_EE_PAIRS; su32[53] = enableEE ? 1 : 0; su32[54] = 0; su32[55] = hasPinTargets ? 1 : 0;
-    sf32[56] = windX; sf32[57] = windY; sf32[58] = windZ; sf32[59] = windDrag;
-    sf32[60] = 1.0; sf32[61] = 1.0; sf32[62] = 0.35; sf32[63] = 0.0;
+    const simArr = packUniforms(SIM_PARAMS, {
+      num_verts: mesh.N, num_faces: mesh.F, num_hinges: mesh.H, num_edges: mesh.E,
+      dt, gravity: 9.81, damping: mesh.damping, mu,
+      bulk, stretch_slope: slope, contact_r: mesh.contactR, contact_k: mesh.contactK,
+      friction: mesh.friction, friction_eps: 0.01, query_radius: queryRadius, curv_thresh: spinMode,
+      pull_target: [st.pullTarget[0], st.pullTarget[1], st.pullTarget[2], st.pullActive ? 55.0 : 0.0],
+      pull_vertex: st.pullVertex, max_vt_pairs: MAX_VT_PAIRS, rest_excl_r2: mesh.restExclR2, hash_table_mask: HASH_TABLE_SIZE - 1,
+      sphere_pos: [sp.x, sp.y, sp.z, sp.r],
+      sphere_vel: [sp.vx, sp.vy, sp.vz, mesh.sdfK],
+      box_pos: [bx.x, bx.y, bx.z, bx.active ? 1.0 : 0.0],
+      box_half: [bx.hx, bx.hy, bx.hz, 0.085],
+      box_rot0: [bxR0[0], bxR0[1], bxR0[2], bx.vx],
+      box_rot1: [bxR1[0], bxR1[1], bxR1[2], bx.vy],
+      box_rot2: [bxR2[0], bxR2[1], bxR2[2], bx.vz],
+      ee_params: [MAX_EE_PAIRS, enableEE ? 1 : 0, 0, hasPinTargets ? 1 : 0],
+      wind_vec: [windX, windY, windZ, windDrag],
+      aniso_params: [1.0, 1.0, 0.35, 0.0],
+    });
     this.device.queue.writeBuffer(this.simUniformBuf, 0, simArr);
 
-    const datArr = new ArrayBuffer(128);
-    const du32 = new Uint32Array(datArr), df32 = new Float32Array(datArr);
-    du32[0] = mesh.N; du32[1] = mesh.F;
-    df32[2] = dt; df32[3] = gamma; df32[4] = 0.5 * gamma * queryRadius; df32[5] = sp.r;
-    df32[8] = sp.x; df32[9] = sp.y; df32[10] = sp.z; df32[11] = 0;
-    df32[12] = bx.x; df32[13] = bx.y; df32[14] = bx.z; df32[15] = bx.active ? 1.0 : 0.0;
-    df32[16] = bx.hx; df32[17] = bx.hy; df32[18] = bx.hz; df32[19] = 0;
-    df32[20] = bxR0[0]; df32[21] = bxR0[1]; df32[22] = bxR0[2]; df32[23] = 0;
-    df32[24] = bxR1[0]; df32[25] = bxR1[1]; df32[26] = bxR1[2]; df32[27] = 0;
-    df32[28] = bxR2[0]; df32[29] = bxR2[1]; df32[30] = bxR2[2]; df32[31] = 0;
+    const datArr = packUniforms(DAT_PARAMS, {
+      num_verts: mesh.N, num_faces: mesh.F, dt, gamma,
+      safe_radius: 0.5 * gamma * queryRadius, sphere_r: sp.r, floor_y: 0.0, num_capsules: 0,
+      sphere_pos: [sp.x, sp.y, sp.z, 0],
+      box_pos: [bx.x, bx.y, bx.z, bx.active ? 1.0 : 0.0],
+      box_half: [bx.hx, bx.hy, bx.hz, 0],
+      box_rot0: [bxR0[0], bxR0[1], bxR0[2], 0],
+      box_rot1: [bxR1[0], bxR1[1], bxR1[2], 0],
+      box_rot2: [bxR2[0], bxR2[1], bxR2[2], 0],
+    });
     this.device.queue.writeBuffer(this.datUniformBuf, 0, datArr);
 
     if (hasGpuRigid) {
@@ -2018,13 +2058,6 @@ class TinyNedoDemo {
 
     const wgV = Math.ceil(mesh.N / 64);
     const wgF = Math.ceil(mesh.F / 64);
-    const wgE = Math.ceil(Math.max(mesh.F, mesh.H) / 64);
-    const wgEdge = Math.ceil(mesh.E / 64);
-    const wgT = Math.ceil(mesh.T / 64);
-    const wgC = Math.ceil(mesh.C / 64);
-    const wgS2 = Math.ceil(Math.max(mesh.S2, 1) / 64);
-    const wgS2W = Math.ceil((Math.max(mesh.S2, 1) * 32) / 64);
-    const wgH = Math.ceil(HASH_TABLE_SIZE / 64);
 
     // ONE GPUCommandEncoder: VT+EE Broadphase + K x [Cloth/Tet Grad -> V-Cycle Tiny-NeDO -> VT+EE Planar-DAT] + Render!
     const enc = this.device.createCommandEncoder();
@@ -2036,83 +2069,41 @@ class TinyNedoDemo {
       for (let g = 0; g < bgs.length; g++) if (bgs[g]) cpass.setBindGroup(g, bgs[g]);
       cpass.dispatchWorkgroups(wg);
     };
-    const runInd = (pipe, bgs, byteOffset = 0) => {
-      cpass.setPipeline(pipe);
-      for (let g = 0; g < bgs.length; g++) if (bgs[g]) cpass.setBindGroup(g, bgs[g]);
-      cpass.dispatchWorkgroupsIndirect(this.indirectBuf, byteOffset);
-    };
 
     if (doSim) {
-      for (let s = 0; s < substeps; s++) {
-        run(this.pPrepare, this.bgs.prepare, wgV);
-
-        // VT Broadphase
-        run(this.pHashClear, this.bgs.hashClear, wgH);
-        run(this.pHashInsert, this.bgs.hashInsert, wgF);
-        run(this.pHashQuery, this.bgs.hashQuery, wgV);
-
-        // EE Broadphase (reuses hash_head after VT query finishes!)
-        if (enableEE) {
-          run(this.pHashClearEE, this.bgs.hashClearEE, wgH);
-          run(this.pHashInsertEE, this.bgs.hashInsertEE, wgEdge);
-          run(this.pHashQueryEE, this.bgs.hashQueryEE, wgEdge);
-        }
-        run(this.pBuildIndirect, [this.bgInd], 1);
-
-        // Advance ballistic gravity prediction through VT+EE Planar-DAT before iter 0
-        run(this.pDatInit, this.bgs.datInit, wgV);
-        runInd(this.pDatVtTrunc, this.bgs.datVtTrunc, 0);
-        if (enableEE) runInd(this.pDatEeTrunc, this.bgs.datEeTrunc, 16);
-        run(this.pDatApplyPred, this.bgs.datApplyPred, wgV);
-        if (hasGpuRigid) run(this.pRigidProject, this.bgs.rigidProject, wgV);
-        if (hasVoxelSdf) run(this.pVoxelSdfProject, this.bgs.voxelProject, wgV);
-
-        for (let k = 0; k < iterations; k++) {
-          run(this.pVertexGrad, this.bgs.vertexGrad, wgV);
-          if (mesh.F > 0 || mesh.H > 0) run(this.pElasticGrad, this.bgs.elasticGrad, wgE);
-          if (mesh.T > 0) run(this.pTetElastic, this.bgs.tetElastic, wgT);
+      // The solver step is shared with engine.js (step_sequence.js); the demo-only stages
+      // (GPU rigid bodies, voxel SDF obstacles, rods, tearing) go in through its hooks.
+      encodeSubsteps(cpass, this.stepStages(), {
+        verts: mesh.N, faces: mesh.F, hinges: mesh.H, edges: mesh.E, tets: mesh.T, clusters: mesh.C,
+        supers: this.isV3 ? mesh.S2 : 0, substeps, iterations,
+        broadphaseEvery: 0, enableEE, indirect: this.indirectBuf,
+      }, {
+        afterPredict: (run) => {
+          if (hasGpuRigid) run(this.pRigidProject, this.bgs.rigidProject, wgV);
+          if (hasVoxelSdf) run(this.pVoxelSdfProject, this.bgs.voxelProject, wgV);
+        },
+        afterElastic: (run) => {
           if (hasRods) run(this.pRodGrad, this.bgs.rodGrad, Math.ceil(Math.max(mesh.rods.numSegs, mesh.rods.numBends) / 64));
-          if (mesh.F > 0) runInd(this.pVtContactGrad, this.bgs.vtContactGrad, 0);
-          if (enableEE) runInd(this.pEeContactGrad, this.bgs.eeContactGrad, 16);
+        },
+        afterContact: (run) => {
           if (hasGpuRigid) {
             run(this.pRigidClear, this.bgs.rigidClear, 1);
             run(this.pRigidCouple, this.bgs.rigidCouple, wgV);
           }
           if (hasVoxelSdf) run(this.pVoxelSdfGrad, this.bgs.voxelGrad, wgV);
-
-          // Tiny-NeDO v3 (3-Level Multigrid V-Cycle + f16 SRAM Cache!)
-          run(this.pNedoReduce, this.bgs.nedoReduce, wgV);
-          run(this.pNedoEncode, this.bgs.nedoEncode, wgV);
-          run(this.pNedoRestrict, this.bgs.nedoRestrict, wgV);
-          run(this.pNedoCoarse1, this.bgs.nedoCoarse1, wgC);
-          if (this.isV3 && mesh.S2 > 0) {
-            run(this.pSuperClear, this.bgs.superClear, wgS2W);
-            run(this.pSuperRestrict, this.bgs.superRestrict, wgC);
-            run(this.pSuperHop1, this.bgs.superHop1, wgS2);
-            run(this.pSuperHop2, this.bgs.superHop2, wgS2);
-            run(this.pSuperProlong, this.bgs.superProlong, wgC);
-          }
-          run(this.pNedoCoarse2, this.bgs.nedoCoarse2, wgC);
-          run(this.pNedoProlong, this.bgs.nedoProlong, wgV);
-          run(this.pNedoUpdate, this.bgs.nedoUpdate, wgV);
-          run(this.pNedoFinish, this.bgs.nedoFinish, wgV);
-
-          // VT + EE Planar-DAT truncation + actual displacement history
-          run(this.pDatInit, this.bgs.datInit, wgV);
-          runInd(this.pDatVtTrunc, this.bgs.datVtTrunc, 0);
-          if (enableEE) runInd(this.pDatEeTrunc, this.bgs.datEeTrunc, 16);
-          run(this.pDatApply, this.bgs.datApply, wgV);
+        },
+        afterApply: (run) => {
           if (hasGpuRigid) run(this.pRigidProject, this.bgs.rigidProject, wgV);
           if (hasVoxelSdf) run(this.pVoxelSdfProject, this.bgs.voxelProject, wgV);
-          run(this.pDatCommitScale, this.bgs.datCommitScale, 1);
-        }
-        run(this.pFinishStep, this.bgs.finishStep, wgV);
-        if (hasGpuRigid) run(this.pRigidIntegrate, this.bgs.rigidIntegrate, 1);
-        if (hasTearPlastic) {
-          run(this.pTearPlastic, this.bgs.tearPlastic, wgF);
-          if (mesh.H > 0) run(this.pTearHinges, this.bgs.tearHinges, Math.ceil(mesh.H / 64));
-        }
-      }
+        },
+        afterSubstep: (run) => {
+          if (hasGpuRigid) run(this.pRigidIntegrate, this.bgs.rigidIntegrate, 1);
+          if (hasTearPlastic) {
+            run(this.pTearPlastic, this.bgs.tearPlastic, wgF);
+            if (mesh.H > 0) run(this.pTearHinges, this.bgs.tearHinges, Math.ceil(mesh.H / 64));
+          }
+        },
+      });
     }
 
     if (hasRods) {

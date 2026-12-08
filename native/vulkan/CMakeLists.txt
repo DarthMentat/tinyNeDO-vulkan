@@ -108,7 +108,7 @@ target_compile_features(tinynedo_imgui PUBLIC cxx_std_17)
 target_include_directories(tinynedo_imgui PUBLIC "${IMGUI_DIR}" "${IMGUI_DIR}/backends" "${VK_INC}")
 target_link_libraries(tinynedo_imgui PUBLIC glfw Vulkan::Vulkan)
 
-set(TINYNEDO_APPS bench_vulkan bench_scenes_vulkan test_parity_vulkan demo_vulkan)
+set(TINYNEDO_APPS bench_vulkan bench_scenes_vulkan test_parity_vulkan conformance_vulkan demo_vulkan)
 foreach(APP IN LISTS TINYNEDO_APPS)
     add_executable(${APP} "${APP}.cpp")
     target_link_libraries(${APP} PRIVATE tinynedo_vulkan)

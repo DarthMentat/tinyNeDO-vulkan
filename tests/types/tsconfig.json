@@ -1,0 +1,25 @@
+{
+  // Compile-only: type-checks the hand-written declarations (engine.d.ts, step_sequence.d.ts,
+  // uniforms.d.ts, packages/three/src/index.d.ts), the generated packages/three/dist/index.d.ts,
+  // and usage.ts written against them. Run: npm ci && npx tsc -p .
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "node",
+    "lib": ["ES2022", "DOM"],
+    "types": ["@webgpu/types"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": false,
+    "forceConsistentCasingInFileNames": true
+  },
+  "files": [
+    "three-stub.d.ts",
+    "usage.ts",
+    "../../engine.d.ts",
+    "../../step_sequence.d.ts",
+    "../../uniforms.d.ts",
+    "../../packages/three/src/index.d.ts",
+    "../../packages/three/dist/index.d.ts"
+  ]
+}
