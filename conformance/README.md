@@ -32,6 +32,9 @@ make -C native/metal conformance                     # metal-scalar, metal-mma
 node conformance/compare.mjs --require metal-scalar,metal-mma,webgpu-f32,webgpu-f32_w16
 ```
 
+CI runs these steps on GitHub's macOS runner, an Apple M1 virtual machine whose Metal device
+is "Apple Paravirtual device".
+
 ## What is covered
 
 | Backend variant | What runs | Weights | Activations |
@@ -175,12 +178,12 @@ when all of it matches:
 A hash recorded for another platform is never compared, so a developer machine cannot fail
 on CI's hashes or the other way round. CI runs with `--strict-fingerprints`: two runs on
 different GitHub runners (attempts 1 and 2 of the same workflow run) produced byte-identical
-result files, so any difference there is a real change in the output. Two later runs on
-different CPU models (AMD EPYC 9V45 and 9V74) also gave the same 36 hashes. The CPU model
-stays in the key anyway: llvmpipe compiles for the host CPU's features, and two samples do
-not show that every model gives the same bits. GitHub assigns several CPU models, so strict
-checking only applies on a recorded one. A run on another model passes with a warning, and
-recording its report adds that model.
+result files, so any difference there is a real change in the output. Later runs on
+three CPU models (AMD EPYC 7763, 9V45 and 9V74; Zen 3 to Zen 5) also gave the same 36
+hashes. The CPU model stays in the key anyway: llvmpipe compiles for the host CPU's features,
+and three AMD models do not show that every x86 CPU gives the same bits. GitHub assigns
+several CPU models, so strict checking only applies on a recorded one (7763 and 9V74 so far).
+A run on another model passes with a warning, and recording its report adds that model.
 
 After an intended solver change, the goldens and fingerprints need re-recording:
 
@@ -286,8 +289,12 @@ variant to `--require` in `run.sh` or the CI job that runs it.
   golden computed with the same FP16 rounding.
 - **Tearing and plasticity, rods, voxel SDF colliders, two-way rigid coupling.** They need
   per-frame host logic that `demo.js` and the native demos each implement separately.
-- **`demo.js`**, which carries its own copy of the step orchestration, and **`engine.ts`**,
-  an unchecked mirror of `engine.js`.
+- **`demo.js`'s own configuration.** It shares the uniform layouts (`uniforms.js`) and the
+  step's dispatch order (`step_sequence.js`) with `engine.js`, so the unit tests check those.
+  But it builds contact pairs once per substep, where `engine.js` rebuilds them every 4
+  iterations, and it uses a different Planar-DAT safe radius, so no scene runs its settings.
+- **`engine.ts`**, a typed mirror of `engine.js`. It shares the same two modules, but nothing
+  runs it or type-checks it on CI.
 - **CUDA, Unity, Godot and Unreal.**
 - **The cooperative-matrix Vulkan paths** on CI (they need hardware support), and Vulkan on
   any real GPU.

@@ -156,6 +156,7 @@ jobs:
           node --check mesh.js
           node --check mesh_io.js
           node --check uniforms.js
+          node --check step_sequence.js
           node --check engine.js
           node --check demo.js
           node --check packages/three/src/index.js
@@ -163,10 +164,10 @@ jobs:
           node --check packages/three/three-pr/examples/jsm/physics/TinyNedoPhysics.js
           for f in conformance/*.mjs conformance/lib/*.mjs; do node --check "$f"; done
 
-      - name: Unit tests (uniform layouts vs WGSL structs)
+      - name: Unit tests (uniform layouts vs WGSL structs, step sequence)
         run: node --test "tests/*.test.mjs"
 
-      # dist/index.js bundles mesh.js, uniforms.js and engine.js; it must be rebuilt with them.
+      # dist/index.js bundles mesh.js, uniforms.js, step_sequence.js and engine.js; it must be rebuilt with them.
       - name: packages/three bundle is up to date
         run: |
           node packages/three/build.mjs

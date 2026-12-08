@@ -17,13 +17,11 @@ import {
 } from "./mesh.js";
 import { loadMeshFile, normalizeMesh, packObstacleMeshBuffers } from "./mesh_io.js";
 import { SIM_PARAMS, DAT_PARAMS, packUniforms } from "./uniforms.js";
+import { HASH_TABLE_SIZE, MAX_VT_PAIRS, MAX_EE_PAIRS, encodeSubsteps } from "./step_sequence.js";
 
 const EXPECTED_V3_WEIGHTS = 13384;
 const EXPECTED_V2_WEIGHTS = 11272;
 const EXPECTED_V1_WEIGHTS = 9160;
-const HASH_TABLE_SIZE = 16384;
-const MAX_VT_PAIRS = 65536;
-const MAX_EE_PAIRS = 65536;
 
 // --- Minimal 3D Linear Algebra (Column-Major Mat4 for WGSL) ---
 function vec3Sub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
@@ -1779,6 +1777,48 @@ class TinyNedoDemo {
     });
   }
 
+  /** Pipeline and bind groups for each stage of step_sequence.js (bind groups change with the scene). */
+  stepStages() {
+    const b = this.bgs;
+    return {
+      prepare: [this.pPrepare, b.prepare],
+      hashClear: [this.pHashClear, b.hashClear],
+      hashInsert: [this.pHashInsert, b.hashInsert],
+      hashQuery: [this.pHashQuery, b.hashQuery],
+      hashClearEE: [this.pHashClearEE, b.hashClearEE],
+      hashInsertEE: [this.pHashInsertEE, b.hashInsertEE],
+      hashQueryEE: [this.pHashQueryEE, b.hashQueryEE],
+      buildIndirect: [this.pBuildIndirect, [this.bgInd]],
+      datInit: [this.pDatInit, b.datInit],
+      datVtPred: [this.pDatVtTrunc, b.datVtTrunc],
+      datEePred: [this.pDatEeTrunc, b.datEeTrunc],
+      datApplyPred: [this.pDatApplyPred, b.datApplyPred],
+      vertexGrad: [this.pVertexGrad, b.vertexGrad],
+      elasticGrad: [this.pElasticGrad, b.elasticGrad],
+      tetElastic: [this.pTetElastic, b.tetElastic],
+      vtContactGrad: [this.pVtContactGrad, b.vtContactGrad],
+      eeContactGrad: [this.pEeContactGrad, b.eeContactGrad],
+      nedoReduce: [this.pNedoReduce, b.nedoReduce],
+      nedoEncode: [this.pNedoEncode, b.nedoEncode],
+      nedoRestrict: [this.pNedoRestrict, b.nedoRestrict],
+      nedoCoarse1: [this.pNedoCoarse1, b.nedoCoarse1],
+      superClear: [this.pSuperClear, b.superClear],
+      superRestrict: [this.pSuperRestrict, b.superRestrict],
+      superHop1: [this.pSuperHop1, b.superHop1],
+      superHop2: [this.pSuperHop2, b.superHop2],
+      superProlong: [this.pSuperProlong, b.superProlong],
+      nedoCoarse2: [this.pNedoCoarse2, b.nedoCoarse2],
+      nedoProlong: [this.pNedoProlong, b.nedoProlong],
+      nedoUpdate: [this.pNedoUpdate, b.nedoUpdate],
+      nedoFinish: [this.pNedoFinish, b.nedoFinish],
+      datVt: [this.pDatVtTrunc, b.datVtTrunc],
+      datEe: [this.pDatEeTrunc, b.datEeTrunc],
+      datApply: [this.pDatApply, b.datApply],
+      datCommitScale: [this.pDatCommitScale, b.datCommitScale],
+      finishStep: [this.pFinishStep, b.finishStep],
+    };
+  }
+
   frame(width, height, forceStep = false) {
     this.ensureDepth(width, height);
     const mesh = this.mesh;
@@ -2018,13 +2058,6 @@ class TinyNedoDemo {
 
     const wgV = Math.ceil(mesh.N / 64);
     const wgF = Math.ceil(mesh.F / 64);
-    const wgE = Math.ceil(Math.max(mesh.F, mesh.H) / 64);
-    const wgEdge = Math.ceil(mesh.E / 64);
-    const wgT = Math.ceil(mesh.T / 64);
-    const wgC = Math.ceil(mesh.C / 64);
-    const wgS2 = Math.ceil(Math.max(mesh.S2, 1) / 64);
-    const wgS2W = Math.ceil((Math.max(mesh.S2, 1) * 32) / 64);
-    const wgH = Math.ceil(HASH_TABLE_SIZE / 64);
 
     // ONE GPUCommandEncoder: VT+EE Broadphase + K x [Cloth/Tet Grad -> V-Cycle Tiny-NeDO -> VT+EE Planar-DAT] + Render!
     const enc = this.device.createCommandEncoder();
@@ -2036,83 +2069,41 @@ class TinyNedoDemo {
       for (let g = 0; g < bgs.length; g++) if (bgs[g]) cpass.setBindGroup(g, bgs[g]);
       cpass.dispatchWorkgroups(wg);
     };
-    const runInd = (pipe, bgs, byteOffset = 0) => {
-      cpass.setPipeline(pipe);
-      for (let g = 0; g < bgs.length; g++) if (bgs[g]) cpass.setBindGroup(g, bgs[g]);
-      cpass.dispatchWorkgroupsIndirect(this.indirectBuf, byteOffset);
-    };
 
     if (doSim) {
-      for (let s = 0; s < substeps; s++) {
-        run(this.pPrepare, this.bgs.prepare, wgV);
-
-        // VT Broadphase
-        run(this.pHashClear, this.bgs.hashClear, wgH);
-        run(this.pHashInsert, this.bgs.hashInsert, wgF);
-        run(this.pHashQuery, this.bgs.hashQuery, wgV);
-
-        // EE Broadphase (reuses hash_head after VT query finishes!)
-        if (enableEE) {
-          run(this.pHashClearEE, this.bgs.hashClearEE, wgH);
-          run(this.pHashInsertEE, this.bgs.hashInsertEE, wgEdge);
-          run(this.pHashQueryEE, this.bgs.hashQueryEE, wgEdge);
-        }
-        run(this.pBuildIndirect, [this.bgInd], 1);
-
-        // Advance ballistic gravity prediction through VT+EE Planar-DAT before iter 0
-        run(this.pDatInit, this.bgs.datInit, wgV);
-        runInd(this.pDatVtTrunc, this.bgs.datVtTrunc, 0);
-        if (enableEE) runInd(this.pDatEeTrunc, this.bgs.datEeTrunc, 16);
-        run(this.pDatApplyPred, this.bgs.datApplyPred, wgV);
-        if (hasGpuRigid) run(this.pRigidProject, this.bgs.rigidProject, wgV);
-        if (hasVoxelSdf) run(this.pVoxelSdfProject, this.bgs.voxelProject, wgV);
-
-        for (let k = 0; k < iterations; k++) {
-          run(this.pVertexGrad, this.bgs.vertexGrad, wgV);
-          if (mesh.F > 0 || mesh.H > 0) run(this.pElasticGrad, this.bgs.elasticGrad, wgE);
-          if (mesh.T > 0) run(this.pTetElastic, this.bgs.tetElastic, wgT);
+      // The solver step is shared with engine.js (step_sequence.js); the demo-only stages
+      // (GPU rigid bodies, voxel SDF obstacles, rods, tearing) go in through its hooks.
+      encodeSubsteps(cpass, this.stepStages(), {
+        verts: mesh.N, faces: mesh.F, hinges: mesh.H, edges: mesh.E, tets: mesh.T, clusters: mesh.C,
+        supers: this.isV3 ? mesh.S2 : 0, substeps, iterations,
+        broadphaseEvery: 0, enableEE, indirect: this.indirectBuf,
+      }, {
+        afterPredict: (run) => {
+          if (hasGpuRigid) run(this.pRigidProject, this.bgs.rigidProject, wgV);
+          if (hasVoxelSdf) run(this.pVoxelSdfProject, this.bgs.voxelProject, wgV);
+        },
+        afterElastic: (run) => {
           if (hasRods) run(this.pRodGrad, this.bgs.rodGrad, Math.ceil(Math.max(mesh.rods.numSegs, mesh.rods.numBends) / 64));
-          if (mesh.F > 0) runInd(this.pVtContactGrad, this.bgs.vtContactGrad, 0);
-          if (enableEE) runInd(this.pEeContactGrad, this.bgs.eeContactGrad, 16);
+        },
+        afterContact: (run) => {
           if (hasGpuRigid) {
             run(this.pRigidClear, this.bgs.rigidClear, 1);
             run(this.pRigidCouple, this.bgs.rigidCouple, wgV);
           }
           if (hasVoxelSdf) run(this.pVoxelSdfGrad, this.bgs.voxelGrad, wgV);
-
-          // Tiny-NeDO v3 (3-Level Multigrid V-Cycle + f16 SRAM Cache!)
-          run(this.pNedoReduce, this.bgs.nedoReduce, wgV);
-          run(this.pNedoEncode, this.bgs.nedoEncode, wgV);
-          run(this.pNedoRestrict, this.bgs.nedoRestrict, wgV);
-          run(this.pNedoCoarse1, this.bgs.nedoCoarse1, wgC);
-          if (this.isV3 && mesh.S2 > 0) {
-            run(this.pSuperClear, this.bgs.superClear, wgS2W);
-            run(this.pSuperRestrict, this.bgs.superRestrict, wgC);
-            run(this.pSuperHop1, this.bgs.superHop1, wgS2);
-            run(this.pSuperHop2, this.bgs.superHop2, wgS2);
-            run(this.pSuperProlong, this.bgs.superProlong, wgC);
-          }
-          run(this.pNedoCoarse2, this.bgs.nedoCoarse2, wgC);
-          run(this.pNedoProlong, this.bgs.nedoProlong, wgV);
-          run(this.pNedoUpdate, this.bgs.nedoUpdate, wgV);
-          run(this.pNedoFinish, this.bgs.nedoFinish, wgV);
-
-          // VT + EE Planar-DAT truncation + actual displacement history
-          run(this.pDatInit, this.bgs.datInit, wgV);
-          runInd(this.pDatVtTrunc, this.bgs.datVtTrunc, 0);
-          if (enableEE) runInd(this.pDatEeTrunc, this.bgs.datEeTrunc, 16);
-          run(this.pDatApply, this.bgs.datApply, wgV);
+        },
+        afterApply: (run) => {
           if (hasGpuRigid) run(this.pRigidProject, this.bgs.rigidProject, wgV);
           if (hasVoxelSdf) run(this.pVoxelSdfProject, this.bgs.voxelProject, wgV);
-          run(this.pDatCommitScale, this.bgs.datCommitScale, 1);
-        }
-        run(this.pFinishStep, this.bgs.finishStep, wgV);
-        if (hasGpuRigid) run(this.pRigidIntegrate, this.bgs.rigidIntegrate, 1);
-        if (hasTearPlastic) {
-          run(this.pTearPlastic, this.bgs.tearPlastic, wgF);
-          if (mesh.H > 0) run(this.pTearHinges, this.bgs.tearHinges, Math.ceil(mesh.H / 64));
-        }
-      }
+        },
+        afterSubstep: (run) => {
+          if (hasGpuRigid) run(this.pRigidIntegrate, this.bgs.rigidIntegrate, 1);
+          if (hasTearPlastic) {
+            run(this.pTearPlastic, this.bgs.tearPlastic, wgF);
+            if (mesh.H > 0) run(this.pTearHinges, this.bgs.tearHinges, Math.ceil(mesh.H / 64));
+          }
+        },
+      });
     }
 
     if (hasRods) {
