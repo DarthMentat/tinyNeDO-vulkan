@@ -127,6 +127,9 @@ struct TinyNedoVulkanSolver {
     float timestampPeriodNs = 1.0f;
     std::string deviceName;
     bool hasCoopMat = false;
+    bool hasCoopMat2 = false;
+    uint32_t coopSubgroupSize = 0;
+    int preferredMode = TINYNEDO_VK_MODE_SCALAR_F16;
     bool hasSuper = false;
     bool ownsDevice = true;
 
@@ -164,18 +167,28 @@ struct TinyNedoVulkanSolver {
     // Pipelines
     ComputePipe pPrepare, pVertexGrad, pClothGrad, pTetGrad, pBroadphase, pDatTrunc, pDatOps, pFinishStep;
     ComputePipe pRigid, pVoxelSdf, pTear, pRod;
-    ComputePipe pReduce, pEncode, pEncodeCoopMat, pRestrict, pCoarse1, pSuper, pCoarse2, pProlong;
-    ComputePipe pUpdateRepo, pUpdateScalar, pUpdateCoopMat, pFinish;
+    ComputePipe pReduce, pEncode, pEncodeCoopMat, pEncodeCoopMat2, pRestrict, pCoarse1, pSuper, pCoarse2, pProlong;
+    ComputePipe pUpdateRepo, pUpdateScalar, pUpdateCoopMat, pUpdateCoopMat2, pFinish;
 
     // Reusable command buffers
-    VkCommandBuffer cmdFwd[3] = {};
-    VkCommandBuffer cmdStep[3] = {};
+    VkCommandBuffer cmdFwd[TINYNEDO_VK_MODE_COUNT] = {};
+    VkCommandBuffer cmdStep[TINYNEDO_VK_MODE_COUNT] = {};
     VkCommandBuffer cmdGradOnly = VK_NULL_HANDLE;
     VkCommandBuffer cmdRibbons = VK_NULL_HANDLE;
-    uint32_t cachedSubsteps[3] = {0, 0, 0};
-    uint32_t cachedIters[3] = {0, 0, 0};
-    uint32_t cachedFlags[3] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    uint32_t cachedSubsteps[TINYNEDO_VK_MODE_COUNT] = {};
+    uint32_t cachedIters[TINYNEDO_VK_MODE_COUNT] = {};
+    uint32_t cachedFlags[TINYNEDO_VK_MODE_COUNT] = {};
 };
+
+static int resolveMode(const TinyNedoVulkanSolver* s, int mode) {
+    if (mode == TINYNEDO_VK_MODE_AUTO) return s->preferredMode;
+    mode = std::clamp(mode, 0, int(TINYNEDO_VK_MODE_COUNT) - 1);
+    if (mode == TINYNEDO_VK_MODE_COOPMAT2 && !s->hasCoopMat2)
+        return s->hasCoopMat ? TINYNEDO_VK_MODE_COOPMAT : TINYNEDO_VK_MODE_SCALAR_F16;
+    if (mode == TINYNEDO_VK_MODE_COOPMAT && !s->hasCoopMat)
+        return TINYNEDO_VK_MODE_SCALAR_F16;
+    return mode;
+}
 
 static uint32_t findMemType(VkPhysicalDevice phys, uint32_t typeBits, VkMemoryPropertyFlags req) {
     VkPhysicalDeviceMemoryProperties mp;
@@ -389,6 +402,27 @@ static inline void cmdDispatchIndirect(VkCommandBuffer cmd, const ComputePipe& c
     vkCmdDispatchIndirect(cmd, indBuf, offset);
 }
 
+static void recordEncode(TinyNedoVulkanSolver* s, VkCommandBuffer cmd, int mode, const NedoPC& pc) {
+    uint32_t matrixGroups = (s->N + 31u) / 32u;
+    if (mode == TINYNEDO_VK_MODE_COOPMAT2 && s->hasCoopMat2)
+        cmdDispatch(cmd, s->pEncodeCoopMat2, matrixGroups, &pc, sizeof(pc));
+    else if (mode == TINYNEDO_VK_MODE_COOPMAT && s->hasCoopMat)
+        cmdDispatch(cmd, s->pEncodeCoopMat, matrixGroups, &pc, sizeof(pc));
+    else
+        cmdDispatch(cmd, s->pEncode, (s->N + 63u) / 64u, &pc, sizeof(pc));
+}
+
+static void recordUpdate(TinyNedoVulkanSolver* s, VkCommandBuffer cmd, int mode, const NedoPC& pc) {
+    uint32_t matrixGroups = (s->N + 31u) / 32u;
+    if (mode == TINYNEDO_VK_MODE_COOPMAT2 && s->hasCoopMat2)
+        cmdDispatch(cmd, s->pUpdateCoopMat2, matrixGroups, &pc, sizeof(pc));
+    else if (mode == TINYNEDO_VK_MODE_COOPMAT && s->hasCoopMat)
+        cmdDispatch(cmd, s->pUpdateCoopMat, matrixGroups, &pc, sizeof(pc));
+    else
+        cmdDispatch(cmd, mode == TINYNEDO_VK_MODE_REPO_GLSL450 ? s->pUpdateRepo : s->pUpdateScalar,
+            (s->N + 63u) / 64u, &pc, sizeof(pc));
+}
+
 static void recordNedoForward(TinyNedoVulkanSolver* s, VkCommandBuffer cmd, int mode) {
     NedoPC pc{s->N, s->reduceParts, s->C, 0u};
     uint32_t gV = (s->N + 63u) / 64u;
@@ -397,13 +431,8 @@ static void recordNedoForward(TinyNedoVulkanSolver* s, VkCommandBuffer cmd, int 
     cmdDispatch(cmd, s->pReduce, gV, &pc, sizeof(pc));
     cmdBarrier(cmd);
 
-    // 2. Encode (CoopMat XMX uses 32 verts/WG = 1 batch/subgroup)
-    uint32_t gV32 = (s->N + 31u) / 32u;
-    if (mode == TINYNEDO_VK_MODE_COOPMAT_XMX && s->hasCoopMat) {
-        cmdDispatch(cmd, s->pEncodeCoopMat, gV32, &pc, sizeof(pc));
-    } else {
-        cmdDispatch(cmd, s->pEncode, gV, &pc, sizeof(pc));
-    }
+    // 2. Encode
+    recordEncode(s, cmd, mode, pc);
     cmdBarrier(cmd);
 
     // 3. Restrict -> Coarse1 (+ parallel super clear) -> [Optional v3 Level-3 Super-Coarse] -> Coarse2 -> Prolong
@@ -432,14 +461,8 @@ static void recordNedoForward(TinyNedoVulkanSolver* s, VkCommandBuffer cmd, int 
     cmdBarrier(cmd);
     // Note: prolong (h0_buf + coarse_out[cluster_id]) is fused directly into Stage-3 update!
 
-    // 4. Stage-3 Update (Repo GLSL450 vs Scalar FP16 SRAM vs CoopMat XMX)
-    if (mode == TINYNEDO_VK_MODE_REPO_GLSL450) {
-        cmdDispatch(cmd, s->pUpdateRepo, gV, &pc, sizeof(pc));
-    } else if (mode == TINYNEDO_VK_MODE_COOPMAT_XMX && s->hasCoopMat) {
-        cmdDispatch(cmd, s->pUpdateCoopMat, gV32, &pc, sizeof(pc));
-    } else {
-        cmdDispatch(cmd, s->pUpdateScalar, gV, &pc, sizeof(pc));
-    }
+    // 4. Stage-3 Update
+    recordUpdate(s, cmd, mode, pc);
     cmdBarrier(cmd);
 
     // 5. Finish
@@ -629,42 +652,102 @@ static void initSolverResources(
     const char* weights_f16_path,
     const char* spv_dir
 );
+static void selectPreferredMode(TinyNedoVulkanSolver* s, const float* pinned);
 
-static bool deviceSupportsCoopMat8x16x16(VkInstance inst, VkPhysicalDevice phys) {
+static int queryMatrixFeatures(VkInstance inst, VkPhysicalDevice phys, uint32_t& subgroupSize, uint32_t preferredSubgroup = 0) {
+    subgroupSize = 0;
+    uint32_t extCount = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &extCount, nullptr));
+    std::vector<VkExtensionProperties> exts(extCount);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &extCount, exts.data()));
+    bool hasKHR = false, hasNV = false;
+    for (const auto& e : exts) {
+        hasKHR |= std::strcmp(e.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0;
+        hasNV |= std::strcmp(e.extensionName, VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME) == 0;
+    }
+    if (!hasKHR) return 0;
+
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+    VkPhysicalDeviceCooperativeMatrix2FeaturesNV fnv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV};
     f13.pNext = &fcm;
+    fcm.pNext = hasNV ? &fnv : nullptr;
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     f2.pNext = &f13;
     vkGetPhysicalDeviceFeatures2(phys, &f2);
-    if (!f13.subgroupSizeControl || !f13.computeFullSubgroups || !fcm.cooperativeMatrix) return false;
+    if (!f13.subgroupSizeControl || !f13.computeFullSubgroups || !fcm.cooperativeMatrix) return 0;
 
     VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+    VkPhysicalDeviceCooperativeMatrix2PropertiesNV pnv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_PROPERTIES_NV};
     VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     p2.pNext = &p13;
+    p13.pNext = hasNV ? &pnv : nullptr;
     vkGetPhysicalDeviceProperties2(phys, &p2);
-    if (p13.minSubgroupSize > 16 || p13.maxSubgroupSize < 16 ||
-        (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) == 0) return false;
+    if (p2.properties.limits.maxComputeSharedMemorySize < 25160) return 0;
+    if ((p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) == 0) return 0;
+    bool subgroup16 = p13.minSubgroupSize <= 16 && p13.maxSubgroupSize >= 16;
+    bool subgroup32 = p13.minSubgroupSize <= 32 && p13.maxSubgroupSize >= 32;
+    subgroupSize = preferredSubgroup == 32 && subgroup32 ? 32u : (subgroup16 ? 16u : (subgroup32 ? 32u : 0u));
+    if (subgroupSize == 0) return 0;
 
-    if (inst == VK_NULL_HANDLE) return true;
+    // Shared-device callers already queried the shapes before enabling these flags.
+    bool hasShape = inst == VK_NULL_HANDLE;
     auto fn = (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)
-        vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
-    if (!fn) return false;
-    uint32_t cnt = 0;
-    if (fn(phys, &cnt, nullptr) != VK_SUCCESS || cnt == 0) return false;
-    std::vector<VkCooperativeMatrixPropertiesKHR> props(cnt, {VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
-    if (fn(phys, &cnt, props.data()) != VK_SUCCESS) return false;
-    for (const auto& m : props) {
-        if (m.MSize == 8 && m.NSize == 16 && m.KSize == 16 &&
-            m.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
-            m.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
-            m.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
-            m.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
-            m.scope == VK_SCOPE_SUBGROUP_KHR) {
-            return true;
+        (inst ? vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR") : nullptr);
+    if (inst) {
+        if (!fn) return 0;
+        uint32_t cnt = 0;
+        VK_CHECK(fn(phys, &cnt, nullptr));
+        std::vector<VkCooperativeMatrixPropertiesKHR> props(cnt, {VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
+        VK_CHECK(fn(phys, &cnt, props.data()));
+        for (const auto& m : props) {
+            if (m.NSize != 16 || m.KSize != 16 ||
+                m.AType != VK_COMPONENT_TYPE_FLOAT16_KHR ||
+                m.BType != VK_COMPONENT_TYPE_FLOAT16_KHR ||
+                m.CType != VK_COMPONENT_TYPE_FLOAT32_KHR ||
+                m.ResultType != VK_COMPONENT_TYPE_FLOAT32_KHR ||
+                m.scope != VK_SCOPE_SUBGROUP_KHR || m.saturatingAccumulation) continue;
+            if (m.MSize == 8 && subgroup16) {
+                subgroupSize = 16;
+                hasShape = true;
+                break;
+            }
+            if (m.MSize == 16 && subgroup32) {
+                subgroupSize = 32;
+                hasShape = true;
+            }
         }
     }
-    return false;
+    if (!hasShape) { subgroupSize = 0; return 0; }
+    int result = TINYNEDO_VK_MATRIX_COOPMAT;
+    if (subgroupSize == 32) result |= TINYNEDO_VK_MATRIX_SUBGROUP32;
+    if (!hasNV || !subgroup32 || !fnv.cooperativeMatrixFlexibleDimensions ||
+        pnv.cooperativeMatrixFlexibleDimensionsMaxDimension < 64) return result;
+    if (!inst) return result | TINYNEDO_VK_MATRIX_COOPMAT2;
+
+    auto flexible = (PFN_vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV)
+        vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV");
+    if (!flexible) return result;
+    uint32_t count = 0;
+    VK_CHECK(flexible(phys, &count, nullptr));
+    std::vector<VkCooperativeMatrixFlexibleDimensionsPropertiesNV> props(count,
+        {VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_FLEXIBLE_DIMENSIONS_PROPERTIES_NV});
+    VK_CHECK(flexible(phys, &count, props.data()));
+    for (const auto& m : props) {
+        if (m.MGranularity && m.NGranularity && m.KGranularity &&
+            16u % m.MGranularity == 0 && 32u % m.NGranularity == 0 && 16u % m.KGranularity == 0 &&
+            m.AType == VK_COMPONENT_TYPE_FLOAT16_KHR && m.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+            m.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && m.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+            m.scope == VK_SCOPE_SUBGROUP_KHR && !m.saturatingAccumulation)
+            return result | TINYNEDO_VK_MATRIX_COOPMAT2;
+    }
+    return result;
+}
+
+int tinynedo_vulkan_matrix_features(void* vk_instance, void* vk_physical_device) {
+    uint32_t subgroupSize = 0;
+    return queryMatrixFeatures(reinterpret_cast<VkInstance>(vk_instance),
+        reinterpret_cast<VkPhysicalDevice>(vk_physical_device), subgroupSize);
 }
 
 TinyNedoVulkanSolver* tinynedo_vulkan_create(
@@ -697,17 +780,9 @@ TinyNedoVulkanSolver* tinynedo_vulkan_create(
     s->deviceName = props.deviceName;
     s->timestampPeriodNs = props.limits.timestampPeriod;
 
-    // Check extensions
-    uint32_t extCnt = 0;
-    vkEnumerateDeviceExtensionProperties(s->phys, nullptr, &extCnt, nullptr);
-    std::vector<VkExtensionProperties> exts(extCnt);
-    vkEnumerateDeviceExtensionProperties(s->phys, nullptr, &extCnt, exts.data());
-    auto hasExt = [&](const char* name) {
-        for (auto& e : exts) if (std::strcmp(e.extensionName, name) == 0) return true;
-        return false;
-    };
-    s->hasCoopMat = hasExt(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) &&
-                    deviceSupportsCoopMat8x16x16(s->inst, s->phys);
+    int matrixFeatures = queryMatrixFeatures(s->inst, s->phys, s->coopSubgroupSize);
+    s->hasCoopMat = (matrixFeatures & TINYNEDO_VK_MATRIX_COOPMAT) != 0;
+    s->hasCoopMat2 = (matrixFeatures & TINYNEDO_VK_MATRIX_COOPMAT2) != 0;
 
     // Queue family
     uint32_t qfCnt = 0;
@@ -726,13 +801,17 @@ TinyNedoVulkanSolver* tinynedo_vulkan_create(
 
     std::vector<const char*> devExts = {VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME};
     if (s->hasCoopMat) devExts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    if (s->hasCoopMat2) devExts.push_back(VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME);
 
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT atomicFloatFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
     atomicFloatFeat.shaderBufferFloat32AtomicAdd = VK_TRUE;
 
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+    VkPhysicalDeviceCooperativeMatrix2FeaturesNV cm2Feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV};
     cmFeat.cooperativeMatrix = VK_TRUE;
-    cmFeat.pNext = &atomicFloatFeat;
+    cmFeat.pNext = s->hasCoopMat2 ? (void*)&cm2Feat : (void*)&atomicFloatFeat;
+    cm2Feat.cooperativeMatrixFlexibleDimensions = s->hasCoopMat2 ? VK_TRUE : VK_FALSE;
+    cm2Feat.pNext = &atomicFloatFeat;
 
     VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     v13.subgroupSizeControl = s->hasCoopMat ? VK_TRUE : VK_FALSE;
@@ -769,7 +848,7 @@ TinyNedoVulkanSolver* tinynedo_vulkan_create_with_device(
     void* vk_device,
     void* vk_queue,
     uint32_t queue_family_index,
-    int has_coopmat,
+    int matrix_features,
     const TinyNedoVulkanMeshDesc* mesh,
     const char* weights_f16_path,
     const char* spv_dir
@@ -785,7 +864,10 @@ TinyNedoVulkanSolver* tinynedo_vulkan_create_with_device(
     s->dev = reinterpret_cast<VkDevice>(vk_device);
     s->queue = reinterpret_cast<VkQueue>(vk_queue);
     s->qFamily = queue_family_index;
-    s->hasCoopMat = (has_coopmat != 0) && deviceSupportsCoopMat8x16x16(VK_NULL_HANDLE, s->phys);
+    int supported = queryMatrixFeatures(VK_NULL_HANDLE, s->phys, s->coopSubgroupSize,
+        matrix_features & TINYNEDO_VK_MATRIX_SUBGROUP32 ? 32u : 0u);
+    s->hasCoopMat = (matrix_features & supported & TINYNEDO_VK_MATRIX_COOPMAT) != 0;
+    s->hasCoopMat2 = s->hasCoopMat && (matrix_features & supported & TINYNEDO_VK_MATRIX_COOPMAT2) != 0;
     s->ownsDevice = false;
 
     VkPhysicalDeviceProperties props;
@@ -1064,6 +1146,12 @@ static void initSolverResources(
     s->bDir       = createBuf(s, s->N * 16, SSBO);
 
     std::string dir(spv_dir);
+    if (s->hasCoopMat2 &&
+        (!std::ifstream(dir + "/nedo_encode_coopmat2.spv") ||
+         !std::ifstream(dir + "/nedo_update_coopmat2.spv"))) {
+        std::fprintf(stderr, "CoopMat2 shaders unavailable; rebuild with a GL_NV_cooperative_matrix2-capable glslangValidator. Using other backends.\n");
+        s->hasCoopMat2 = false;
+    }
     auto S = [&](uint32_t idx, const VkBuf& b) -> BindingSpec {
         return {idx, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, b.buf, b.size};
     };
@@ -1120,9 +1208,15 @@ static void initSolverResources(
         {S(0, s->bWeights), S(1, s->bRawGrad), S(2, s->bLastGrad), S(3, s->bLastUpd),
          S(4, s->bLogScale), S(5, s->bReduceStats), S(6, s->bH0), S(7, s->bV)}, sizeof(NedoPC));
     if (s->hasCoopMat) {
-        s->pEncodeCoopMat = createComputePipe(s, dir + "/nedo_encode_coopmat.spv",
+        const char* shader = s->coopSubgroupSize == 16 ? "/nedo_encode_coopmat.spv" : "/nedo_encode_coopmat32.spv";
+        s->pEncodeCoopMat = createComputePipe(s, dir + shader,
             {S(0, s->bWeights), S(1, s->bRawGrad), S(2, s->bLastGrad), S(3, s->bLastUpd),
-             S(4, s->bLogScale), S(5, s->bReduceStats), S(6, s->bH0), S(7, s->bV)}, sizeof(NedoPC), 16u);
+             S(4, s->bLogScale), S(5, s->bReduceStats), S(6, s->bH0), S(7, s->bV)}, sizeof(NedoPC), s->coopSubgroupSize);
+    }
+    if (s->hasCoopMat2) {
+        s->pEncodeCoopMat2 = createComputePipe(s, dir + "/nedo_encode_coopmat2.spv",
+            {S(0, s->bWeights), S(1, s->bRawGrad), S(2, s->bLastGrad), S(3, s->bLastUpd),
+             S(4, s->bLogScale), S(5, s->bReduceStats), S(6, s->bH0), S(7, s->bV)}, sizeof(NedoPC), 32u);
     }
     s->pRestrict = createComputePipe(s, dir + "/nedo_restrict.spv",
         {S(0, s->bClusterId), S(1, s->bV), S(2, s->bCoarseAcc)}, sizeof(NedoPC));
@@ -1147,7 +1241,11 @@ static void initSolverResources(
     s->pUpdateRepo   = createComputePipe(s, dir + "/nedo_update_repo_glsl.spv", updBinds, sizeof(NedoPC));
     s->pUpdateScalar = createComputePipe(s, dir + "/nedo_update_scalar.spv", updBinds, sizeof(NedoPC));
     if (s->hasCoopMat) {
-        s->pUpdateCoopMat = createComputePipe(s, dir + "/nedo_update_coopmat.spv", updBinds, sizeof(NedoPC), 16u);
+        const char* shader = s->coopSubgroupSize == 16 ? "/nedo_update_coopmat.spv" : "/nedo_update_coopmat32.spv";
+        s->pUpdateCoopMat = createComputePipe(s, dir + shader, updBinds, sizeof(NedoPC), s->coopSubgroupSize);
+    }
+    if (s->hasCoopMat2) {
+        s->pUpdateCoopMat2 = createComputePipe(s, dir + "/nedo_update_coopmat2.spv", updBinds, sizeof(NedoPC), 32u);
     }
 
     s->pFinish = createComputePipe(s, dir + "/nedo_finish.spv",
@@ -1157,15 +1255,16 @@ static void initSolverResources(
     VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cbai.commandPool = s->cmdPool;
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 3;
+    cbai.commandBufferCount = TINYNEDO_VK_MODE_COUNT;
     VK_CHECK(vkAllocateCommandBuffers(s->dev, &cbai, s->cmdFwd));
     VK_CHECK(vkAllocateCommandBuffers(s->dev, &cbai, s->cmdStep));
     cbai.commandBufferCount = 1;
     VK_CHECK(vkAllocateCommandBuffers(s->dev, &cbai, &s->cmdGradOnly));
     VK_CHECK(vkAllocateCommandBuffers(s->dev, &cbai, &s->cmdRibbons));
 
-    for (int m = 0; m < 3; ++m) recordFwdCmd(s, m);
+    for (int m = 0; m < TINYNEDO_VK_MODE_COUNT; ++m) recordFwdCmd(s, m);
     recordGradOnlyCmd(s);
+    selectPreferredMode(s, mesh->pinned);
 }
 
 void tinynedo_vulkan_destroy(TinyNedoVulkanSolver* s) {
@@ -1186,6 +1285,7 @@ void tinynedo_vulkan_destroy(TinyNedoVulkanSolver* s) {
     destroyPipe(s->dev, s->pReduce);
     destroyPipe(s->dev, s->pEncode);
     destroyPipe(s->dev, s->pEncodeCoopMat);
+    destroyPipe(s->dev, s->pEncodeCoopMat2);
     destroyPipe(s->dev, s->pRestrict);
     destroyPipe(s->dev, s->pCoarse1);
     destroyPipe(s->dev, s->pSuper);
@@ -1194,6 +1294,7 @@ void tinynedo_vulkan_destroy(TinyNedoVulkanSolver* s) {
     destroyPipe(s->dev, s->pUpdateRepo);
     destroyPipe(s->dev, s->pUpdateScalar);
     destroyPipe(s->dev, s->pUpdateCoopMat);
+    destroyPipe(s->dev, s->pUpdateCoopMat2);
     destroyPipe(s->dev, s->pFinish);
 
     destroyBuf(s->dev, s->bSimParams);
@@ -1285,6 +1386,25 @@ const char* tinynedo_vulkan_device_name(const TinyNedoVulkanSolver* s) {
 
 int tinynedo_vulkan_has_coopmat(const TinyNedoVulkanSolver* s) {
     return (s && s->hasCoopMat) ? 1 : 0;
+}
+
+int tinynedo_vulkan_has_coopmat2(const TinyNedoVulkanSolver* s) {
+    return (s && s->hasCoopMat2) ? 1 : 0;
+}
+
+int tinynedo_vulkan_preferred_mode(const TinyNedoVulkanSolver* s) {
+    return s ? s->preferredMode : TINYNEDO_VK_MODE_SCALAR_F16;
+}
+
+const char* tinynedo_vulkan_mode_name(int mode) {
+    switch (mode) {
+    case TINYNEDO_VK_MODE_AUTO: return "Auto";
+    case TINYNEDO_VK_MODE_REPO_GLSL450: return "Repo GLSL";
+    case TINYNEDO_VK_MODE_SCALAR_F16: return "Scalar FP16";
+    case TINYNEDO_VK_MODE_COOPMAT: return "CoopMat";
+    case TINYNEDO_VK_MODE_COOPMAT2: return "CoopMat2";
+    default: return "Unknown";
+    }
 }
 
 uint64_t tinynedo_vulkan_get_pos_buffer(const TinyNedoVulkanSolver* s) {
@@ -1512,7 +1632,7 @@ double tinynedo_vulkan_step(TinyNedoVulkanSolver* s, const TinyNedoVulkanStepPar
     uint32_t substeps = std::max(p->substeps, 1u);
     uint32_t iters = std::max(p->iterations, 1u);
     float sub_dt = p->dt / float(substeps);
-    int mode = std::clamp(p->mode, 0, 2);
+    int mode = resolveMode(s, p->mode);
     uint32_t flags = 0u;
     if (p->ee_enabled && s->E > 0) flags |= 1u;
     if (p->use_rigid_bodies && s->numRigidBodies > 0) flags |= 2u;
@@ -1533,7 +1653,7 @@ void tinynedo_vulkan_profile_step(TinyNedoVulkanSolver* s, const TinyNedoVulkanS
     uint32_t substeps = std::max(p->substeps, 1u);
     uint32_t iters = std::max(p->iterations, 1u);
     float sub_dt = p->dt / float(substeps);
-    int mode = std::clamp(p->mode, 0, 2);
+    int mode = resolveMode(s, p->mode);
     uint32_t flags = 0u;
     if (p->ee_enabled && s->E > 0) flags |= 1u;
     if (p->use_rigid_bodies && s->numRigidBodies > 0) flags |= 2u;
@@ -1659,9 +1779,7 @@ void tinynedo_vulkan_profile_step(TinyNedoVulkanSolver* s, const TinyNedoVulkanS
             uint32_t e = mark(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
             spans.push_back({d, e, &out_prof->nedo_reduce_ms});
 
-            uint32_t gV32 = (s->N + 31u) / 32u;
-            if (mode == TINYNEDO_VK_MODE_COOPMAT_XMX && s->hasCoopMat) cmdDispatch(cmd, s->pEncodeCoopMat, gV32, &npc, sizeof(npc));
-            else cmdDispatch(cmd, s->pEncode, gV, &npc, sizeof(npc));
+            recordEncode(s, cmd, mode, npc);
             cmdBarrier(cmd);
             uint32_t f = mark(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
             spans.push_back({e, f, &out_prof->nedo_encode_ms});
@@ -1691,9 +1809,7 @@ void tinynedo_vulkan_profile_step(TinyNedoVulkanSolver* s, const TinyNedoVulkanS
             uint32_t h = mark(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
             spans.push_back({g2, h, &out_prof->nedo_coarse_ms});
 
-            if (mode == TINYNEDO_VK_MODE_REPO_GLSL450) cmdDispatch(cmd, s->pUpdateRepo, gV, &npc, sizeof(npc));
-            else if (mode == TINYNEDO_VK_MODE_COOPMAT_XMX && s->hasCoopMat) cmdDispatch(cmd, s->pUpdateCoopMat, gV32, &npc, sizeof(npc));
-            else cmdDispatch(cmd, s->pUpdateScalar, gV, &npc, sizeof(npc));
+            recordUpdate(s, cmd, mode, npc);
             cmdBarrier(cmd);
             uint32_t k = mark(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
             spans.push_back({h, k, &out_prof->nedo_update_ms});
@@ -1777,7 +1893,7 @@ double tinynedo_vulkan_forward_only(
     float* log_scale_out,
     double* out_wall_ms
 ) {
-    mode = std::clamp(mode, 0, 2);
+    mode = resolveMode(s, mode);
     if (grad_in) std::memcpy(s->bGrad.mapped, grad_in, s->N * 16);
     if (last_grad) std::memcpy(s->bLastGrad.mapped, last_grad, s->N * 16);
     if (last_update) std::memcpy(s->bLastUpd.mapped, last_update, s->N * 16);
@@ -1796,4 +1912,67 @@ double tinynedo_vulkan_forward_only(
         log_scale_out[2] = ls[6];
     }
     return gpuMs;
+}
+
+static void selectPreferredMode(TinyNedoVulkanSolver* s, const float* pinned) {
+    if (!s->hasCoopMat && !s->hasCoopMat2) return;
+    std::vector<int> modes{TINYNEDO_VK_MODE_SCALAR_F16};
+    if (s->hasCoopMat) modes.push_back(TINYNEDO_VK_MODE_COOPMAT);
+    if (s->hasCoopMat2) modes.push_back(TINYNEDO_VK_MODE_COOPMAT2);
+    std::vector<float> savedGrad(s->N * 4), grad(s->N * 4, 0.0f);
+    std::memcpy(savedGrad.data(), s->bGrad.mapped, s->N * 16);
+    float savedScale[8];
+    std::memcpy(savedScale, s->bLogScale.mapped, sizeof(savedScale));
+    for (uint32_t i = 0; i < s->N; ++i) {
+        grad[i * 4] = std::sin(float(i) * 0.13f) * 2.5f;
+        grad[i * 4 + 1] = std::cos(float(i) * 0.29f) * 2.5f;
+        grad[i * 4 + 2] = std::sin(float(i) * 0.47f) * 2.5f;
+        grad[i * 4 + 3] = pinned ? pinned[i] : 0.0f;
+    }
+    std::vector<float> reference(grad.size()), output(grad.size());
+    float referenceScale[3], outputScale[3];
+    tinynedo_vulkan_forward_only(s, grad.data(), nullptr, nullptr, savedScale,
+        TINYNEDO_VK_MODE_SCALAR_F16, reference.data(), referenceScale, nullptr);
+    std::vector<int> correctModes;
+    for (int mode : modes) {
+        tinynedo_vulkan_forward_only(s, grad.data(), nullptr, nullptr, savedScale,
+            mode, output.data(), outputScale, nullptr);
+        bool correct = true;
+        for (size_t i = 0; i < output.size(); ++i)
+            correct &= std::isfinite(output[i]) && std::isfinite(reference[i]) &&
+                std::fabs(output[i] - reference[i]) < 1e-4f;
+        for (int i = 0; i < 3; ++i)
+            correct &= std::isfinite(outputScale[i]) && std::isfinite(referenceScale[i]) &&
+                std::fabs(outputScale[i] - referenceScale[i]) < 1e-3f;
+        if (correct) correctModes.push_back(mode);
+        else std::fprintf(stderr, "%s failed backend calibration parity; excluded from Auto.\n",
+            tinynedo_vulkan_mode_name(mode));
+    }
+    if (correctModes.empty()) {
+        std::fprintf(stderr, "No numerically valid Vulkan backend during calibration.\n");
+        std::abort();
+    }
+    std::vector<double> samples[TINYNEDO_VK_MODE_COUNT];
+    for (int mode : correctModes)
+        for (int w = 0; w < 3; ++w)
+            tinynedo_vulkan_forward_only(s, nullptr, nullptr, nullptr, savedScale, mode, nullptr, nullptr, nullptr);
+    for (size_t round = 0; round < 9; ++round) {
+        for (size_t i = 0; i < correctModes.size(); ++i) {
+            int mode = correctModes[(i + round) % correctModes.size()];
+            samples[mode].push_back(tinynedo_vulkan_forward_only(s, nullptr, nullptr, nullptr,
+                savedScale, mode, nullptr, nullptr, nullptr));
+        }
+    }
+    double best = 1e30;
+    std::printf("Backend selection (%s, N=%u):", s->deviceName.c_str(), s->N);
+    for (int mode : correctModes) {
+        auto& times = samples[mode];
+        std::sort(times.begin(), times.end());
+        double ms = times[times.size() / 2];
+        std::printf(" %s=%.4fms", tinynedo_vulkan_mode_name(mode), ms);
+        if (ms < best) { best = ms; s->preferredMode = mode; }
+    }
+    std::printf(" -> Auto=%s\n", tinynedo_vulkan_mode_name(s->preferredMode));
+    std::memcpy(s->bGrad.mapped, savedGrad.data(), s->N * 16);
+    std::memcpy(s->bLogScale.mapped, savedScale, sizeof(savedScale));
 }

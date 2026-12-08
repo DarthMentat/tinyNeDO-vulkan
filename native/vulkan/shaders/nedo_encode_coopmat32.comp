@@ -1,0 +1,155 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#ifdef COOPMAT2
+#extension GL_NV_cooperative_matrix2 : require
+#endif
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64) in;
+
+#ifdef COOPMAT2
+const uint TILE_N = 32u;
+const uint TILE_K = 32u;
+#else
+const uint TILE_N = 16u;
+const uint TILE_K = 16u;
+#endif
+const uint ROWS = 16u;
+const float NORM_EPS = 1.0e-5;
+const float TINY_F32 = 1.17549435e-38;
+
+layout(push_constant) uniform NedoPC {
+    uint num_verts;
+    uint num_reduce_parts;
+    uint num_clusters;
+    uint _pad0;
+} u;
+
+layout(set = 0, binding = 0, std430) readonly buffer WeightsBuf  { float16_t weights[]; };
+layout(set = 0, binding = 1, std430) readonly buffer RawGradBuf  { vec4 raw_grad[]; };
+layout(set = 0, binding = 2, std430) readonly buffer LastGradBuf { vec4 last_grad[]; };
+layout(set = 0, binding = 3, std430) readonly buffer LastUpdBuf  { vec4 last_update[]; };
+layout(set = 0, binding = 4, std430) readonly buffer LogScaleBuf { vec4 log_scale[]; };
+layout(set = 0, binding = 5, std430) readonly buffer StatsBuf    { vec4 reduce_stats[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer H0Buf      { float h0_buf[]; };
+layout(set = 0, binding = 7, std430) writeonly buffer VBuf       { float16_t v_buf[]; };
+
+shared float16_t tg_w1[16 * 32];
+shared float16_t tg_b1[32];
+shared float16_t tg_w2[32 * 32];
+shared float16_t tg_b2[32];
+shared float16_t tg_gamma[32];
+shared float16_t tg_beta[32];
+shared float tg_rms;
+shared vec3 tg_inv_scale;
+shared float16_t s_in[2][ROWS * 32];
+shared float s_out[2][ROWS * 32];
+
+float safe_tanh(float x) { return tanh(clamp(x, -15.0, 15.0)); }
+float soft_clip(float x) { return 10.0 * safe_tanh(x * 0.1); }
+float silu(float x) { return x / (1.0 + exp(-clamp(x, -20.0, 20.0))); }
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    for (uint k = tid; k < 512u; k += 64u)
+        tg_w1[k] = k < 288u ? weights[k] : float16_t(0.0);
+    for (uint k = tid; k < 1024u; k += 64u) tg_w2[k] = weights[416u + k];
+    if (tid < 32u) {
+        tg_b1[tid] = weights[384u + tid];
+        tg_b2[tid] = weights[1440u + tid];
+        tg_gamma[tid] = weights[1472u + tid];
+        tg_beta[tid] = weights[1504u + tid];
+    }
+    if (tid == 0u) {
+        float peak = 0.0, total_free = 0.0;
+        for (uint p = 0u; p < u.num_reduce_parts; ++p) {
+            peak = max(peak, reduce_stats[p].x);
+            total_free += reduce_stats[p].z;
+        }
+        float inv_peak = peak > 0.0 ? 1.0 / peak : 1.0;
+        float sq_sum = 0.0;
+        for (uint p = 0u; p < u.num_reduce_parts; ++p) {
+            float r = reduce_stats[p].x * inv_peak;
+            sq_sum += reduce_stats[p].y * (r * r);
+        }
+        float mean_sq = sq_sum / max(3.0 * total_free, 1.0);
+        tg_rms = max(peak * sqrt(max(mean_sq, TINY_F32)), TINY_F32);
+        tg_inv_scale = 1.0 / max(exp(log_scale[0].xyz), vec3(TINY_F32));
+    }
+    barrier();
+
+    uint base = gl_WorkGroupID.x * 32u + sg * ROWS;
+    if (base >= u.num_verts) return;
+    uint valid = min(ROWS, u.num_verts - base);
+    if (lane < ROWS) {
+        vec3 g = vec3(0.0), lg = vec3(0.0), lu = vec3(0.0);
+        if (lane < valid) {
+            vec4 raw = raw_grad[base + lane];
+            g = raw.xyz / tg_rms;
+            if (raw.w < 0.5) {
+                lg = last_grad[base + lane].xyz / tg_rms;
+                lu = last_update[base + lane].xyz * tg_inv_scale;
+            }
+        }
+        uint row = lane * 16u;
+        s_in[sg][row + 0u] = float16_t(soft_clip(g.x));
+        s_in[sg][row + 1u] = float16_t(soft_clip(g.y));
+        s_in[sg][row + 2u] = float16_t(soft_clip(g.z));
+        s_in[sg][row + 3u] = float16_t(soft_clip(lg.x));
+        s_in[sg][row + 4u] = float16_t(soft_clip(lg.y));
+        s_in[sg][row + 5u] = float16_t(soft_clip(lg.z));
+        s_in[sg][row + 6u] = float16_t(soft_clip(lu.x));
+        s_in[sg][row + 7u] = float16_t(soft_clip(lu.y));
+        s_in[sg][row + 8u] = float16_t(soft_clip(lu.z));
+        for (uint k = 9u; k < 16u; ++k) s_in[sg][row + k] = float16_t(0.0);
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+
+    coopmat<float16_t, gl_ScopeSubgroup, ROWS, 16, gl_MatrixUseA> a1;
+    coopMatLoad(a1, s_in[sg], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    for (uint n = 0u; n < 32u; n += TILE_N) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, TILE_N, gl_MatrixUseB> b;
+        coopmat<float, gl_ScopeSubgroup, ROWS, TILE_N, gl_MatrixUseAccumulator> acc =
+            coopmat<float, gl_ScopeSubgroup, ROWS, TILE_N, gl_MatrixUseAccumulator>(0.0);
+        coopMatLoad(b, tg_w1, n, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        acc = coopMatMulAdd(a1, b, acc);
+        coopMatStore(acc, s_out[sg], n, 32u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint row = 0u; row < ROWS; ++row)
+        s_in[sg][row * 32u + lane] = float16_t(silu(s_out[sg][row * 32u + lane] + float(tg_b1[lane])));
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+
+    for (uint n = 0u; n < 32u; n += TILE_N) {
+        coopmat<float, gl_ScopeSubgroup, ROWS, TILE_N, gl_MatrixUseAccumulator> acc =
+            coopmat<float, gl_ScopeSubgroup, ROWS, TILE_N, gl_MatrixUseAccumulator>(0.0);
+        for (uint k = 0u; k < 32u; k += TILE_K) {
+            coopmat<float16_t, gl_ScopeSubgroup, ROWS, TILE_K, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, TILE_K, TILE_N, gl_MatrixUseB> b;
+            coopMatLoad(a, s_in[sg], k, 32u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, tg_w2, k * 32u + n, 32u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(a, b, acc);
+        }
+        coopMatStore(acc, s_out[sg], n, 32u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint row = 0u; row < valid; ++row) {
+        float h = s_out[sg][row * 32u + lane] + float(tg_b2[lane]);
+        float mean = subgroupAdd(h) * (1.0 / 32.0);
+        float d = h - mean;
+        float inv_std = inversesqrt(subgroupAdd(d * d) * (1.0 / 32.0) + NORM_EPS);
+        uint dst = (base + row) * 32u + lane;
+        h0_buf[dst] = h;
+        v_buf[dst] = float16_t(fma(d * inv_std, float(tg_gamma[lane]), float(tg_beta[lane])));
+    }
+}

@@ -42,6 +42,32 @@ foreach(SHADER IN LISTS SHADERS)
     )
     list(APPEND SPVS "${SPV}")
 endforeach()
+set(COOPMAT2_PROBE "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/coopmat2_probe.comp")
+file(WRITE "${COOPMAT2_PROBE}"
+    "#version 450\n#extension GL_NV_cooperative_matrix2 : require\nlayout(local_size_x=1) in;\nvoid main() {}\n")
+execute_process(
+    COMMAND "${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE}" -V --target-env vulkan1.3
+        "${COOPMAT2_PROBE}" -o "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/coopmat2_probe.spv"
+    RESULT_VARIABLE COOPMAT2_RESULT
+    OUTPUT_QUIET ERROR_QUIET
+)
+if(COOPMAT2_RESULT EQUAL 0)
+    message(STATUS "CoopMat2 shaders enabled")
+    foreach(STAGE encode update)
+        set(SHADER "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nedo_${STAGE}_coopmat32.comp")
+        set(SPV "${SPV_DIR}/nedo_${STAGE}_coopmat2.spv")
+        add_custom_command(OUTPUT "${SPV}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${SPV_DIR}"
+            COMMAND Vulkan::glslangValidator -V --target-env vulkan1.3 -DCOOPMAT2=1 "${SHADER}" -o "${SPV}"
+            COMMAND "${SPIRV_VAL}" --target-env vulkan1.3 "${SPV}"
+            DEPENDS "${SHADER}"
+            VERBATIM
+        )
+        list(APPEND SPVS "${SPV}")
+    endforeach()
+else()
+    message(STATUS "CoopMat2 shaders disabled: glslangValidator lacks GL_NV_cooperative_matrix2 support")
+endif()
 add_custom_target(tinynedo_shaders ALL DEPENDS ${SPVS})
 
 add_library(tinynedo_vulkan STATIC src/tinynedo_vulkan.cpp)

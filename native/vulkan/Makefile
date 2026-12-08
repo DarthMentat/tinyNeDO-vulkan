@@ -1,9 +1,12 @@
 CXX      := g++
 VK_INC   ?= third_party/Vulkan-Headers/include
 IMGUI_DIR ?= third_party/imgui
+GLFW_CFLAGS ?= $(shell pkg-config --cflags glfw3 2>/dev/null)
+GLFW_LIBS   ?= $(shell pkg-config --libs glfw3 2>/dev/null || echo -lglfw)
 CXXFLAGS := -O3 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -Iinclude -I$(VK_INC)
 IMGUI_CXXFLAGS := -O3 -std=c++17 -I$(VK_INC) -I$(IMGUI_DIR) -I$(IMGUI_DIR)/backends
 LDFLAGS  := -lvulkan
+COOPMAT2 ?= $(shell printf '\043version 450\n\043extension GL_NV_cooperative_matrix2 : require\nlayout(local_size_x=1) in;\nvoid main() {}\n' | glslangValidator --stdin -S comp -V --target-env vulkan1.3 -o /dev/null >/dev/null 2>&1 && echo 1 || echo 0)
 
 SHADERS  := $(wildcard shaders/*.comp)
 VSHADERS := $(wildcard shaders/*.vert)
@@ -11,6 +14,9 @@ FSHADERS := $(wildcard shaders/*.frag)
 SPVS     := $(patsubst shaders/%.comp,build/%.spv,$(SHADERS)) \
             $(patsubst shaders/%.vert,build/%.vert.spv,$(VSHADERS)) \
             $(patsubst shaders/%.frag,build/%.frag.spv,$(FSHADERS))
+ifeq ($(COOPMAT2),1)
+SPVS += build/nedo_encode_coopmat2.spv build/nedo_update_coopmat2.spv
+endif
 
 IMGUI_OBJS := build/imgui_imgui.o \
               build/imgui_imgui_draw.o \
@@ -26,6 +32,10 @@ build:
 
 build/%.spv: shaders/%.comp | build
 	glslangValidator -V --target-env vulkan1.3 $< -o $@
+	spirv-val --target-env vulkan1.3 $@
+
+build/%_coopmat2.spv: shaders/%_coopmat32.comp | build
+	glslangValidator -V --target-env vulkan1.3 -DCOOPMAT2=1 $< -o $@
 	spirv-val --target-env vulkan1.3 $@
 
 build/%.vert.spv: shaders/%.vert | build
@@ -45,7 +55,7 @@ build/imgui_imgui_tables.o: $(IMGUI_DIR)/imgui_tables.cpp | build
 build/imgui_imgui_widgets.o: $(IMGUI_DIR)/imgui_widgets.cpp | build
 	$(CXX) $(IMGUI_CXXFLAGS) -c $< -o $@
 build/imgui_imgui_impl_glfw.o: $(IMGUI_DIR)/backends/imgui_impl_glfw.cpp | build
-	$(CXX) $(IMGUI_CXXFLAGS) -c $< -o $@
+	$(CXX) $(IMGUI_CXXFLAGS) $(GLFW_CFLAGS) -c $< -o $@
 build/imgui_imgui_impl_vulkan.o: $(IMGUI_DIR)/backends/imgui_impl_vulkan.cpp | build
 	$(CXX) $(IMGUI_CXXFLAGS) -c $< -o $@
 
@@ -56,7 +66,7 @@ build/test_parity_vulkan: $(SPVS) src/tinynedo_vulkan.cpp test_parity_vulkan.cpp
 	$(CXX) $(CXXFLAGS) src/tinynedo_vulkan.cpp test_parity_vulkan.cpp -o $@ $(LDFLAGS)
 
 build/demo_vulkan: $(SPVS) $(IMGUI_OBJS) src/tinynedo_vulkan.cpp demo_vulkan.cpp include/tinynedo_vulkan.h include/tinynedo_scenes.h include/tinynedo_app_paths.h
-	$(CXX) $(CXXFLAGS) -I$(IMGUI_DIR) -I$(IMGUI_DIR)/backends src/tinynedo_vulkan.cpp demo_vulkan.cpp $(IMGUI_OBJS) -o $@ $(LDFLAGS) -lglfw
+	$(CXX) $(CXXFLAGS) $(GLFW_CFLAGS) -I$(IMGUI_DIR) -I$(IMGUI_DIR)/backends src/tinynedo_vulkan.cpp demo_vulkan.cpp $(IMGUI_OBJS) -o $@ $(LDFLAGS) $(GLFW_LIBS)
 
 run: build/bench_vulkan
 	./build/bench_vulkan ../../weights/tiny_nedo_v3_w32.f16.bin build vulkan_benchmark.json

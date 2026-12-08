@@ -1,4 +1,4 @@
-// Tiny-NeDO v3 — Full Native Vulkan 1.3 + VK_KHR_cooperative_matrix (XMX) Interactive Sandbox
+// Tiny-NeDO v3 — Native Vulkan 1.3 + CoopMat / CoopMat2 Interactive Sandbox
 // Replicates the WebGPU sandbox (index.html / demo.js) with Dear ImGui HUD, all 9 live scenes
 // (including Soft Jelly, Cloth + Jelly Trampoline, 3-Layer Sphere, ABD Box, Curtain, Table,
 // Hammock, Cape + Capsules, 128x128 Stress), GPU smooth normals, and 3-way backend switching.
@@ -321,6 +321,7 @@ struct BenchSummary {
     double repoMs = 0.0;
     double scalarMs = 0.0;
     double coopMs = 0.0;
+    double coop2Ms = 0.0;
 };
 
 struct DemoState {
@@ -343,7 +344,7 @@ struct DemoState {
     // Solver & UI Controls
     int sceneIdx = 0;
     int pendingSceneIdx = -1;
-    int backendMode = TINYNEDO_VK_MODE_COOPMAT_XMX;
+    int backendMode = TINYNEDO_VK_MODE_AUTO;
     int fabricType = 0;   // 0=Silk, 1=Linen, 2=Denim
     int substeps = 2;
     int iterations = 6;
@@ -355,11 +356,7 @@ struct DemoState {
     bool paused = false;
     bool stepOnce = false;
     bool resetRequested = false;
-#ifdef _WIN32
-    bool vsync = true;
-#else
     bool vsync = false;
-#endif
     bool pendingVsyncToggle = false;
     bool showHud = true;
     bool showTune = false;
@@ -459,6 +456,7 @@ int main(int argc, char** argv) {
     std::string spvDir      = TINYNEDO_DEFAULT_SPV_DIR;
     int initialScene = 0;
     int smokeFrames = 0;
+    int initialBackend = TINYNEDO_VK_MODE_AUTO;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -469,16 +467,32 @@ int main(int argc, char** argv) {
             for (int k = 0; k < kNumScenes; ++k) if (s == kScenes[k].id) initialScene = k;
         } else if (a == "--smoke-frames" && i + 1 < argc) {
             smokeFrames = std::atoi(argv[++i]);
+        } else if (a == "--backend") {
+            if (i + 1 == argc) {
+                std::fprintf(stderr, "--backend requires auto, repo, scalar, coopmat, or coopmat2.\n");
+                return 1;
+            }
+            std::string name = argv[++i];
+            if (name == "auto") initialBackend = TINYNEDO_VK_MODE_AUTO;
+            else if (name == "repo") initialBackend = TINYNEDO_VK_MODE_REPO_GLSL450;
+            else if (name == "scalar") initialBackend = TINYNEDO_VK_MODE_SCALAR_F16;
+            else if (name == "coopmat") initialBackend = TINYNEDO_VK_MODE_COOPMAT;
+            else if (name == "coopmat2") initialBackend = TINYNEDO_VK_MODE_COOPMAT2;
+            else {
+                std::fprintf(stderr, "Unknown backend '%s'; use auto, repo, scalar, coopmat, or coopmat2.\n", name.c_str());
+                return 1;
+            }
         }
     }
 
     if (!glfwInit()) { std::fprintf(stderr, "glfwInit failed\n"); return 1; }
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    GLFWwindow* window = glfwCreateWindow(1440, 900, "Tiny-NeDO v3 — Vulkan 1.3 CoopMat XMX Sandbox", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(1440, 900, "Tiny-NeDO v3 — Vulkan 1.3 Sandbox", nullptr, nullptr);
     if (!window) { std::fprintf(stderr, "glfwCreateWindow failed\n"); return 1; }
 
     DemoState st{};
     st.sceneIdx = initialScene;
+    st.backendMode = initialBackend;
 
     // ------------------------------------------------------------------------
     // 1. Vulkan Instance + Surface + Physical Device + Device (CoopMat + FP16)
@@ -536,25 +550,16 @@ int main(int argc, char** argv) {
         }
     }
 
-    uint32_t extCount = 0;
-    vkEnumerateDeviceExtensionProperties(phys, nullptr, &extCount, nullptr);
-    std::vector<VkExtensionProperties> exts(extCount);
-    vkEnumerateDeviceExtensionProperties(phys, nullptr, &extCount, exts.data());
-    bool hasCoopMatExt = false;
-    for (const auto& e : exts)
-        if (std::strcmp(e.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0) hasCoopMatExt = true;
+    int matrixFeatures = tinynedo_vulkan_matrix_features(instance, phys);
+    bool canCoopMat = (matrixFeatures & TINYNEDO_VK_MATRIX_COOPMAT) != 0;
+    bool canCoopMat2 = (matrixFeatures & TINYNEDO_VK_MATRIX_COOPMAT2) != 0;
 
     std::vector<const char*> devExts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME};
-    if (hasCoopMatExt) devExts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    if (canCoopMat) devExts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    if (canCoopMat2) devExts.push_back(VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME);
 
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT featAtomicFloat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
     featAtomicFloat.shaderBufferFloat32AtomicAdd = VK_TRUE;
-
-    VkPhysicalDeviceVulkan13Features avail13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    VkPhysicalDeviceFeatures2 avail2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    avail2.pNext = &avail13;
-    vkGetPhysicalDeviceFeatures2(phys, &avail2);
-    bool hasSubgroupCtrl = (avail13.subgroupSizeControl == VK_TRUE && avail13.computeFullSubgroups == VK_TRUE);
 
     VkPhysicalDeviceVulkan12Features feat12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     feat12.shaderFloat16 = VK_TRUE;
@@ -569,14 +574,16 @@ int main(int argc, char** argv) {
 
     VkPhysicalDeviceVulkan13Features feat13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     feat13.synchronization2 = VK_TRUE;
-    feat13.subgroupSizeControl = hasSubgroupCtrl ? VK_TRUE : VK_FALSE;
-    feat13.computeFullSubgroups = hasSubgroupCtrl ? VK_TRUE : VK_FALSE;
+    feat13.subgroupSizeControl = canCoopMat ? VK_TRUE : VK_FALSE;
+    feat13.computeFullSubgroups = canCoopMat ? VK_TRUE : VK_FALSE;
     feat13.pNext = &feat16;
 
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR featCoop{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
-    bool canCoopMat = hasCoopMatExt && hasSubgroupCtrl;
+    VkPhysicalDeviceCooperativeMatrix2FeaturesNV featCoop2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV};
     featCoop.cooperativeMatrix = canCoopMat ? VK_TRUE : VK_FALSE;
-    featCoop.pNext = &feat13;
+    featCoop.pNext = canCoopMat2 ? (void*)&featCoop2 : (void*)&feat13;
+    featCoop2.cooperativeMatrixFlexibleDimensions = canCoopMat2 ? VK_TRUE : VK_FALSE;
+    featCoop2.pNext = &feat13;
 
     VkPhysicalDeviceFeatures enabledCoreFeats{};
     if (hasWireframe) enabledCoreFeats.fillModeNonSolid = VK_TRUE;
@@ -588,7 +595,7 @@ int main(int argc, char** argv) {
     qci.pQueuePriorities = &qPrio;
 
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-    dci.pNext = hasCoopMatExt ? (void*)&featCoop : (void*)&feat13;
+    dci.pNext = canCoopMat ? (void*)&featCoop : (void*)&feat13;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = (uint32_t)devExts.size();
@@ -697,6 +704,11 @@ int main(int argc, char** argv) {
             if (presentMode == VK_PRESENT_MODE_FIFO_KHR)
                 for (auto m : pms) if (m == VK_PRESENT_MODE_MAILBOX_KHR) { presentMode = m; break; }
         }
+        const char* presentModeName = presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "IMMEDIATE" :
+                                     presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX" : "FIFO";
+        std::printf("Swapchain: VSync %s, present mode %s\n", wantVsync ? "on" : "off", presentModeName);
+        if (!wantVsync && presentMode == VK_PRESENT_MODE_FIFO_KHR)
+            std::fprintf(stderr, "Surface has no IMMEDIATE or MAILBOX mode; FIFO presentation is required despite VSync being off.\n");
 
         int fw = 0, fh = 0;
         glfwGetFramebufferSize(window, &fw, &fh);
@@ -1103,6 +1115,7 @@ int main(int argc, char** argv) {
     GpuBuf ribbonIB{}, ribbonMetaBuf{}, torusVB{};
     uint32_t meshIdxCount = 0, fineIdxCount = 0, ribbonIdxCount = 0, torusVertCount = 0;
     bool hasCoopMatSolver = false;
+    bool hasCoopMat2Solver = false;
 
     auto loadScene = [&](int idx) {
         vkDeviceWaitIdle(device);
@@ -1155,12 +1168,16 @@ int main(int argc, char** argv) {
 
         auto desc = scene.toMeshDesc();
         solver = tinynedo_vulkan_create_with_device(
-            phys, device, queue, qFamily, canCoopMat ? 1 : 0,
+            phys, device, queue, qFamily, matrixFeatures,
             &desc, weightsPath.c_str(), spvDir.c_str());
         if (!solver) { std::fprintf(stderr, "Failed to create Tiny-NeDO Vulkan solver\n"); std::exit(1); }
         hasCoopMatSolver = (tinynedo_vulkan_has_coopmat(solver) != 0);
-        if (!hasCoopMatSolver && st.backendMode == TINYNEDO_VK_MODE_COOPMAT_XMX)
-            st.backendMode = TINYNEDO_VK_MODE_SCALAR_F16;
+        hasCoopMat2Solver = (tinynedo_vulkan_has_coopmat2(solver) != 0);
+        if ((!hasCoopMatSolver && st.backendMode == TINYNEDO_VK_MODE_COOPMAT) ||
+            (!hasCoopMat2Solver && st.backendMode == TINYNEDO_VK_MODE_COOPMAT2)) {
+            std::fprintf(stderr, "%s unavailable; using Auto.\n", tinynedo_vulkan_mode_name(st.backendMode));
+            st.backendMode = TINYNEDO_VK_MODE_AUTO;
+        }
         tinynedo_vulkan_set_capsules(solver, scene.capsules.empty() ? nullptr : scene.capsules.data(), (uint32_t)scene.capsules.size());
 
         // Bind solver's GPU rigid body buffer into solidDS (binding 1) for zero-readback rigid rendering
@@ -1372,7 +1389,13 @@ int main(int argc, char** argv) {
         else if (key == GLFW_KEY_SPACE) s.paused = !s.paused;
         else if (key == GLFW_KEY_R) s.resetRequested = true;
         else if (key == GLFW_KEY_H) s.showHud = !s.showHud;
-        else if (key == GLFW_KEY_B) s.backendMode = (s.backendMode + 1) % 3;
+        else if (key == GLFW_KEY_B) {
+            do {
+                s.backendMode++;
+                if (s.backendMode == TINYNEDO_VK_MODE_COUNT) s.backendMode = TINYNEDO_VK_MODE_AUTO;
+            } while ((s.backendMode == TINYNEDO_VK_MODE_COOPMAT && !tinynedo_vulkan_has_coopmat(*ctx->solver)) ||
+                     (s.backendMode == TINYNEDO_VK_MODE_COOPMAT2 && !tinynedo_vulkan_has_coopmat2(*ctx->solver)));
+        }
         else if (key >= GLFW_KEY_1 && key <= GLFW_KEY_9) s.pendingSceneIdx = key - GLFW_KEY_1;
     });
 
@@ -1453,6 +1476,7 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------------
     auto lastClock = std::chrono::steady_clock::now();
     int frameCounter = 0;
+    int titleMode = TINYNEDO_VK_MODE_COUNT;
 
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
@@ -1472,17 +1496,25 @@ int main(int argc, char** argv) {
             st.pendingVsyncToggle = false;
             st.fbResized = false;
         }
+        int activeMode = st.backendMode == TINYNEDO_VK_MODE_AUTO ?
+            tinynedo_vulkan_preferred_mode(solver) : st.backendMode;
+        if (activeMode != titleMode) {
+            std::string title = std::string("Tiny-NeDO v3 - Vulkan 1.3 ") +
+                tinynedo_vulkan_mode_name(activeMode) + " Sandbox";
+            glfwSetWindowTitle(window, title.c_str());
+            titleMode = activeMode;
+        }
 
         // Wait for previous graphics frame BEFORE stepping physics so compute never races graphics
         VK_CHECK(vkWaitForFences(device, 1, &inFlight, VK_TRUE, UINT64_MAX));
 
-        // Optional 3-way A/B burst benchmark right from the HUD (identical fresh state per backend)
+        // Identical fresh state per backend.
         if (st.benchRequested) {
             st.benchRequested = false;
             auto desc = scene.toMeshDesc();
             auto benchMode = [&](int mode) {
                 TinyNedoVulkanSolver* tmp = tinynedo_vulkan_create_with_device(
-                    phys, device, queue, qFamily, canCoopMat ? 1 : 0,
+                    phys, device, queue, qFamily, matrixFeatures,
                     &desc, weightsPath.c_str(), spvDir.c_str());
                 if (!tmp) return 0.0;
                 tinynedo_vulkan_set_capsules(tmp, scene.capsules.empty() ? nullptr : scene.capsules.data(), (uint32_t)scene.capsules.size());
@@ -1497,7 +1529,8 @@ int main(int argc, char** argv) {
             st.bench.sceneLabel = kScenes[st.sceneIdx].label;
             st.bench.repoMs   = benchMode(TINYNEDO_VK_MODE_REPO_GLSL450);
             st.bench.scalarMs = benchMode(TINYNEDO_VK_MODE_SCALAR_F16);
-            st.bench.coopMs   = hasCoopMatSolver ? benchMode(TINYNEDO_VK_MODE_COOPMAT_XMX) : 0.0;
+            st.bench.coopMs   = hasCoopMatSolver ? benchMode(TINYNEDO_VK_MODE_COOPMAT) : 0.0;
+            st.bench.coop2Ms  = hasCoopMat2Solver ? benchMode(TINYNEDO_VK_MODE_COOPMAT2) : 0.0;
             st.bench.valid = true;
         }
 
@@ -1619,9 +1652,9 @@ int main(int argc, char** argv) {
             // Title row + badges
             ImGui::Text("Tiny-NeDO v3 Vulkan");
             ImGui::SameLine();
-            const char* modeTag = (st.backendMode == TINYNEDO_VK_MODE_COOPMAT_XMX) ? "XMX CoopMat" :
-                                  (st.backendMode == TINYNEDO_VK_MODE_SCALAR_F16)  ? "Scalar FP16" : "Repo GLSL";
-            ImGui::TextColored(ImVec4(0.357f, 0.878f, 0.627f, 1.0f), "[%s]", modeTag);
+            ImGui::TextColored(ImVec4(0.357f, 0.878f, 0.627f, 1.0f), "[%s%s]",
+                st.backendMode == TINYNEDO_VK_MODE_AUTO ? "Auto: " : "",
+                tinynedo_vulkan_mode_name(activeMode));
             ImGui::SameLine();
             ImGui::TextColored(ImVec4(0.408f, 0.643f, 1.0f, 1.0f), "%.0f FPS", st.fpsSmooth);
             ImGui::TextDisabled("13.4K params | 3-Level V-Cycle | VT+EE + Planar-DAT");
@@ -1692,28 +1725,36 @@ int main(int argc, char** argv) {
             ImGui::Separator();
             ImGui::TextDisabled("VULKAN BACKEND & BENCHMARK");
             {
-                float mw = (ImGui::GetContentRegionAvail().x - 12.0f) / 3.0f;
+                float mw = (ImGui::GetContentRegionAvail().x - 6.0f) / 2.0f;
+                std::string autoLabel = std::string("Auto: ") +
+                    tinynedo_vulkan_mode_name(tinynedo_vulkan_preferred_mode(solver));
+                if (activeButton(autoLabel.c_str(), st.backendMode == TINYNEDO_VK_MODE_AUTO, ImVec2(-1, 0)))
+                    st.backendMode = TINYNEDO_VK_MODE_AUTO;
                 if (activeButton("Repo GLSL", st.backendMode == TINYNEDO_VK_MODE_REPO_GLSL450, ImVec2(mw, 0)))
                     st.backendMode = TINYNEDO_VK_MODE_REPO_GLSL450;
                 ImGui::SameLine();
                 if (activeButton("Scalar FP16", st.backendMode == TINYNEDO_VK_MODE_SCALAR_F16, ImVec2(mw, 0)))
                     st.backendMode = TINYNEDO_VK_MODE_SCALAR_F16;
-                ImGui::SameLine();
                 ImGui::BeginDisabled(!hasCoopMatSolver);
-                if (activeButton("CoopMat XMX", st.backendMode == TINYNEDO_VK_MODE_COOPMAT_XMX, ImVec2(mw, 0)))
-                    st.backendMode = TINYNEDO_VK_MODE_COOPMAT_XMX;
+                if (activeButton("CoopMat", st.backendMode == TINYNEDO_VK_MODE_COOPMAT, ImVec2(mw, 0)))
+                    st.backendMode = TINYNEDO_VK_MODE_COOPMAT;
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                ImGui::BeginDisabled(!hasCoopMat2Solver);
+                if (activeButton("CoopMat2", st.backendMode == TINYNEDO_VK_MODE_COOPMAT2, ImVec2(mw, 0)))
+                    st.backendMode = TINYNEDO_VK_MODE_COOPMAT2;
                 ImGui::EndDisabled();
 
                 if (ImGui::Checkbox("VSync (FIFO)", &st.vsync)) st.pendingVsyncToggle = true;
                 ImGui::SameLine();
-                if (ImGui::Button("Run 3-Way A/B Benchmark", ImVec2(ImGui::GetContentRegionAvail().x, 0)))
+                if (ImGui::Button("Run Backend Benchmark", ImVec2(ImGui::GetContentRegionAvail().x, 0)))
                     st.benchRequested = true;
 
                 if (st.bench.valid) {
-                    double sp = (st.bench.coopMs > 0.0) ? (st.bench.repoMs / st.bench.coopMs) : 0.0;
-                    ImGui::TextColored(ImVec4(0.357f, 0.878f, 0.627f, 1.0f),
-                                       "A/B (%s): Repo %.2f | Scalar %.2f | XMX %.2f ms (%.2fx)",
-                                       st.bench.sceneLabel.c_str(), st.bench.repoMs, st.bench.scalarMs, st.bench.coopMs, sp);
+                    ImGui::Text("A/B (%s): Repo %.2f | Scalar %.2f ms",
+                                st.bench.sceneLabel.c_str(), st.bench.repoMs, st.bench.scalarMs);
+                    if (hasCoopMatSolver) ImGui::Text("CoopMat: %.3f ms", st.bench.coopMs);
+                    if (hasCoopMat2Solver) ImGui::Text("CoopMat2: %.3f ms", st.bench.coop2Ms);
                 }
             }
 

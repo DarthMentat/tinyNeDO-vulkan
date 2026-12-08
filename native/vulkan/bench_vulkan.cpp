@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <set>
+#include <string>
 #include <vector>
 
 struct GridCloth {
@@ -137,17 +138,28 @@ int main(int argc, char** argv) {
     const char* spvDir  = (argc > 2) ? argv[2] : TINYNEDO_DEFAULT_SPV_DIR;
     const char* outJson = (argc > 3) ? argv[3] : "vulkan_benchmark.json";
 
-    // 1. Numerical parity check: Repo GLSL450 vs Scalar FP16 SRAM vs CoopMat 8x16x16 XMX
+    char* end = nullptr;
+    unsigned long maxSide = (argc > 4) ? std::strtoul(argv[4], &end, 10) : 256u;
+    if (maxSide < 33 || maxSide > 256 || (end && *end)) {
+        std::fprintf(stderr, "Maximum grid side must be between 33 and 256.\n");
+        return 1;
+    }
+
     GridCloth testGrid = buildGrid(33, 33);
     auto* ps = tinynedo_vulkan_create(&testGrid.desc, weights, spvDir);
     if (!ps) return 1;
-    std::printf("Vulkan Device: %s (CoopMat=%s)\n",
+    const std::string deviceName = tinynedo_vulkan_device_name(ps);
+    std::vector<int> modes{TINYNEDO_VK_MODE_REPO_GLSL450, TINYNEDO_VK_MODE_SCALAR_F16};
+    if (tinynedo_vulkan_has_coopmat(ps)) modes.push_back(TINYNEDO_VK_MODE_COOPMAT);
+    if (tinynedo_vulkan_has_coopmat2(ps)) modes.push_back(TINYNEDO_VK_MODE_COOPMAT2);
+    std::printf("Vulkan Device: %s (CoopMat=%s, CoopMat2=%s; unavailable paths are not benchmarked)\n",
         tinynedo_vulkan_device_name(ps),
-        tinynedo_vulkan_has_coopmat(ps) ? "YES" : "NO");
+        tinynedo_vulkan_has_coopmat(ps) ? "YES" : "NO",
+        tinynedo_vulkan_has_coopmat2(ps) ? "YES" : "NO");
 
     uint32_t N0 = testGrid.desc.num_verts;
     std::vector<float> grad(N0 * 4), lg(N0 * 4), lu(N0 * 4);
-    std::vector<float> outRepo(N0 * 4), outScalar(N0 * 4), outCoopMat(N0 * 4);
+    std::vector<float> reference(N0 * 4), output(N0 * 4);
     for (uint32_t i = 0; i < N0; ++i) {
         grad[i * 4 + 0] = std::sin(float(i) * 0.13f) * 0.8f;
         grad[i * 4 + 1] = std::cos(float(i) * 0.29f) * 1.1f;
@@ -161,43 +173,63 @@ int main(int argc, char** argv) {
         lu[i * 4 + 2] = std::sin(float(i) * 0.37f) * 1.0e-3f;
     }
     float lsIn[3] = {-7.5f, -7.5f, -7.5f};
-    float lsRepo[3] = {}, lsScalar[3] = {}, lsCoopMat[3] = {};
-
-    tinynedo_vulkan_forward_only(ps, grad.data(), lg.data(), lu.data(), lsIn, TINYNEDO_VK_MODE_REPO_GLSL450, outRepo.data(), lsRepo, nullptr);
-    tinynedo_vulkan_forward_only(ps, grad.data(), lg.data(), lu.data(), lsIn, TINYNEDO_VK_MODE_SCALAR_F16, outScalar.data(), lsScalar, nullptr);
-    tinynedo_vulkan_forward_only(ps, grad.data(), lg.data(), lu.data(), lsIn, TINYNEDO_VK_MODE_COOPMAT_XMX, outCoopMat.data(), lsCoopMat, nullptr);
-
-    float diffRepoScalar = 0.0f, diffCoopScalar = 0.0f;
-    for (uint32_t i = 0; i < N0 * 4; ++i) {
-        diffRepoScalar = std::max(diffRepoScalar, std::fabs(outRepo[i] - outScalar[i]));
-        diffCoopScalar = std::max(diffCoopScalar, std::fabs(outCoopMat[i] - outScalar[i]));
+    float referenceScale[3], outputScale[3];
+    float parityDiff[TINYNEDO_VK_MODE_COUNT] = {};
+    float scaleDiff[TINYNEDO_VK_MODE_COUNT] = {};
+    tinynedo_vulkan_forward_only(ps, grad.data(), lg.data(), lu.data(), lsIn,
+        TINYNEDO_VK_MODE_SCALAR_F16, reference.data(), referenceScale, nullptr);
+    bool parityOk = true;
+    for (int mode : modes) {
+        tinynedo_vulkan_forward_only(ps, grad.data(), lg.data(), lu.data(), lsIn,
+            mode, output.data(), outputScale, nullptr);
+        bool finite = true;
+        for (size_t i = 0; i < output.size(); ++i) {
+            finite &= std::isfinite(output[i]) && std::isfinite(reference[i]);
+            parityDiff[mode] = std::max(parityDiff[mode], std::fabs(output[i] - reference[i]));
+        }
+        for (int i = 0; i < 3; ++i) {
+            finite &= std::isfinite(outputScale[i]) && std::isfinite(referenceScale[i]);
+            scaleDiff[mode] = std::max(scaleDiff[mode], std::fabs(outputScale[i] - referenceScale[i]));
+        }
+        bool ok = finite && parityDiff[mode] < 1e-4f && scaleDiff[mode] < 1e-3f;
+        parityOk &= ok;
+        std::printf("[%s] %s vs Scalar FP16: max_update_diff=%.3e max_logscale_diff=%.3e\n",
+            ok ? "PASS" : "FAIL", tinynedo_vulkan_mode_name(mode), parityDiff[mode], scaleDiff[mode]);
     }
-    float lsDiff = std::max({
-        std::fabs(lsScalar[0] - lsCoopMat[0]),
-        std::fabs(lsScalar[1] - lsCoopMat[1]),
-        std::fabs(lsScalar[2] - lsCoopMat[2])
-    });
-    std::printf("Parity (Repo GLSL450 vs Scalar FP16): max_upd_diff=%.3e\n", diffRepoScalar);
-    std::printf("Parity (CoopMat 8x16x16 vs Scalar FP16): max_upd_diff=%.3e, max_logscale_diff=%.3e\n\n", diffCoopScalar, lsDiff);
     tinynedo_vulkan_destroy(ps);
+    if (!parityOk) return 1;
 
-    // 2. Scaling benchmark (short bounded runs to stay cool on Lunar Lake NUC)
     const uint32_t sizes[] = {33, 48, 64, 128, 181, 256};
+    const char* keys[TINYNEDO_VK_MODE_COUNT] = {"repo_glsl", "scalar_f16", "coopmat", "coopmat2"};
     std::ofstream jf(outJson);
-    jf << "{\n  \"backend\": \"Vulkan Compute (VK_KHR_cooperative_matrix)\",\n  \"device\": \"";
+    if (!jf) {
+        std::fprintf(stderr, "Cannot write benchmark results to %s\n", outJson);
+        return 1;
+    }
+    jf << "{\n  \"backend\": \"Vulkan CoopMat / CoopMat2\",\n  \"device\": \"" << deviceName << "\",\n"
+       << "  \"parity_repo_vs_scalar_max_diff\": " << parityDiff[TINYNEDO_VK_MODE_REPO_GLSL450] << ",\n"
+       << "  \"parity_coopmat_vs_scalar_max_diff\": ";
+    bool hasCoopMat = std::find(modes.begin(), modes.end(), TINYNEDO_VK_MODE_COOPMAT) != modes.end();
+    if (hasCoopMat) jf << parityDiff[TINYNEDO_VK_MODE_COOPMAT];
+    else jf << "null";
+    jf << ",\n  \"parity_logscale_max_diff\": ";
+    if (hasCoopMat) jf << scaleDiff[TINYNEDO_VK_MODE_COOPMAT];
+    else jf << "null";
+    jf << ",\n  \"parity\": {";
+    for (size_t i = 0; i < modes.size(); ++i) {
+        int mode = modes[i];
+        if (i) jf << ", ";
+        jf << "\"" << keys[mode] << "\": {\"max_update_diff\": " << parityDiff[mode]
+           << ", \"max_logscale_diff\": " << scaleDiff[mode] << "}";
+    }
+    jf << "},\n  \"results\": [\n";
 
     bool first = true;
     for (uint32_t side : sizes) {
+        if (side > maxSide) continue;
         GridCloth g = buildGrid(side, side);
         auto* s = tinynedo_vulkan_create(&g.desc, weights, spvDir);
-        if (!s) continue;
-        if (first) {
-            jf << tinynedo_vulkan_device_name(s) << "\",\n"
-               << "  \"parity_repo_vs_scalar_max_diff\": " << diffRepoScalar << ",\n"
-               << "  \"parity_coopmat_vs_scalar_max_diff\": " << diffCoopScalar << ",\n"
-               << "  \"parity_logscale_max_diff\": " << lsDiff << ",\n"
-               << "  \"results\": [\n";
-        }
+        if (!s) return 1;
 
         TinyNedoVulkanStepParams sp{};
         sp.substeps = 2;
@@ -219,64 +251,62 @@ int main(int argc, char** argv) {
         TinyNedoVulkanCapsule cap{{0.0f, 0.3f, -0.2f}, 0.12f, {0.0f, 0.9f, -0.2f}, 0.0f, {0.0f, 0.0f, 0.0f}, 0.0f};
         tinynedo_vulkan_set_capsules(s, &cap, 1);
 
-        int nStepRuns = (side >= 181) ? 7 : 11;
-        int nFwdRuns  = (side >= 181) ? 9 : 15;
-
-        auto benchStep = [&](int mode) {
-            sp.mode = mode;
-            for (int w = 0; w < 2; ++w) tinynedo_vulkan_step(s, &sp, nullptr);
-            std::vector<double> t;
-            for (int r = 0; r < nStepRuns; ++r) t.push_back(tinynedo_vulkan_step(s, &sp, nullptr));
-            return median(t);
-        };
-
         std::vector<float> gr(g.desc.num_verts * 4, 0.25f);
-        auto benchFwd = [&](int mode) {
-            for (int w = 0; w < 3; ++w)
-                tinynedo_vulkan_forward_only(s, gr.data(), gr.data(), gr.data(), lsIn, mode, nullptr, nullptr, nullptr);
-            std::vector<double> t;
-            for (int r = 0; r < nFwdRuns; ++r)
-                t.push_back(tinynedo_vulkan_forward_only(s, nullptr, nullptr, nullptr, nullptr, mode, nullptr, nullptr, nullptr));
-            return median(t);
+        std::vector<float> history(g.desc.num_verts * 4, 0.001f);
+        for (uint32_t i = 0; i < g.desc.num_verts; ++i) gr[i * 4 + 3] = g.pinned[i];
+        double stepMs[TINYNEDO_VK_MODE_COUNT] = {}, fwdMs[TINYNEDO_VK_MODE_COUNT] = {};
+        auto runSample = [&](int mode, bool forward) {
+            if (forward)
+                return tinynedo_vulkan_forward_only(s, gr.data(), history.data(), history.data(),
+                    lsIn, mode, nullptr, nullptr, nullptr);
+            tinynedo_vulkan_reset(s, g.pos.data(), g.pinned.data());
+            sp.mode = mode;
+            return tinynedo_vulkan_step(s, &sp, nullptr);
         };
-
-        double stepRepo   = benchStep(TINYNEDO_VK_MODE_REPO_GLSL450);
-        double stepScalar = benchStep(TINYNEDO_VK_MODE_SCALAR_F16);
-        double stepCoop   = benchStep(TINYNEDO_VK_MODE_COOPMAT_XMX);
-
-        double fwdRepo    = benchFwd(TINYNEDO_VK_MODE_REPO_GLSL450);
-        double fwdScalar  = benchFwd(TINYNEDO_VK_MODE_SCALAR_F16);
-        double fwdCoop    = benchFwd(TINYNEDO_VK_MODE_COOPMAT_XMX);
-
-        std::printf(
-            "N=%6u (%3ux%3u) | Full 16-iter step: RepoGLSL=%6.2fms | ScalarF16=%6.2fms | CoopMat=%6.2fms (%5.1f FPS, %.2fx vs Scalar, %.2fx vs Repo) | 1-iter NN: %.3f -> %.3f -> %.3f ms (%.2fx vs Scalar, %.2fx vs Repo)\n",
-            g.desc.num_verts, side, side,
-            stepRepo, stepScalar, stepCoop, 1000.0 / stepCoop,
-            stepScalar / stepCoop, stepRepo / stepCoop,
-            fwdRepo, fwdScalar, fwdCoop,
-            fwdScalar / fwdCoop, fwdRepo / fwdCoop);
+        for (bool forward : {false, true}) {
+            std::vector<double> times[TINYNEDO_VK_MODE_COUNT];
+            for (int mode : modes)
+                for (int w = 0; w < 3; ++w) runSample(mode, forward);
+            for (size_t round = 0; round < 15; ++round) {
+                for (size_t i = 0; i < modes.size(); ++i) {
+                    int mode = modes[(round + i) % modes.size()];
+                    times[mode].push_back(runSample(mode, forward));
+                }
+            }
+            for (int mode : modes)
+                (forward ? fwdMs[mode] : stepMs[mode]) = median(times[mode]);
+        }
+        std::printf("N=%6u (%3ux%3u), Auto=%s | 16-iter step / 1-iter NN:",
+            g.desc.num_verts, side, side, tinynedo_vulkan_mode_name(tinynedo_vulkan_preferred_mode(s)));
+        for (int mode : modes)
+            std::printf(" %s=%.4f/%.4fms", tinynedo_vulkan_mode_name(mode), stepMs[mode], fwdMs[mode]);
+        std::printf("\n");
 
         if (!first) jf << ",\n";
         first = false;
         jf << "    {\"grid\": \"" << side << "x" << side << "\", \"verts\": " << g.desc.num_verts
            << ", \"faces\": " << g.desc.num_faces
-           << ", \"step_repo_glsl_ms\": " << stepRepo
-           << ", \"step_scalar_f16_ms\": " << stepScalar
-           << ", \"step_coopmat_ms\": " << stepCoop
-           << ", \"fps_coopmat\": " << (1000.0 / stepCoop)
-           << ", \"fwd1_repo_glsl_ms\": " << fwdRepo
-           << ", \"fwd1_scalar_f16_ms\": " << fwdScalar
-           << ", \"fwd1_coopmat_ms\": " << fwdCoop
-           << ", \"coopmat_speedup_step_vs_scalar\": " << (stepScalar / stepCoop)
-           << ", \"coopmat_speedup_step_vs_repo\": " << (stepRepo / stepCoop)
-           << ", \"coopmat_speedup_fwd_vs_scalar\": " << (fwdScalar / fwdCoop)
-           << ", \"coopmat_speedup_fwd_vs_repo\": " << (fwdRepo / fwdCoop)
-           << "}";
+           << ", \"auto_mode\": \"" << tinynedo_vulkan_mode_name(tinynedo_vulkan_preferred_mode(s)) << "\"";
+        for (int mode : modes) {
+            jf << ", \"step_" << keys[mode] << "_ms\": " << stepMs[mode]
+               << ", \"fwd1_" << keys[mode] << "_ms\": " << fwdMs[mode];
+            if (mode == TINYNEDO_VK_MODE_COOPMAT || mode == TINYNEDO_VK_MODE_COOPMAT2)
+                jf << ", \"fps_" << keys[mode] << "\": " << 1000.0 / stepMs[mode]
+                   << ", \"" << keys[mode] << "_speedup_step_vs_scalar\": " << stepMs[1] / stepMs[mode]
+                   << ", \"" << keys[mode] << "_speedup_step_vs_repo\": " << stepMs[0] / stepMs[mode]
+                   << ", \"" << keys[mode] << "_speedup_fwd_vs_scalar\": " << fwdMs[1] / fwdMs[mode]
+                   << ", \"" << keys[mode] << "_speedup_fwd_vs_repo\": " << fwdMs[0] / fwdMs[mode];
+        }
+        jf << "}";
 
         tinynedo_vulkan_destroy(s);
     }
     jf << "\n  ]\n}\n";
     jf.close();
+    if (!jf) {
+        std::fprintf(stderr, "Failed writing benchmark results to %s\n", outJson);
+        return 1;
+    }
     std::printf("\nSaved Vulkan benchmark JSON -> %s\n", outJson);
     return 0;
 }

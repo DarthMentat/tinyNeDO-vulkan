@@ -76,7 +76,7 @@ static bool testRestPoseZeroForce(const std::string& preset, const char* weights
     auto desc = sc.toMeshDesc();
     auto* solver = tinynedo_vulkan_create(&desc, weights, spv);
 
-    TinyNedoVulkanStepParams p = makeStepParams(sc, TINYNEDO_VK_MODE_COOPMAT_XMX);
+    TinyNedoVulkanStepParams p = makeStepParams(sc, TINYNEDO_VK_MODE_AUTO);
     p.gravity = 0.0f;
     p.sphere_pos[3] = 0.0f;
     p.box_pos[3] = 0.0f;
@@ -101,45 +101,106 @@ static bool testRestPoseZeroForce(const std::string& preset, const char* weights
     return ok;
 }
 
-static bool testV3ForwardModes(const char* weights, const char* spv) {
-    auto sc = tn_scene::buildPresetScene("trampoline");
-    auto desc = sc.toMeshDesc();
+static bool testForwardModes(const TinyNedoVulkanMeshDesc& desc, const char* weights, const char* spv, const char* label) {
     auto* solver = tinynedo_vulkan_create(&desc, weights, spv);
-
-    std::vector<float> g(sc.N * 4, 0.0f), lg(sc.N * 4, 0.0f), lu(sc.N * 4, 0.0f);
-    for (uint32_t i = 0; i < sc.N; ++i) {
+    uint32_t n = desc.num_verts;
+    std::vector<float> g(n * 4, 0.0f), lg(n * 4, 0.0f), lu(n * 4, 0.0f);
+    for (uint32_t i = 0; i < n; ++i) {
         g[i * 4 + 0] = std::sin(float(i) * 0.13f) * 2.5f;
         g[i * 4 + 1] = std::cos(float(i) * 0.29f) * 2.5f;
         g[i * 4 + 2] = std::sin(float(i) * 0.47f) * 2.5f;
-        g[i * 4 + 3] = sc.pinned[i];
+        g[i * 4 + 3] = desc.pinned ? desc.pinned[i] : 0.0f;
         lg[i * 4 + 0] = std::cos(float(i) * 0.17f) * 1.1f;
         lu[i * 4 + 1] = std::sin(float(i) * 0.23f) * 0.002f;
     }
     float lsIn[3] = {-9.21034037f, -9.21034037f, -9.21034037f};
-    std::vector<float> out0(sc.N * 4), out1(sc.N * 4), out2(sc.N * 4);
+    std::vector<float> out0(n * 4), out1(n * 4), out2(n * 4), selected(n * 4);
     float ls0[3], ls1[3], ls2[3];
 
     tinynedo_vulkan_forward_only(solver, g.data(), lg.data(), lu.data(), lsIn, TINYNEDO_VK_MODE_REPO_GLSL450, out0.data(), ls0, nullptr);
     tinynedo_vulkan_forward_only(solver, g.data(), lg.data(), lu.data(), lsIn, TINYNEDO_VK_MODE_SCALAR_F16,   out1.data(), ls1, nullptr);
-    tinynedo_vulkan_forward_only(solver, g.data(), lg.data(), lu.data(), lsIn, TINYNEDO_VK_MODE_COOPMAT_XMX,  out2.data(), ls2, nullptr);
-
-    float diff01 = 0.0f, diff02 = 0.0f;
+    float diff01 = 0.0f;
+    bool ok = true;
     for (size_t i = 0; i < out0.size(); ++i) {
+        ok &= std::isfinite(out0[i]) && std::isfinite(out1[i]);
         diff01 = std::max(diff01, std::fabs(out0[i] - out1[i]));
-        diff02 = std::max(diff02, std::fabs(out0[i] - out2[i]));
     }
-    bool ok = (diff01 < 1e-6f && diff02 < 1e-4f);
-    std::printf("[%s] 3-Level v3 Forward (S=%u): Scalar vs Repo = %.3e, CoopMat vs Repo = %.3e\n",
-                ok ? "PASS" : "FAIL", sc.S, diff01, diff02);
+    ok &= diff01 < 1e-6f;
+    for (int mode : {TINYNEDO_VK_MODE_COOPMAT, TINYNEDO_VK_MODE_COOPMAT2, TINYNEDO_VK_MODE_AUTO}) {
+        if ((mode == TINYNEDO_VK_MODE_COOPMAT && !tinynedo_vulkan_has_coopmat(solver)) ||
+            (mode == TINYNEDO_VK_MODE_COOPMAT2 && !tinynedo_vulkan_has_coopmat2(solver))) {
+            std::printf("[SKIP] %s / %s unavailable\n", label, tinynedo_vulkan_mode_name(mode));
+            continue;
+        }
+        tinynedo_vulkan_forward_only(solver, g.data(), lg.data(), lu.data(), lsIn, mode, out2.data(), ls2, nullptr);
+        float diff = 0.0f, scaleDiff = 0.0f;
+        bool modeOk = true;
+        for (size_t i = 0; i < out2.size(); ++i) {
+            modeOk &= std::isfinite(out2[i]);
+            diff = std::max(diff, std::fabs(out0[i] - out2[i]));
+        }
+        for (int i = 0; i < 3; ++i) {
+            modeOk &= std::isfinite(ls2[i]) && std::isfinite(ls0[i]);
+            scaleDiff = std::max(scaleDiff, std::fabs(ls0[i] - ls2[i]));
+        }
+        modeOk &= diff < 1e-4f && scaleDiff < 1e-3f;
+        if (mode == TINYNEDO_VK_MODE_AUTO) {
+            float selectedScale[3];
+            tinynedo_vulkan_forward_only(solver, g.data(), lg.data(), lu.data(), lsIn,
+                tinynedo_vulkan_preferred_mode(solver), selected.data(), selectedScale, nullptr);
+            modeOk &= std::memcmp(selected.data(), out2.data(), out2.size() * sizeof(float)) == 0 &&
+                      std::memcmp(selectedScale, ls2, sizeof(ls2)) == 0;
+        }
+        ok &= modeOk;
+        std::printf("[%s] %s / %s (N=%u S=%u): max_update_diff=%.3e max_logscale_diff=%.3e\n",
+            modeOk ? "PASS" : "FAIL", label, tinynedo_vulkan_mode_name(mode), n, desc.num_supers, diff, scaleDiff);
+    }
     tinynedo_vulkan_destroy(solver);
     return ok;
 }
 
-static bool testTrajectory(const std::string& preset, const char* weights, const char* spv, int frames) {
+static bool testMatrixTileTails(const char* weights, const char* spv) {
+    bool ok = true;
+    for (uint32_t n : {1u, 15u, 16u, 17u, 31u, 32u, 33u}) {
+        std::vector<float> positions(n * 4, 0.0f), pinned(n, 0.0f);
+        std::vector<uint32_t> row(n + 1), neighbors(n), clusters(n, 0u);
+        for (uint32_t i = 0; i < n; ++i) {
+            positions[i * 4 + 1] = 1.0f;
+            positions[i * 4 + 3] = 0.1f;
+            pinned[i] = i % 7 == 0 ? 1.0f : 0.0f;
+            row[i] = neighbors[i] = i;
+        }
+        row[n] = n;
+        uint32_t coarseRow[2] = {0, 1}, coarseNeighbor = 0;
+        float clusterInv = 1.0f / float(n);
+        TinyNedoVulkanMeshDesc desc{};
+        desc.num_verts = n;
+        desc.num_clusters = 1;
+        desc.positions = positions.data();
+        desc.pinned = pinned.data();
+        desc.csr_row_ptr = row.data();
+        desc.csr_neighbors = neighbors.data();
+        desc.csr_nnz = n;
+        desc.cluster_id = clusters.data();
+        desc.cluster_inv_size = &clusterInv;
+        desc.coarse_row_ptr = coarseRow;
+        desc.coarse_neighbors = &coarseNeighbor;
+        desc.coarse_nnz = 1;
+        ok &= testForwardModes(desc, weights, spv, "Matrix tile tails");
+    }
+    return ok;
+}
+
+static bool testTrajectory(const std::string& preset, const char* weights, const char* spv, int frames, int mode) {
     auto sc = tn_scene::buildPresetScene(preset);
     auto desc = sc.toMeshDesc();
     auto* solver = tinynedo_vulkan_create(&desc, weights, spv);
-    int mode = tinynedo_vulkan_has_coopmat(solver) ? TINYNEDO_VK_MODE_COOPMAT_XMX : TINYNEDO_VK_MODE_SCALAR_F16;
+    if ((mode == TINYNEDO_VK_MODE_COOPMAT && !tinynedo_vulkan_has_coopmat(solver)) ||
+        (mode == TINYNEDO_VK_MODE_COOPMAT2 && !tinynedo_vulkan_has_coopmat2(solver))) {
+        std::fprintf(stderr, "Requested trajectory backend %s unavailable.\n", tinynedo_vulkan_mode_name(mode));
+        tinynedo_vulkan_destroy(solver);
+        return false;
+    }
     auto p = makeStepParams(sc, mode);
 
     double totalGpuMs = 0.0;
@@ -274,21 +335,33 @@ static bool testTrajectory(const std::string& preset, const char* weights, const
 int main(int argc, char** argv) {
     const char* weights = (argc > 1) ? argv[1] : TINYNEDO_DEFAULT_WEIGHTS;
     const char* spv     = (argc > 2) ? argv[2] : TINYNEDO_DEFAULT_SPV_DIR;
+    char* end = nullptr;
+    long requestedMode = TINYNEDO_VK_MODE_AUTO;
+    if (argc > 3) requestedMode = std::strtol(argv[3], &end, 10);
+    if (requestedMode < TINYNEDO_VK_MODE_AUTO || requestedMode >= TINYNEDO_VK_MODE_COUNT ||
+        (end && (end == argv[3] || *end))) {
+        std::fprintf(stderr, "Trajectory mode must be -1 (Auto), 0 (Repo GLSL), 1 (Scalar FP16), 2 (CoopMat), or 3 (CoopMat2).\n");
+        return 1;
+    }
+    int mode = int(requestedMode);
 
     bool allOk = true;
     allOk &= testRestPoseZeroForce("sphere3",    weights, spv, 1e-4f);
     allOk &= testRestPoseZeroForce("jelly",      weights, spv, 1e-3f);
     allOk &= testRestPoseZeroForce("trampoline", weights, spv, 1e-3f);
-    allOk &= testV3ForwardModes(weights, spv);
-    allOk &= testTrajectory("sphere3",     weights, spv, 120);
-    allOk &= testTrajectory("jelly",       weights, spv, 180);
-    allOk &= testTrajectory("trampoline",  weights, spv, 120);
-    allOk &= testTrajectory("abd_box",     weights, spv, 120);
-    allOk &= testTrajectory("hammock2way", weights, spv, 90);
-    allOk &= testTrajectory("torusknot",   weights, spv, 90);
-    allOk &= testTrajectory("tear",        weights, spv, 90);
-    allOk &= testTrajectory("rl_fold",     weights, spv, 90);
-    allOk &= testTrajectory("hair_rods",   weights, spv, 90);
+    auto sc = tn_scene::buildPresetScene("trampoline");
+    auto desc = sc.toMeshDesc();
+    allOk &= testForwardModes(desc, weights, spv, "3-Level v3 Forward");
+    allOk &= testMatrixTileTails(weights, spv);
+    allOk &= testTrajectory("sphere3",     weights, spv, 120, mode);
+    allOk &= testTrajectory("jelly",       weights, spv, 180, mode);
+    allOk &= testTrajectory("trampoline",  weights, spv, 120, mode);
+    allOk &= testTrajectory("abd_box",     weights, spv, 120, mode);
+    allOk &= testTrajectory("hammock2way", weights, spv, 90, mode);
+    allOk &= testTrajectory("torusknot",   weights, spv, 90, mode);
+    allOk &= testTrajectory("tear",        weights, spv, 90, mode);
+    allOk &= testTrajectory("rl_fold",     weights, spv, 90, mode);
+    allOk &= testTrajectory("hair_rods",   weights, spv, 90, mode);
 
     std::printf("\n=== PARITY SUITE: %s ===\n", allOk ? "ALL PASSED" : "FAILED");
     return allOk ? 0 : 1;

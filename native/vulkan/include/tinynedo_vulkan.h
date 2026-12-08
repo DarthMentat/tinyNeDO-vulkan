@@ -8,10 +8,23 @@ extern "C" {
 typedef struct TinyNedoVulkanSolver TinyNedoVulkanSolver;
 
 enum TinyNedoVulkanMode {
+    TINYNEDO_VK_MODE_AUTO        = -1, // Fastest correct backend measured for this solver
     TINYNEDO_VK_MODE_REPO_GLSL450 = 0, // Existing repo GLSL 450 Stage-3 (unpackHalf2x16 + barrier pool)
     TINYNEDO_VK_MODE_SCALAR_F16   = 1, // Optimized Non-CoopMat Vulkan (FP16 SRAM + subgroupAdd)
-    TINYNEDO_VK_MODE_COOPMAT_XMX  = 2, // Vulkan VK_KHR_cooperative_matrix (8x16x16 FP16->FP32)
+    TINYNEDO_VK_MODE_COOPMAT      = 2, // VK_KHR_cooperative_matrix, 16- or 32-lane subgroups
+    TINYNEDO_VK_MODE_COOPMAT_XMX  = TINYNEDO_VK_MODE_COOPMAT, // Compatibility alias
+    TINYNEDO_VK_MODE_COOPMAT2     = 3, // VK_NV_cooperative_matrix2 flexible dimensions
+    TINYNEDO_VK_MODE_COUNT        = 4,
 };
+
+enum TinyNedoVulkanMatrixFeatures {
+    TINYNEDO_VK_MATRIX_COOPMAT = 1,
+    TINYNEDO_VK_MATRIX_COOPMAT2 = 2,
+    TINYNEDO_VK_MATRIX_SUBGROUP32 = 4, // Preserve the queried shader layout on shared devices
+};
+
+// Query supported shader configurations, not just extension names.
+int tinynedo_vulkan_matrix_features(void* vk_instance, void* vk_physical_device);
 
 typedef struct TinyNedoVulkanMeshDesc {
     uint32_t num_verts;
@@ -137,13 +150,13 @@ TinyNedoVulkanSolver* tinynedo_vulkan_create(
     const char* spv_dir
 );
 
-// Create solver sharing an existing Vulkan 1.3 device/queue (for zero-readback rendering).
+// The matrix_features flags must describe features enabled on the shared device.
 TinyNedoVulkanSolver* tinynedo_vulkan_create_with_device(
     void* vk_physical_device,
     void* vk_device,
     void* vk_queue,
     uint32_t queue_family_index,
-    int has_coopmat,
+    int matrix_features,
     const TinyNedoVulkanMeshDesc* mesh,
     const char* weights_f16_path,
     const char* spv_dir
@@ -153,6 +166,9 @@ void tinynedo_vulkan_destroy(TinyNedoVulkanSolver* s);
 
 const char* tinynedo_vulkan_device_name(const TinyNedoVulkanSolver* s);
 int tinynedo_vulkan_has_coopmat(const TinyNedoVulkanSolver* s);
+int tinynedo_vulkan_has_coopmat2(const TinyNedoVulkanSolver* s);
+int tinynedo_vulkan_preferred_mode(const TinyNedoVulkanSolver* s);
+const char* tinynedo_vulkan_mode_name(int mode);
 
 // Returns the VkBuffer handle (as uint64_t) for pos_curr [N * vec4] for zero-readback rendering.
 uint64_t tinynedo_vulkan_get_pos_buffer(const TinyNedoVulkanSolver* s);
