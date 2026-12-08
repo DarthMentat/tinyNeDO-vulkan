@@ -1,0 +1,86 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+const uint W = 32u;
+const float POOL_SCALE = 4096.0;
+const uint OFF_WS1_W = 11272u;
+const uint OFF_WS2_W = 12328u;
+
+layout(push_constant) uniform SuperPC {
+    uint num_clusters;
+    uint num_supers;
+    uint op; // 0=clear(S), 1=restrict(C), 2=hop1(S), 3=hop2(S), 4=prolong(C)
+    uint _pad0;
+} sp;
+
+layout(set = 0, binding = 0, std430) readonly buffer WeightsBuf   { float16_t weights[]; };
+layout(set = 0, binding = 1, std430) readonly buffer SuperIdBuf   { uint super_id[]; };
+layout(set = 0, binding = 2, std430) readonly buffer SuperInvBuf  { float super_inv_size[]; };
+layout(set = 0, binding = 3, std430) readonly buffer SuperRowBuf  { uint super_row_ptr[]; };
+layout(set = 0, binding = 4, std430) readonly buffer SuperNbrBuf  { uint super_neighbors[]; };
+layout(set = 0, binding = 5, std430) buffer CoarseHBuf            { float coarse_h[]; };
+layout(set = 0, binding = 6, std430) buffer SuperAccBuf           { int super_acc[]; };
+layout(set = 0, binding = 7, std430) buffer SuperHBuf             { float super_h[]; };
+layout(set = 0, binding = 8, std430) buffer SuperOutBuf           { float super_out[]; };
+
+shared float s_sm[32];
+
+float silu(float x) { return x / (1.0 + exp(-clamp(x, -20.0, 20.0))); }
+
+void main() {
+    uint wid = gl_WorkGroupID.x;
+    uint o   = gl_LocalInvocationID.x;
+
+    if (sp.op == 0u) {
+        if (wid < sp.num_supers) {
+            super_acc[wid * W + o] = 0;
+        }
+    } else if (sp.op == 1u) {
+        if (wid >= sp.num_clusters) return;
+        uint sid = super_id[wid];
+        atomicAdd(super_acc[sid * W + o], int(round(coarse_h[wid * W + o] * POOL_SCALE)));
+    } else if (sp.op == 2u) {
+        if (wid >= sp.num_supers) return;
+        uint st = super_row_ptr[wid];
+        uint en = super_row_ptr[wid + 1u];
+        float inv_d = 1.0 / float(max(en - st, 1u));
+        float sm_o = 0.0;
+        for (uint e = st; e < en; ++e) {
+            uint nb = super_neighbors[e];
+            float sc = super_inv_size[nb] / POOL_SCALE;
+            sm_o += float(super_acc[nb * W + o]) * sc;
+        }
+        s_sm[o] = sm_o * inv_d;
+        barrier();
+
+        float acc = float(weights[OFF_WS1_W + 1024u + o]);
+        for (uint k = 0u; k < W; ++k) {
+            acc = fma(s_sm[k], float(weights[OFF_WS1_W + k * W + o]), acc);
+        }
+        super_h[wid * W + o] = silu(acc);
+    } else if (sp.op == 3u) {
+        if (wid >= sp.num_supers) return;
+        uint st = super_row_ptr[wid];
+        uint en = super_row_ptr[wid + 1u];
+        float inv_d = 1.0 / float(max(en - st, 1u));
+        float sm_o = 0.0;
+        for (uint e = st; e < en; ++e) {
+            sm_o += super_h[super_neighbors[e] * W + o];
+        }
+        s_sm[o] = sm_o * inv_d;
+        barrier();
+
+        float acc = float(weights[OFF_WS2_W + 1024u + o]);
+        for (uint k = 0u; k < W; ++k) {
+            acc = fma(s_sm[k], float(weights[OFF_WS2_W + k * W + o]), acc);
+        }
+        super_out[wid * W + o] = acc;
+    } else if (sp.op == 4u) {
+        if (wid >= sp.num_clusters) return;
+        uint sid = super_id[wid];
+        coarse_h[wid * W + o] += super_out[sid * W + o];
+    }
+}

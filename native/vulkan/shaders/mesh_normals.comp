@@ -1,0 +1,55 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform MeshNormPC {
+    uint num_verts;
+    uint num_tris;
+    uint op; // 0=clear, 1=accum_tris, 2=normalize
+    uint _pad0;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly buffer PosCurrBuf { vec4 pos_curr[]; };
+layout(set = 0, binding = 1, std430) readonly buffer TriIdxBuf  { uint tri_idx[]; };
+layout(set = 0, binding = 2, std430) buffer NormAccBuf          { int norm_acc[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer NormBuf   { vec4 normals[]; };
+
+const float N_SCALE = 65536.0;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (pc.op == 0u) {
+        if (gid < pc.num_verts) {
+            norm_acc[gid * 3u + 0u] = 0;
+            norm_acc[gid * 3u + 1u] = 0;
+            norm_acc[gid * 3u + 2u] = 0;
+        }
+    } else if (pc.op == 1u) {
+        if (gid >= pc.num_tris) return;
+        uint i0 = tri_idx[gid * 3u + 0u];
+        uint i1 = tri_idx[gid * 3u + 1u];
+        uint i2 = tri_idx[gid * 3u + 2u];
+        vec3 p0 = pos_curr[i0].xyz;
+        vec3 p1 = pos_curr[i1].xyz;
+        vec3 p2 = pos_curr[i2].xyz;
+        vec3 cr = cross(p1 - p0, p2 - p0);
+        float l = length(cr);
+        vec3 n = (l > 1.0e-10) ? (cr / l) : vec3(0.0, 1.0, 0.0);
+        int nx = int(round(n.x * N_SCALE));
+        int ny = int(round(n.y * N_SCALE));
+        int nz = int(round(n.z * N_SCALE));
+        uint idx[3] = uint[3](i0, i1, i2);
+        for (int k = 0; k < 3; ++k) {
+            uint b = idx[k] * 3u;
+            atomicAdd(norm_acc[b + 0u], nx);
+            atomicAdd(norm_acc[b + 1u], ny);
+            atomicAdd(norm_acc[b + 2u], nz);
+        }
+    } else if (pc.op == 2u) {
+        if (gid >= pc.num_verts) return;
+        uint b = gid * 3u;
+        vec3 n = vec3(float(norm_acc[b + 0u]), float(norm_acc[b + 1u]), float(norm_acc[b + 2u]));
+        float l = length(n);
+        n = (l > 1.0e-6) ? (n / l) : vec3(0.0, 1.0, 0.0);
+        normals[gid] = vec4(n, 0.0);
+    }
+}

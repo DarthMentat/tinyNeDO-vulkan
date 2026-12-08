@@ -1,0 +1,24 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const uint W = 32u;
+
+layout(push_constant) uniform NedoPC {
+    uint num_verts;
+    uint num_reduce_parts;
+    uint num_clusters;
+    uint _pad0;
+} u;
+
+layout(set = 0, binding = 0, std430) readonly buffer ClusterIdBuf { uint cluster_id[]; };
+layout(set = 0, binding = 1, std430) buffer H0Buf                 { float h0_buf[]; };
+layout(set = 0, binding = 2, std430) readonly buffer CoarseOutBuf { float coarse_out[]; };
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint i = gid >> 5u;
+    if (i >= u.num_verts) return;
+    uint o = gid & 31u;
+    uint cid = cluster_id[i];
+    h0_buf[gid] += coarse_out[cid * W + o];
+}
