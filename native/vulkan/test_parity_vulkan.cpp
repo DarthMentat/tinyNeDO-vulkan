@@ -1,5 +1,6 @@
 #include "tinynedo_vulkan.h"
 #include "tinynedo_scenes.h"
+#include "tinynedo_app_paths.h"
 
 #include <cmath>
 #include <cstdio>
@@ -271,8 +272,8 @@ static bool testTrajectory(const std::string& preset, const char* weights, const
 }
 
 int main(int argc, char** argv) {
-    const char* weights = (argc > 1) ? argv[1] : "../../weights/tiny_nedo_v3_w32.f16.bin";
-    const char* spv     = (argc > 2) ? argv[2] : "build";
+    const char* weights = (argc > 1) ? argv[1] : TINYNEDO_DEFAULT_WEIGHTS;
+    const char* spv     = (argc > 2) ? argv[2] : TINYNEDO_DEFAULT_SPV_DIR;
 
     bool allOk = true;
     allOk &= testRestPoseZeroForce("sphere3",    weights, spv, 1e-4f);

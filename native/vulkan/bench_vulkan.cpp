@@ -1,4 +1,5 @@
 #include "tinynedo_vulkan.h"
+#include "tinynedo_app_paths.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -132,8 +133,8 @@ static double median(std::vector<double>& v) {
 }
 
 int main(int argc, char** argv) {
-    const char* weights = (argc > 1) ? argv[1] : "../../weights/tiny_nedo_v2_w32.f16.bin";
-    const char* spvDir  = (argc > 2) ? argv[2] : "build";
+    const char* weights = (argc > 1) ? argv[1] : TINYNEDO_DEFAULT_WEIGHTS;
+    const char* spvDir  = (argc > 2) ? argv[2] : TINYNEDO_DEFAULT_SPV_DIR;
     const char* outJson = (argc > 3) ? argv[3] : "vulkan_benchmark.json";
 
     // 1. Numerical parity check: Repo GLSL450 vs Scalar FP16 SRAM vs CoopMat 8x16x16 XMX

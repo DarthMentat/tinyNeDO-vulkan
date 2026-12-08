@@ -24,6 +24,18 @@ cd tinyNeDO-vulkan/native/vulkan
 make -j$(nproc) all && make test && make demo
 ```
 
+**Windows (native MSVC):** Install Visual Studio/Build Tools with **Desktop development with C++**, **C++ CMake tools for Windows**, and the **Vulkan SDK**, then use a normal PowerShell terminal:
+
+```powershell
+git clone --recursive https://github.com/DarthMentat/tinyNeDO-vulkan.git
+cd tinyNeDO-vulkan\native\vulkan
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 all
+if ($LASTEXITCODE -eq 0) { powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 test }
+if ($LASTEXITCODE -eq 0) { powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 demo }
+```
+
+Visual Studio is discovered automatically and GLFW is built from pinned sources when not already installed. No Make or WSL needed. See the [native Vulkan guide](native/vulkan/README.md) for prerequisites, troubleshooting, and CMake/Visual Studio usage.
+
 ---
 
 ## Upstream: tinyNeDO

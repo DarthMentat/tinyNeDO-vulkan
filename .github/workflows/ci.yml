@@ -6,6 +6,26 @@ on:
   pull_request:
 
 jobs:
+  native-vulkan-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Vulkan SDK
+        uses: humbletim/install-vulkan-sdk@30ba978f977e81b72d091fc8888feb1fb26f9aff # v1.2
+        with:
+          version: 1.4.350.0
+          cache: true
+
+      - name: Build native Vulkan applications and validate shaders
+        shell: powershell
+        working-directory: native/vulkan
+        run: .\build.ps1 all -Jobs 2
+
+      # Hosted runners have no suitable GPU; run parity and demo smoke tests locally.
+
   verify:
     runs-on: ubuntu-latest
     steps:

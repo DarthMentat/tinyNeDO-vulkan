@@ -49,13 +49,13 @@ build/imgui_imgui_impl_glfw.o: $(IMGUI_DIR)/backends/imgui_impl_glfw.cpp | build
 build/imgui_imgui_impl_vulkan.o: $(IMGUI_DIR)/backends/imgui_impl_vulkan.cpp | build
 	$(CXX) $(IMGUI_CXXFLAGS) -c $< -o $@
 
-build/bench_vulkan: $(SPVS) src/tinynedo_vulkan.cpp bench_vulkan.cpp include/tinynedo_vulkan.h
+build/bench_vulkan: $(SPVS) src/tinynedo_vulkan.cpp bench_vulkan.cpp include/tinynedo_vulkan.h include/tinynedo_app_paths.h
 	$(CXX) $(CXXFLAGS) src/tinynedo_vulkan.cpp bench_vulkan.cpp -o $@ $(LDFLAGS)
 
-build/test_parity_vulkan: $(SPVS) src/tinynedo_vulkan.cpp test_parity_vulkan.cpp include/tinynedo_vulkan.h include/tinynedo_scenes.h
+build/test_parity_vulkan: $(SPVS) src/tinynedo_vulkan.cpp test_parity_vulkan.cpp include/tinynedo_vulkan.h include/tinynedo_scenes.h include/tinynedo_app_paths.h
 	$(CXX) $(CXXFLAGS) src/tinynedo_vulkan.cpp test_parity_vulkan.cpp -o $@ $(LDFLAGS)
 
-build/demo_vulkan: $(SPVS) $(IMGUI_OBJS) src/tinynedo_vulkan.cpp demo_vulkan.cpp include/tinynedo_vulkan.h include/tinynedo_scenes.h
+build/demo_vulkan: $(SPVS) $(IMGUI_OBJS) src/tinynedo_vulkan.cpp demo_vulkan.cpp include/tinynedo_vulkan.h include/tinynedo_scenes.h include/tinynedo_app_paths.h
 	$(CXX) $(CXXFLAGS) -I$(IMGUI_DIR) -I$(IMGUI_DIR)/backends src/tinynedo_vulkan.cpp demo_vulkan.cpp $(IMGUI_OBJS) -o $@ $(LDFLAGS) -lglfw
 
 run: build/bench_vulkan

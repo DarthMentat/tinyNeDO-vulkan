@@ -12,6 +12,7 @@
 
 #include "tinynedo_vulkan.h"
 #include "tinynedo_scenes.h"
+#include "tinynedo_app_paths.h"
 
 #include <algorithm>
 #include <array>
@@ -354,7 +355,11 @@ struct DemoState {
     bool paused = false;
     bool stepOnce = false;
     bool resetRequested = false;
+#ifdef _WIN32
+    bool vsync = true;
+#else
     bool vsync = false;
+#endif
     bool pendingVsyncToggle = false;
     bool showHud = true;
     bool showTune = false;
@@ -450,8 +455,8 @@ static bool activeButton(const char* label, bool active, ImVec2 sz = ImVec2(0, 0
 // Main Application
 // ============================================================================
 int main(int argc, char** argv) {
-    std::string weightsPath = "../../weights/tiny_nedo_v3_w32.f16.bin";
-    std::string spvDir      = "build";
+    std::string weightsPath = TINYNEDO_DEFAULT_WEIGHTS;
+    std::string spvDir      = TINYNEDO_DEFAULT_SPV_DIR;
     int initialScene = 0;
     int smokeFrames = 0;
 
@@ -1568,6 +1573,7 @@ int main(int argc, char** argv) {
             auto sp = buildStepParams(st.backendMode);
             double simMs = tinynedo_vulkan_step(solver, &sp, nullptr);
             st.gpuSimMsSmooth = (st.gpuSimMsSmooth == 0.0) ? simMs : (st.gpuSimMsSmooth * 0.90 + simMs * 0.10);
+#ifdef __linux__
             double tNow = glfwGetTime();
             if (tNow - st.lastFreqPoll >= 0.25) {
                 st.lastFreqPoll = tNow;
@@ -1582,6 +1588,7 @@ int main(int argc, char** argv) {
                 }
                 if (mhz > 0) st.gpuFreqMhz = mhz;
             }
+#endif
         }
 
         // Acquire swapchain image
