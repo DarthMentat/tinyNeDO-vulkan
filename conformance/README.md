@@ -20,8 +20,8 @@ conformance/run.sh --strict-fingerprints  # also fail when output bits change (C
 conformance/run.sh --bless                # re-record goldens after an intended change
 ```
 
-A full run takes about 14 minutes in Docker on an Apple M1 (six scenes, six variants,
-everything run twice for the determinism check).
+A full run takes about 5 minutes on a GitHub x86 runner and 14 minutes in Docker on an
+Apple M1 (six scenes, six variants, everything run twice for the determinism check).
 
 On macOS (no lavapipe; real GPUs are not bit-reproducible, so no determinism check):
 
@@ -111,7 +111,7 @@ default < scene < hardware < variant.
 | `forward` | `3e-5` | `2.6e-6` | `8.1e-6` | `6.9e-6` |
 | `forward.small` | `1.5e-4` | `4.7e-6` | `4.8e-5` | `5.1e-5` |
 | `*.log_scale` | `1e-4` | `4.8e-6` | `1.6e-5` | `1.7e-5` |
-| `gradient` | `1e-5` | `0` | `1.5e-6` | `1.5e-6` |
+| `gradient` | `1e-5` | `0` (Docker) / `2.9e-7` (x86 CI) | `1.5e-6` | `1.5e-6` |
 
 FP16 activations (the variants in `tolerances.json` → `variants`):
 
@@ -128,18 +128,23 @@ run, so results spread further; those devices get the `hardware` limits.
 
 | Check | lavapipe limit | lavapipe (Docker / x86 CI) | GPU limit | Apple M1 |
 | :--- | :--- | :--- | :--- | :--- |
-| `frame1`, `cloth_hang`, `cloth_pin_drag` | `0.5` mm | `0.085` / `0.145` mm | `0.5` mm | `0.214` mm |
-| `frame1`, other cloth scenes | `0.03` mm | `0.0013` / `0.003` mm | `0.5` mm | `0.239` mm |
-| `frame1`, `jelly_tet` | `0.005` mm | `0.00007` / `0.00018` mm | `0.05` mm | `0.011` mm |
-| `late.centroid` | `40` mm | `16.5` / `8.3` mm | `40` mm | `15.3` mm |
-| `late.extent` | `80` mm | `38.9` / `21.2` mm | `100` mm | `63.2` mm |
-| `late.mean_strain`, cloth | `0.004` | `0.00085` / `0.0006` | `0.004` | `0.0016` |
-| `late.mean_strain`, `jelly_tet` | `0.02` | `0.0066` / `0.0106` | `0.05` | `0.026` |
+| `frame1`, `cloth_hang`, `cloth_pin_drag` | `0.5` mm | `0.085` / `0.086` mm | `0.5` mm | `0.214` mm |
+| `frame1`, `cloth_sphere`, `cloth_capsule` | `0.03` mm | `0.0013` / `0.0014` mm | `0.5` mm | `0.239` mm |
+| `frame1`, `cloth_two_layer` | `0.3` mm | `0.0005` / `0.117` mm | `0.5` mm | `0.164` mm |
+| `frame1`, `jelly_tet` | `0.005` mm | `0.00007` / `0.00007` mm | `0.05` mm | `0.011` mm |
+| `late.centroid` | `40` mm | `16.5` / `9.0` mm | `40` mm | `15.3` mm |
+| `late.extent` | `80` mm | `38.9` / `54.5` mm | `100` mm | `63.2` mm |
+| `late.mean_strain`, cloth | `0.004` | `0.00085` / `0.0014` | `0.004` | `0.0016` |
+| `late.mean_strain`, `jelly_tet` | `0.02` | `0.0066` / `0.0119` | `0.05` | `0.026` |
 | `inv.max_strain`, cloth / jelly | `1.25` / `2.0` | `1.079` / `1.41` | same | `1.111` / `1.421` |
 | `inv.*` penetration, pinned drift, layer crossings | `2` mm, `0.001` mm, `0` | `0` | same | `0` |
 
-The x86 CI column predates the three new scenes; its worst values come from `cloth_hang`,
-`cloth_sphere` and `jelly_tet`.
+The lavapipe goldens are recorded in Docker on arm64; the x86 CI column is the difference
+from them on the GitHub runner (AMD EPYC, Mesa 26.2.4, LLVM 22). Most of it is CPU and LLVM
+code generation, not the variant: on `cloth_two_layer`, whose layers start inside each
+other's contact range, every variant including the reference differs by `0.117` mm at
+frame 1 on x86 and by at most `0.0005` mm on arm64. The largest late values are all
+`cloth_capsule`, the most chaotic scene.
 
 ### Why later frames are compared loosely
 
