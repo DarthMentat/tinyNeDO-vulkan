@@ -1,4 +1,4 @@
-/** Types for step_sequence.js (the solver step's dispatch order, shared by engine.js / engine.ts and demo.js). */
+/** Types for step_sequence.js (the solver step's dispatch order, shared by engine.js and demo.js). */
 export declare const HASH_TABLE_SIZE: number;
 export declare const MAX_VT_PAIRS: number;
 export declare const MAX_EE_PAIRS: number;

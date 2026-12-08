@@ -164,14 +164,22 @@ jobs:
           node --check packages/three/three-pr/examples/jsm/physics/TinyNedoPhysics.js
           for f in conformance/*.mjs conformance/lib/*.mjs; do node --check "$f"; done
 
-      - name: Unit tests (uniform layouts vs WGSL structs, step sequence)
+      - name: Unit tests (uniform layouts vs WGSL structs, step sequence, .d.ts files vs JS)
         run: node --test "tests/*.test.mjs"
 
-      # dist/index.js bundles mesh.js, uniforms.js, step_sequence.js and engine.js; it must be rebuilt with them.
+      # dist/index.js bundles mesh.js, uniforms.js, step_sequence.js and engine.js, and dist/index.d.ts
+      # is built from engine.d.ts, step_sequence.d.ts and src/index.d.ts; both must be rebuilt with them.
       - name: packages/three bundle is up to date
         run: |
           node packages/three/build.mjs
           git diff --exit-code -- packages/three
+
+      # TypeScript and @webgpu/types are pinned in tests/types/package-lock.json.
+      - name: Type-check the .d.ts files (tsc, strict)
+        working-directory: tests/types
+        run: |
+          npm ci --no-audit --no-fund
+          npx tsc -p .
 
       - name: Verify Weight Files & Manifests
         run: |
@@ -195,7 +203,10 @@ jobs:
           import re, struct
           from pathlib import Path
           bad = {b"tEXt", b"iTXt", b"zTXt", b"eXIf", b"tIME", b"iCCP"}
-          for p in Path(".").rglob("*.png"):
+          # Only the repo's own files: installed packages (tests/types/node_modules) are skipped.
+          def own(pattern):
+              return (p for p in Path(".").rglob(pattern) if "node_modules" not in p.parts)
+          for p in own("*.png"):
               raw = p.read_bytes()
               pos = 8
               while pos + 8 <= len(raw):
@@ -204,7 +215,7 @@ jobs:
                   assert ctype not in bad, f"Metadata chunk {ctype} in {p}"
                   pos += 12 + clen
           link_rx = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
-          for md in Path(".").rglob("*.md"):
+          for md in own("*.md"):
               for m in link_rx.finditer(md.read_text(encoding="utf-8")):
                   t = m.group(1).strip()
                   if not t.startswith(("http://", "https://", "mailto:", "#")):

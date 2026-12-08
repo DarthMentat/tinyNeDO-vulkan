@@ -132,8 +132,8 @@ function stageKeysInSource(file) {
   return [...m[1].matchAll(/^\s+(\w+): \[/gm)].map((k) => k[1]);
 }
 
-test("engine.js, engine.ts and demo.js map exactly the stages of the sequence", () => {
-  for (const file of ["engine.js", "engine.ts", "demo.js"]) {
+test("engine.js and demo.js map exactly the stages of the sequence", () => {
+  for (const file of ["engine.js", "demo.js"]) {
     assert.deepEqual(stageKeysInSource(file), [...STEP_STAGES], file);
   }
   // engine.js's map, evaluated: every non-super stage has a pipeline and bind groups.

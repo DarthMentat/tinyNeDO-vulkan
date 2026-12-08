@@ -524,4 +524,11 @@ export async function TinyNedoPhysics(renderer, THREE, TSL, options = {}) {
   };
 }
 
-export { buildClothFromIndexedMesh, buildClothGrid, buildTetMesh, TinyNedoWebGPUSolver };
+export {
+  buildClothFromIndexedMesh,
+  buildClothGrid,
+  buildTetMesh,
+  TinyNedoWebGPUSolver,
+  EMBEDDED_SHADERS,
+  decodeEmbeddedV3Weights,
+};

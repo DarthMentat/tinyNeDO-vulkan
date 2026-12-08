@@ -1,0 +1,9 @@
+{
+  "name": "tinynedo-type-tests",
+  "private": true,
+  "description": "Compile-only check of the TypeScript declarations: npm ci && npx tsc -p .",
+  "devDependencies": {
+    "@webgpu/types": "0.1.74",
+    "typescript": "5.9.3"
+  }
+}

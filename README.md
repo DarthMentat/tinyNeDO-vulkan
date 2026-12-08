@@ -133,7 +133,7 @@ All backends load the **same `26.8 KB` v3 (or `22.5 KB` v2) FP16 weight file** (
 
 | Target | Path | Highlights |
 | :--- | :--- | :--- |
-| **WebGPU Core (v3)** | [`engine.ts`](engine.ts) · [`mesh.js`](mesh.js) · [`mesh_io.js`](mesh_io.js) · [`shaders/`](shaders/) | 3-level V-cycle (`tiny_nedo_v3_super.wgsl`), GPU `.glb`/`.obj` Mesh-to-SDF (`mesh_to_sdf.wgsl`), Cosserat rods (`rod_grad.wgsl`), `1024²` PCF shadows + Silk/Linen/Denim, 2-way GPU rigid, tearing, Planar-DAT |
+| **WebGPU Core (v3)** | [`engine.js`](engine.js) ([types](engine.d.ts)) · [`mesh.js`](mesh.js) · [`mesh_io.js`](mesh_io.js) · [`shaders/`](shaders/) | 3-level V-cycle (`tiny_nedo_v3_super.wgsl`), VT + EE self-contact, Planar-DAT, tets, capsules, pin targets. The browser demo ([`demo.js`](demo.js)) adds GPU `.glb`/`.obj` Mesh-to-SDF (`mesh_to_sdf.wgsl`), Cosserat rods (`rod_grad.wgsl`), 2-way GPU rigid, tearing, `1024²` PCF shadows + Silk/Linen/Denim |
 | **Three.js WebGPU** | [`packages/three/`](packages/three/README.md) · [`examples/three/`](examples/three/index.html) | `tinynedo-three` `0.3.0`: `TinyNedoThreeCloth.fromBufferGeometry`, TSL `StorageBufferAttribute` zero-readback blit |
 | **Vulkan 1.3 (`CoopMat`)** | [`native/vulkan/`](native/vulkan/README.md) | Full v3 3-level V-cycle + adaptive `VK_KHR_cooperative_matrix` (`8×16×16` XMX & `16×16×16` subgroup32) / `CoopMat2` / Scalar FP16 + Linux & Windows MSVC + Dear ImGui desktop demo (12 scenes + 128×128 stress test) |
 | **Apple Metal (`MSL`)** | [`native/metal/`](native/metal/README.md) | Full v3 3-level V-cycle + `<16 KB` `threadgroup` SRAM + `simdgroup_half8x8 -> float8x8` MMA + C API (0 warnings) |
@@ -143,7 +143,7 @@ All backends load the **same `26.8 KB` v3 (or `22.5 KB` v2) FP16 weight file** (
 | **Godot 4** | [`integrations/godot/`](integrations/godot/README.md) | `RenderingDevice` compute addon (`tiny_nedo_cloth.gd` + v3 Vulkan/Metal/D3D12 GLSL 450 `tiny_nedo_v3_super.glsl`) |
 | **Unreal Engine 5** | [`integrations/unreal/`](integrations/unreal/README.md) | `TinyNedo.uplugin`, `UTinyNedoComponent`, `FGlobalShader` + `FRDGBuilder`, v3 USF compute (`TinyNedoV3Super.usf`) |
 | **Conformance Suite** | [`conformance/`](conformance/README.md) | Same scene packs through WebGPU (`engine.js` on Dawn) and native Vulkan on software Vulkan (Mesa lavapipe): kernel parity, first-frame and aggregate trajectory checks vs goldens, run-twice determinism |
-| **CI Validation** | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Automated JS ESM syntax, weight binary/manifest parity, markdown link & PNG hygiene checks, plus Linux/Windows Vulkan and macOS Metal builds |
+| **CI Validation** | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | JS ESM syntax; unit tests (uniform layouts vs WGSL, step order, `.d.ts` files vs the JS); a `tsc` check of the `.d.ts` files ([`tests/types/`](tests/types/)); `packages/three` bundle and types up to date; weight binary/manifest parity; markdown link & PNG hygiene; Linux/Windows Vulkan and macOS Metal builds; the [conformance suite](conformance/) on lavapipe and Metal |
 
 ---
 
