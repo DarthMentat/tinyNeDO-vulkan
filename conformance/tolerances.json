@@ -1,0 +1,25 @@
+{
+  "_about": "Limits for conformance/compare.mjs. Values were set from measured spread across WebGPU (f32, f16, f16+subgroups) and Vulkan (glsl450, scalar_f16) on Mesa lavapipe; see conformance/README.md for the measurements behind each number.",
+  "default": {
+    "kernel_forward_rel": 3e-05,
+    "kernel_log_scale_abs": 0.0001,
+    "kernel_grad_rel": 1e-05,
+    "first_frame_max_mm": 0.5,
+    "late_centroid_mm": 40,
+    "late_extent_mm": 60,
+    "late_mean_strain_abs": 0.04,
+    "pinned_drift_mm": 0.001,
+    "floor_penetration_mm": 2,
+    "sphere_penetration_mm": 2,
+    "max_edge_strain": 1.25
+  },
+  "scenes": {
+    "jelly_tet": {
+      "max_edge_strain": 2.0,
+      "first_frame_max_mm": 0.005
+    },
+    "cloth_sphere": {
+      "first_frame_max_mm": 0.03
+    }
+  }
+}

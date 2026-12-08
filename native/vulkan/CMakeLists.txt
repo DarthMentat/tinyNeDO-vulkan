@@ -87,7 +87,7 @@ target_compile_features(tinynedo_imgui PUBLIC cxx_std_17)
 target_include_directories(tinynedo_imgui PUBLIC "${IMGUI_DIR}" "${IMGUI_DIR}/backends" "${VK_INC}")
 target_link_libraries(tinynedo_imgui PUBLIC glfw Vulkan::Vulkan)
 
-foreach(APP bench_vulkan test_parity_vulkan demo_vulkan)
+foreach(APP bench_vulkan test_parity_vulkan conformance_vulkan demo_vulkan)
     add_executable(${APP} "${APP}.cpp")
     target_link_libraries(${APP} PRIVATE tinynedo_vulkan)
     add_dependencies(${APP} tinynedo_shaders)
@@ -99,19 +99,19 @@ endforeach()
 target_link_libraries(demo_vulkan PRIVATE tinynedo_imgui)
 
 if(MSVC)
-    foreach(TARGET tinynedo_vulkan tinynedo_imgui bench_vulkan test_parity_vulkan demo_vulkan)
+    foreach(TARGET tinynedo_vulkan tinynedo_imgui bench_vulkan test_parity_vulkan conformance_vulkan demo_vulkan)
         target_compile_definitions(${TARGET} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
         target_compile_options(${TARGET} PRIVATE /utf-8 /permissive-)
     endforeach()
 else()
-    foreach(TARGET tinynedo_vulkan bench_vulkan test_parity_vulkan demo_vulkan)
+    foreach(TARGET tinynedo_vulkan bench_vulkan test_parity_vulkan conformance_vulkan demo_vulkan)
         target_compile_options(${TARGET} PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
     endforeach()
 endif()
 
 get_filename_component(DEFAULT_WEIGHTS "${CMAKE_CURRENT_SOURCE_DIR}/../../weights/tiny_nedo_v3_w32.f16.bin" ABSOLUTE)
 set(TINYNEDO_WEIGHTS "${DEFAULT_WEIGHTS}" CACHE FILEPATH "Tiny-NeDO FP16 weights")
-foreach(APP bench_vulkan test_parity_vulkan demo_vulkan)
+foreach(APP bench_vulkan test_parity_vulkan conformance_vulkan demo_vulkan)
     target_compile_definitions(${APP} PRIVATE
         TINYNEDO_DEFAULT_WEIGHTS="${TINYNEDO_WEIGHTS}"
         TINYNEDO_DEFAULT_SPV_DIR="${SPV_DIR}"

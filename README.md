@@ -142,6 +142,7 @@ All backends load the **same `26.8 KB` v3 (or `22.5 KB` v2) FP16 weight file** (
 | **Unity (UPM)** | [`integrations/unity/`](integrations/unity/README.md) | `TinyNedoCloth` MonoBehaviour, `GraphicsBuffer`, `CapsuleCollider[]`, v3 HLSL ComputeShaders (`TinyNedoV3Super.compute`) |
 | **Godot 4** | [`integrations/godot/`](integrations/godot/README.md) | `RenderingDevice` compute addon (`tiny_nedo_cloth.gd` + v3 Vulkan/Metal/D3D12 GLSL 450 `tiny_nedo_v3_super.glsl`) |
 | **Unreal Engine 5** | [`integrations/unreal/`](integrations/unreal/README.md) | `TinyNedo.uplugin`, `UTinyNedoComponent`, `FGlobalShader` + `FRDGBuilder`, v3 USF compute (`TinyNedoV3Super.usf`) |
+| **Conformance Suite** | [`conformance/`](conformance/README.md) | Same scene packs through WebGPU (`engine.js` on Dawn) and native Vulkan on software Vulkan (Mesa lavapipe): kernel parity, first-frame and aggregate trajectory checks vs goldens, run-twice determinism |
 | **CI Validation** | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Automated JS ESM syntax, weight binary/manifest parity, markdown link & PNG hygiene checks, plus Linux/Windows Vulkan and macOS Metal builds |
 
 ---
