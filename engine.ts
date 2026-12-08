@@ -10,6 +10,7 @@
  */
 
 import { SIM_PARAMS, DAT_PARAMS, packUniforms } from "./uniforms.js";
+import { HASH_TABLE_SIZE, MAX_VT_PAIRS, MAX_EE_PAIRS, encodeSubsteps, type StepStages } from "./step_sequence.js";
 
 export interface TinyNedoCapsule {
   a: [number, number, number];
@@ -83,9 +84,6 @@ export interface TinyNedoStepOptions {
 
 const EXPECTED_V3_WEIGHTS = 13384;
 const EXPECTED_V2_WEIGHTS = 11272;
-const HASH_TABLE_SIZE = 16384;
-const MAX_VT_PAIRS = 65536;
-const MAX_EE_PAIRS = 65536;
 const MAX_CAPSULES = 32;
 const CAPSULE_UNIFORM_BYTES = 16 + MAX_CAPSULES * 48; // 1552 B
 
@@ -657,88 +655,61 @@ export class TinyNedoWebGPUSolver {
     return { sim, dat };
   }
 
+  /** Pipeline and bind groups for each stage of step_sequence.js. */
+  stepStages(): StepStages {
+    const b = this.bgs;
+    return {
+      prepare: [this.pPrepare, b.prepare],
+      hashClear: [this.pHashClear, b.hashClear],
+      hashInsert: [this.pHashInsert, b.hashInsert],
+      hashQuery: [this.pHashQuery, b.hashQuery],
+      hashClearEE: [this.pHashClearEE, b.hashClearEE],
+      hashInsertEE: [this.pHashInsertEE, b.hashInsertEE],
+      hashQueryEE: [this.pHashQueryEE, b.hashQueryEE],
+      buildIndirect: [this.pBuildIndirect, b.ind],
+      datInit: [this.pDatInit, b.datInit],
+      datVtPred: [this.pDatVtTrunc, b.datVtPred],
+      datEePred: [this.pDatEeTrunc, b.datEePred],
+      datApplyPred: [this.pDatApplyPred, b.datApplyPred],
+      vertexGrad: [this.pVertexGrad, b.vertexGrad],
+      elasticGrad: [this.pElasticGrad, b.elasticGrad],
+      tetElastic: [this.pTetElastic, b.tetElastic],
+      vtContactGrad: [this.pVtContactGrad, b.vtContactGrad],
+      eeContactGrad: [this.pEeContactGrad, b.eeContactGrad],
+      nedoReduce: [this.pNedoReduce, b.nedoReduce],
+      nedoEncode: [this.pNedoEncode, b.nedoEncode],
+      nedoRestrict: [this.pNedoRestrict, b.nedoRestrict],
+      nedoCoarse1: [this.pNedoCoarse1, b.nedoCoarse1],
+      superClear: [this.pSuperClear, b.superClear],
+      superRestrict: [this.pSuperRestrict, b.superRestrict],
+      superHop1: [this.pSuperHop1, b.superHop1],
+      superHop2: [this.pSuperHop2, b.superHop2],
+      superProlong: [this.pSuperProlong, b.superProlong],
+      nedoCoarse2: [this.pNedoCoarse2, b.nedoCoarse2],
+      nedoProlong: [this.pNedoProlong, b.nedoProlong],
+      nedoUpdate: [this.pNedoUpdate, b.nedoUpdate],
+      nedoFinish: [this.pNedoFinish, b.nedoFinish],
+      datVt: [this.pDatVtTrunc, b.datVt],
+      datEe: [this.pDatEeTrunc, b.datEe],
+      datApply: [this.pDatApply, b.datApply],
+      datCommitScale: [this.pDatCommitScale, b.datCommitScale],
+      finishStep: [this.pFinishStep, b.finishStep],
+    };
+  }
+
   encodeStep(encoder: GPUCommandEncoder, opts: TinyNedoStepOptions = {}) {
     if (opts.capsules) this.setCapsules(opts.capsules);
-    const substeps = opts.substeps ?? 2;
-    const iterations = opts.iterations ?? 8;
-    const enableEE = this.eeEnabled(opts);
     const { sim, dat } = this.packStepUniforms(opts);
     this.device.queue.writeBuffer(this.simUniformBuf, 0, sim);
     this.device.queue.writeBuffer(this.datUniformBuf, 0, dat);
 
-    const wgV = Math.ceil(this.numVerts / 64);
-    const wgC = Math.ceil(this.numClusters / 64);
-    const wgF = Math.ceil(Math.max(this.numFaces, 1) / 64);
-    const wgE = Math.ceil(Math.max(this.numEdges, 1) / 64);
-    const wgEl = Math.ceil(Math.max(this.numFaces, this.numHinges, 1) / 64);
-    const wgT = Math.ceil(Math.max(this.numTets, 1) / 64);
-    const wgH = Math.ceil(HASH_TABLE_SIZE / 64);
-
     const pass = encoder.beginComputePass();
-    const run = (pipe: GPUComputePipeline, bgs: GPUBindGroup[], n: number) => {
-      pass.setPipeline(pipe);
-      for (let g = 0; g < bgs.length; g++) pass.setBindGroup(g, bgs[g]);
-      pass.dispatchWorkgroups(n);
-    };
-    const runInd = (pipe: GPUComputePipeline, bgs: GPUBindGroup[], offset: number) => {
-      pass.setPipeline(pipe);
-      for (let g = 0; g < bgs.length; g++) pass.setBindGroup(g, bgs[g]);
-      pass.dispatchWorkgroupsIndirect(this.indirectBuf, offset);
-    };
-    const broadphase = () => {
-      run(this.pHashClear, this.bgs.hashClear, wgH);
-      if (this.numFaces > 0) {
-        run(this.pHashInsert, this.bgs.hashInsert, wgF);
-        run(this.pHashQuery, this.bgs.hashQuery, wgV);
-      }
-      if (enableEE) {
-        run(this.pHashClearEE, this.bgs.hashClearEE, wgH);
-        run(this.pHashInsertEE, this.bgs.hashInsertEE, wgE);
-        run(this.pHashQueryEE, this.bgs.hashQueryEE, wgE);
-      }
-      run(this.pBuildIndirect, this.bgs.ind, 1);
-    };
-
-    for (let s = 0; s < substeps; s++) {
-      run(this.pPrepare, this.bgs.prepare, wgV);
-      broadphase();
-      run(this.pDatInit, this.bgs.datInit, wgV);
-      runInd(this.pDatVtTrunc, this.bgs.datVtPred, 0);
-      if (enableEE) runInd(this.pDatEeTrunc, this.bgs.datEePred, 16);
-      run(this.pDatApplyPred, this.bgs.datApplyPred, wgV);
-
-      for (let it = 0; it < iterations; it++) {
-        if (it === 0 || (it % 4 === 0)) broadphase();
-        run(this.pVertexGrad, this.bgs.vertexGrad, wgV);
-        if (this.numFaces > 0 || this.numHinges > 0) run(this.pElasticGrad, this.bgs.elasticGrad, wgEl);
-        if (this.numTets > 0) run(this.pTetElastic, this.bgs.tetElastic, wgT);
-        runInd(this.pVtContactGrad, this.bgs.vtContactGrad, 0);
-        if (enableEE) runInd(this.pEeContactGrad, this.bgs.eeContactGrad, 16);
-
-        run(this.pNedoReduce, this.bgs.nedoReduce, wgV);
-        run(this.pNedoEncode, this.bgs.nedoEncode, wgV);
-        run(this.pNedoRestrict, this.bgs.nedoRestrict, wgV);
-        run(this.pNedoCoarse1, this.bgs.nedoCoarse1, wgC);
-        if (this.isV3 && this.numSupers > 0 && this.pSuperClear && this.pSuperRestrict && this.pSuperHop1 && this.pSuperHop2 && this.pSuperProlong) {
-          run(this.pSuperClear, this.bgs.superClear, Math.ceil((this.numSupers * 32) / 64));
-          run(this.pSuperRestrict, this.bgs.superRestrict, wgC);
-          run(this.pSuperHop1, this.bgs.superHop1, Math.ceil(this.numSupers / 64));
-          run(this.pSuperHop2, this.bgs.superHop2, Math.ceil(this.numSupers / 64));
-          run(this.pSuperProlong, this.bgs.superProlong, wgC);
-        }
-        run(this.pNedoCoarse2, this.bgs.nedoCoarse2, wgC);
-        run(this.pNedoProlong, this.bgs.nedoProlong, wgV);
-        run(this.pNedoUpdate, this.bgs.nedoUpdate, wgV);
-        run(this.pNedoFinish, this.bgs.nedoFinish, wgV);
-
-        run(this.pDatInit, this.bgs.datInit, wgV);
-        runInd(this.pDatVtTrunc, this.bgs.datVt, 0);
-        if (enableEE) runInd(this.pDatEeTrunc, this.bgs.datEe, 16);
-        run(this.pDatApply, this.bgs.datApply, wgV);
-        run(this.pDatCommitScale, this.bgs.datCommitScale, 1);
-      }
-      run(this.pFinishStep, this.bgs.finishStep, wgV);
-    }
+    encodeSubsteps(pass, this.stepStages(), {
+      verts: this.numVerts, faces: this.numFaces, hinges: this.numHinges, edges: this.numEdges,
+      tets: this.numTets, clusters: this.numClusters, supers: this.isV3 ? this.numSupers : 0,
+      substeps: opts.substeps ?? 2, iterations: opts.iterations ?? 8,
+      broadphaseEvery: 4, enableEE: this.eeEnabled(opts), indirect: this.indirectBuf,
+    });
     pass.end();
   }
 }

@@ -739,6 +739,172 @@ function packUniforms(layout, values) {
 }
 
 
+// === Solver Step Dispatch Order (step_sequence.js) ===
+/**
+ * The compute dispatch order of one solver step, shared by engine.js, engine.ts and demo.js.
+ *
+ * Headless: encodeSubsteps records dispatches into a compute pass it is given and owns no GPU
+ * objects. The caller supplies a pipeline and bind groups per stage, the sizes and switches
+ * (the plan), and optional hooks that add dispatches at fixed points. demo.js uses the hooks
+ * for its extra stages (GPU rigid bodies, voxel SDF obstacles, rods, tearing).
+ *
+ * One substep:
+ *
+ *   prepare → broadphase → DAT on the predicted step → [afterPredict]
+ *   iterations × (
+ *     [broadphase every `broadphaseEvery` iterations]
+ *     vertex, elastic and tet gradients → [afterElastic] → VT and EE contact → [afterContact]
+ *     Tiny-NeDO V-cycle (super level when supers > 0)
+ *     DAT on the update → [afterApply] → commit step scale )
+ *   finish → [afterSubstep]
+ */
+
+const HASH_TABLE_SIZE = 16384;
+const MAX_VT_PAIRS = 65536;
+const MAX_EE_PAIRS = 65536;
+
+/** Byte offsets of the VT and EE dispatch arguments that buildIndirect writes. */
+const VT_ARGS = 0;
+const EE_ARGS = 16;
+
+/** Every stage encodeSubsteps can dispatch. The super* stages are needed only when plan.supers > 0. */
+const STEP_STAGES = Object.freeze([
+  "prepare",
+  "hashClear", "hashInsert", "hashQuery", "hashClearEE", "hashInsertEE", "hashQueryEE", "buildIndirect",
+  "datInit", "datVtPred", "datEePred", "datApplyPred",
+  "vertexGrad", "elasticGrad", "tetElastic", "vtContactGrad", "eeContactGrad",
+  "nedoReduce", "nedoEncode", "nedoRestrict", "nedoCoarse1",
+  "superClear", "superRestrict", "superHop1", "superHop2", "superProlong",
+  "nedoCoarse2", "nedoProlong", "nedoUpdate", "nedoFinish",
+  "datVt", "datEe", "datApply", "datCommitScale", "finishStep",
+]);
+
+const STEP_HOOKS = Object.freeze(["afterPredict", "afterElastic", "afterContact", "afterApply", "afterSubstep"]);
+
+const COUNTS = ["verts", "faces", "hinges", "edges", "tets", "clusters", "supers", "substeps", "iterations", "broadphaseEvery"];
+const PLAN_KEYS = [...COUNTS, "enableEE", "indirect"];
+
+function checkPlan(plan) {
+  for (const k of Object.keys(plan)) if (!PLAN_KEYS.includes(k)) throw new Error(`encodeSubsteps: unknown plan field "${k}"`);
+  for (const k of COUNTS) {
+    if (!Number.isInteger(plan[k]) || plan[k] < 0) throw new Error(`encodeSubsteps: plan.${k} must be a non-negative integer, got ${plan[k]}`);
+  }
+  if (typeof plan.enableEE !== "boolean") throw new Error("encodeSubsteps: plan.enableEE must be a boolean");
+  if (!plan.indirect) throw new Error("encodeSubsteps: plan.indirect (the indirect-dispatch buffer) is missing");
+}
+
+/**
+ * Record `plan.substeps` solver substeps into `pass`.
+ *
+ * @param {GPUComputePassEncoder} pass
+ * @param {Record<string, [GPUComputePipeline, (GPUBindGroup | null | undefined)[]]>} stages
+ *   Pipeline and bind groups (by group index) for each name in STEP_STAGES.
+ * @param {{ verts: number, faces: number, hinges: number, edges: number, tets: number,
+ *           clusters: number, supers: number, substeps: number, iterations: number,
+ *           broadphaseEvery: number, enableEE: boolean, indirect: GPUBuffer }} plan
+ *   `supers` 0 skips the super level. `broadphaseEvery` k > 0 rebuilds the contact pairs before
+ *   every k-th iteration, starting with the first; 0 builds them once per substep only.
+ * @param {Partial<Record<string, (dispatch: (pipeline: GPUComputePipeline,
+ *           bindGroups: (GPUBindGroup | null | undefined)[], workgroups: number) => void) => void>>} [hooks]
+ *   Called at the points named in STEP_HOOKS with a dispatch function.
+ */
+function encodeSubsteps(pass, stages, plan, hooks = {}) {
+  checkPlan(plan);
+  for (const k of Object.keys(hooks)) if (!STEP_HOOKS.includes(k)) throw new Error(`encodeSubsteps: unknown hook "${k}"`);
+
+  // Bind groups left empty keep what an earlier dispatch bound; zero workgroups record nothing.
+  const bind = (pipeline, bindGroups) => {
+    pass.setPipeline(pipeline);
+    for (let g = 0; g < bindGroups.length; g++) if (bindGroups[g]) pass.setBindGroup(g, bindGroups[g]);
+  };
+  const dispatch = (pipeline, bindGroups, workgroups) => {
+    if (!(workgroups > 0)) return;
+    bind(pipeline, bindGroups);
+    pass.dispatchWorkgroups(workgroups);
+  };
+  const stage = (name) => {
+    const s = stages[name];
+    if (!s || !s[0] || !s[1]) throw new Error(`encodeSubsteps: stage "${name}" has no pipeline or bind groups`);
+    return s;
+  };
+  const run = (name, workgroups) => { const [p, bgs] = stage(name); dispatch(p, bgs, workgroups); };
+  const runIndirect = (name, offset) => {
+    const [p, bgs] = stage(name);
+    bind(p, bgs);
+    pass.dispatchWorkgroupsIndirect(plan.indirect, offset);
+  };
+  const hook = (name) => { if (hooks[name]) hooks[name](dispatch); };
+
+  const { faces, hinges, tets, supers, enableEE, broadphaseEvery } = plan;
+  const wg = (n) => Math.ceil(n / 64);
+  const wgV = wg(plan.verts);
+  const wgC = wg(plan.clusters);
+  const wgH = wg(HASH_TABLE_SIZE);
+
+  // Without faces the VT hash stays empty and the VT pair count stays 0, so the VT query and
+  // the VT contact gradient would do nothing; they are skipped.
+  const broadphase = () => {
+    run("hashClear", wgH);
+    if (faces > 0) {
+      run("hashInsert", wg(faces));
+      run("hashQuery", wgV);
+    }
+    if (enableEE) {
+      run("hashClearEE", wgH);
+      run("hashInsertEE", wg(plan.edges));
+      run("hashQueryEE", wg(plan.edges));
+    }
+    run("buildIndirect", 1);
+  };
+
+  for (let s = 0; s < plan.substeps; s++) {
+    run("prepare", wgV);
+    broadphase();
+    run("datInit", wgV);
+    runIndirect("datVtPred", VT_ARGS);
+    if (enableEE) runIndirect("datEePred", EE_ARGS);
+    run("datApplyPred", wgV);
+    hook("afterPredict");
+
+    for (let it = 0; it < plan.iterations; it++) {
+      if (broadphaseEvery > 0 && it % broadphaseEvery === 0) broadphase();
+      run("vertexGrad", wgV);
+      if (faces > 0 || hinges > 0) run("elasticGrad", wg(Math.max(faces, hinges)));
+      if (tets > 0) run("tetElastic", wg(tets));
+      hook("afterElastic");
+      if (faces > 0) runIndirect("vtContactGrad", VT_ARGS);
+      if (enableEE) runIndirect("eeContactGrad", EE_ARGS);
+      hook("afterContact");
+
+      run("nedoReduce", wgV);
+      run("nedoEncode", wgV);
+      run("nedoRestrict", wgV);
+      run("nedoCoarse1", wgC);
+      if (supers > 0) {
+        run("superClear", wg(supers * 32));
+        run("superRestrict", wgC);
+        run("superHop1", wg(supers));
+        run("superHop2", wg(supers));
+        run("superProlong", wgC);
+      }
+      run("nedoCoarse2", wgC);
+      run("nedoProlong", wgV);
+      run("nedoUpdate", wgV);
+      run("nedoFinish", wgV);
+
+      run("datInit", wgV);
+      runIndirect("datVt", VT_ARGS);
+      if (enableEE) runIndirect("datEe", EE_ARGS);
+      run("datApply", wgV);
+      hook("afterApply");
+      run("datCommitScale", 1);
+    }
+    run("finishStep", wgV);
+    hook("afterSubstep");
+  }
+}
+
+
 // === WebGPU Compute Solver (engine.js) ===
 /**
  * Zero-Readback 60 FPS WebGPU Tiny-NeDO v2 Engine Orchestrator (Zero-Build ESM)
@@ -747,11 +913,9 @@ function packUniforms(layout, values) {
  */
 
 
+
 const EXPECTED_V3_WEIGHTS = 13384;
 const EXPECTED_V2_WEIGHTS = 11272;
-const HASH_TABLE_SIZE = 16384;
-const MAX_VT_PAIRS = 65536;
-const MAX_EE_PAIRS = 65536;
 const MAX_CAPSULES = 32;
 const CAPSULE_UNIFORM_BYTES = 16 + MAX_CAPSULES * 48; // 1552 B
 
@@ -1231,88 +1395,61 @@ class TinyNedoWebGPUSolver {
     return { sim, dat };
   }
 
+  /** Pipeline and bind groups for each stage of step_sequence.js. */
+  stepStages() {
+    const b = this.bgs;
+    return {
+      prepare: [this.pPrepare, b.prepare],
+      hashClear: [this.pHashClear, b.hashClear],
+      hashInsert: [this.pHashInsert, b.hashInsert],
+      hashQuery: [this.pHashQuery, b.hashQuery],
+      hashClearEE: [this.pHashClearEE, b.hashClearEE],
+      hashInsertEE: [this.pHashInsertEE, b.hashInsertEE],
+      hashQueryEE: [this.pHashQueryEE, b.hashQueryEE],
+      buildIndirect: [this.pBuildIndirect, b.ind],
+      datInit: [this.pDatInit, b.datInit],
+      datVtPred: [this.pDatVtTrunc, b.datVtPred],
+      datEePred: [this.pDatEeTrunc, b.datEePred],
+      datApplyPred: [this.pDatApplyPred, b.datApplyPred],
+      vertexGrad: [this.pVertexGrad, b.vertexGrad],
+      elasticGrad: [this.pElasticGrad, b.elasticGrad],
+      tetElastic: [this.pTetElastic, b.tetElastic],
+      vtContactGrad: [this.pVtContactGrad, b.vtContactGrad],
+      eeContactGrad: [this.pEeContactGrad, b.eeContactGrad],
+      nedoReduce: [this.pNedoReduce, b.nedoReduce],
+      nedoEncode: [this.pNedoEncode, b.nedoEncode],
+      nedoRestrict: [this.pNedoRestrict, b.nedoRestrict],
+      nedoCoarse1: [this.pNedoCoarse1, b.nedoCoarse1],
+      superClear: [this.pSuperClear, b.superClear],
+      superRestrict: [this.pSuperRestrict, b.superRestrict],
+      superHop1: [this.pSuperHop1, b.superHop1],
+      superHop2: [this.pSuperHop2, b.superHop2],
+      superProlong: [this.pSuperProlong, b.superProlong],
+      nedoCoarse2: [this.pNedoCoarse2, b.nedoCoarse2],
+      nedoProlong: [this.pNedoProlong, b.nedoProlong],
+      nedoUpdate: [this.pNedoUpdate, b.nedoUpdate],
+      nedoFinish: [this.pNedoFinish, b.nedoFinish],
+      datVt: [this.pDatVtTrunc, b.datVt],
+      datEe: [this.pDatEeTrunc, b.datEe],
+      datApply: [this.pDatApply, b.datApply],
+      datCommitScale: [this.pDatCommitScale, b.datCommitScale],
+      finishStep: [this.pFinishStep, b.finishStep],
+    };
+  }
+
   encodeStep(encoder, opts = {}) {
     if (opts.capsules) this.setCapsules(opts.capsules);
-    const substeps = opts.substeps ?? 2;
-    const iterations = opts.iterations ?? 8;
-    const enableEE = this.eeEnabled(opts);
     const { sim, dat } = this.packStepUniforms(opts);
     this.device.queue.writeBuffer(this.simUniformBuf, 0, sim);
     this.device.queue.writeBuffer(this.datUniformBuf, 0, dat);
 
-    const wgV = Math.ceil(this.numVerts / 64);
-    const wgC = Math.ceil(this.numClusters / 64);
-    const wgF = Math.ceil(Math.max(this.numFaces, 1) / 64);
-    const wgE = Math.ceil(Math.max(this.numEdges, 1) / 64);
-    const wgEl = Math.ceil(Math.max(this.numFaces, this.numHinges, 1) / 64);
-    const wgT = Math.ceil(Math.max(this.numTets, 1) / 64);
-    const wgH = Math.ceil(HASH_TABLE_SIZE / 64);
-
     const pass = encoder.beginComputePass();
-    const run = (pipe, bgs, n) => {
-      pass.setPipeline(pipe);
-      for (let g = 0; g < bgs.length; g++) pass.setBindGroup(g, bgs[g]);
-      pass.dispatchWorkgroups(n);
-    };
-    const runInd = (pipe, bgs, offset) => {
-      pass.setPipeline(pipe);
-      for (let g = 0; g < bgs.length; g++) pass.setBindGroup(g, bgs[g]);
-      pass.dispatchWorkgroupsIndirect(this.indirectBuf, offset);
-    };
-    const broadphase = () => {
-      run(this.pHashClear, this.bgs.hashClear, wgH);
-      if (this.numFaces > 0) {
-        run(this.pHashInsert, this.bgs.hashInsert, wgF);
-        run(this.pHashQuery, this.bgs.hashQuery, wgV);
-      }
-      if (enableEE) {
-        run(this.pHashClearEE, this.bgs.hashClearEE, wgH);
-        run(this.pHashInsertEE, this.bgs.hashInsertEE, wgE);
-        run(this.pHashQueryEE, this.bgs.hashQueryEE, wgE);
-      }
-      run(this.pBuildIndirect, this.bgs.ind, 1);
-    };
-
-    for (let s = 0; s < substeps; s++) {
-      run(this.pPrepare, this.bgs.prepare, wgV);
-      broadphase();
-      run(this.pDatInit, this.bgs.datInit, wgV);
-      runInd(this.pDatVtTrunc, this.bgs.datVtPred, 0);
-      if (enableEE) runInd(this.pDatEeTrunc, this.bgs.datEePred, 16);
-      run(this.pDatApplyPred, this.bgs.datApplyPred, wgV);
-
-      for (let it = 0; it < iterations; it++) {
-        if (it === 0 || (it % 4 === 0)) broadphase();
-        run(this.pVertexGrad, this.bgs.vertexGrad, wgV);
-        if (this.numFaces > 0 || this.numHinges > 0) run(this.pElasticGrad, this.bgs.elasticGrad, wgEl);
-        if (this.numTets > 0) run(this.pTetElastic, this.bgs.tetElastic, wgT);
-        runInd(this.pVtContactGrad, this.bgs.vtContactGrad, 0);
-        if (enableEE) runInd(this.pEeContactGrad, this.bgs.eeContactGrad, 16);
-
-        run(this.pNedoReduce, this.bgs.nedoReduce, wgV);
-        run(this.pNedoEncode, this.bgs.nedoEncode, wgV);
-        run(this.pNedoRestrict, this.bgs.nedoRestrict, wgV);
-        run(this.pNedoCoarse1, this.bgs.nedoCoarse1, wgC);
-        if (this.isV3 && this.numSupers > 0) {
-          run(this.pSuperClear, this.bgs.superClear, Math.ceil((this.numSupers * 32) / 64));
-          run(this.pSuperRestrict, this.bgs.superRestrict, wgC);
-          run(this.pSuperHop1, this.bgs.superHop1, Math.ceil(this.numSupers / 64));
-          run(this.pSuperHop2, this.bgs.superHop2, Math.ceil(this.numSupers / 64));
-          run(this.pSuperProlong, this.bgs.superProlong, wgC);
-        }
-        run(this.pNedoCoarse2, this.bgs.nedoCoarse2, wgC);
-        run(this.pNedoProlong, this.bgs.nedoProlong, wgV);
-        run(this.pNedoUpdate, this.bgs.nedoUpdate, wgV);
-        run(this.pNedoFinish, this.bgs.nedoFinish, wgV);
-
-        run(this.pDatInit, this.bgs.datInit, wgV);
-        runInd(this.pDatVtTrunc, this.bgs.datVt, 0);
-        if (enableEE) runInd(this.pDatEeTrunc, this.bgs.datEe, 16);
-        run(this.pDatApply, this.bgs.datApply, wgV);
-        run(this.pDatCommitScale, this.bgs.datCommitScale, 1);
-      }
-      run(this.pFinishStep, this.bgs.finishStep, wgV);
-    }
+    encodeSubsteps(pass, this.stepStages(), {
+      verts: this.numVerts, faces: this.numFaces, hinges: this.numHinges, edges: this.numEdges,
+      tets: this.numTets, clusters: this.numClusters, supers: this.isV3 ? this.numSupers : 0,
+      substeps: opts.substeps ?? 2, iterations: opts.iterations ?? 8,
+      broadphaseEvery: 4, enableEE: this.eeEnabled(opts), indirect: this.indirectBuf,
+    });
     pass.end();
   }
 }
