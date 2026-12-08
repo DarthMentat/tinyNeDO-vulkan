@@ -9,9 +9,8 @@
 // ============================================================================
 // STAGE 3B: Vulkan VK_KHR_cooperative_matrix (8x16x16 FP16->FP32 XMX DPAS)
 //   - Pipeline uses requiredSubgroupSize = 16 -> 4 subgroups per 64-thread WG
-//   - Loads all 12.8 KB Stage-3 weights ONCE per 64 vertices (or 128 verts)
-//   - Each subgroup owns 8 vertices/batch x 2 batches = 16 verts (64 verts/WG)
-//   - Zero inter-subgroup barriers inside the batch loop!
+//   - Loads all 12.8 KB Stage-3 weights once per 32 vertices
+//   - Each subgroup owns 8 vertices; no inter-subgroup barriers after weight load
 // ============================================================================
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 

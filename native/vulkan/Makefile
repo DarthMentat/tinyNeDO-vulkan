@@ -73,6 +73,7 @@ run: build/bench_vulkan
 
 test: build/test_parity_vulkan
 	./build/test_parity_vulkan ../../weights/tiny_nedo_v3_w32.f16.bin build
+	TINYNEDO_VK_MEMORY=device ./build/test_parity_vulkan ../../weights/tiny_nedo_v3_w32.f16.bin build -1 --storage-only
 
 demo: build/demo_vulkan
 	./build/demo_vulkan --weights ../../weights/tiny_nedo_v3_w32.f16.bin --spv build
