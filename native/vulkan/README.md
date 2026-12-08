@@ -169,8 +169,9 @@ are uploaded before the next submission. Rendering reads the same GPU buffers.
 Positions, gradients and inference outputs are downloaded only when explicitly
 requested by a CPU API (for example mouse picking or parity checks). The position
 pointer API now returns a synchronous snapshot, valid until its next call or
-solver destruction, rather than a live mapped buffer. Step/timing APIs still
-wait once per complete step; this update does not add asynchronous frame overlap.
+solver destruction, rather than a live mapped buffer. The synchronous step and
+profiling APIs still wait once per complete step. The demo uses asynchronous
+submission so CPU UI/command recording can overlap simulation.
 Uniforms and staging remain host-visible in both policies.
 
 From `native\vulkan`, compare the same bounded workload on a discrete GPU:
@@ -222,7 +223,97 @@ the original fused work to avoid extra dispatch overhead. Both ordinary and
 profiled steps share this scheduling. The reduction/FMA orders and FP16/FP32
 precision are preserved; Auto still selects among the supported MLP backends.
 
+### Asynchronous submission and CUDA-inspired experiments
+
+`tinynedo_vulkan_step_async` submits the same cached, complete solver step and
+returns without waiting for completion. `tinynedo_vulkan_wait_step` waits and
+retrieves its GPU time later. One submission may be in flight per solver;
+subsequent steps, mutations and readbacks wait before reusing its resources.
+Callers must serialize access to a shared queue and protect externally consumed
+solver buffers. The demo retains its previous-frame fence, submits compute and
+rendering on the same queue, and uses a compute-write-to-shader-read barrier.
+It collects simulation timestamps on the following frame, not immediately after
+submission. Hair ribbon generation still has a separate synchronous submission.
+This overlaps CPU work with physics, not dependent solver iterations with each
+other. `--sync-step` restores blocking simulation for comparisons.
+
+Two experiments are available before solver creation, but are **not defaults**:
+
+| Environment variable | Values | Purpose |
+| --- | --- | --- |
+| `TINYNEDO_VK_DAT_INIT` | `separate` (default), `fused` | Initialize truncation fractions in predictor/neural-finish producers instead of separate dispatches. Full VT/EE truncation and acceptance remain intact. |
+| `TINYNEDO_VK_UPDATE_VERTS` | `32` (default), `64` | Cooperative-matrix update vertices per workgroup, including SIMD16, SIMD32 and optional CoopMat2 variants. |
+
+The 64-vertex variant uses 128 threads and about 36.6 KiB shared memory; unsupported
+workgroup limits fail explicitly. Auto still selects the MLP backend, not these
+experimental settings. Neither experiment changes precision or removes physics.
+
+`bench_scenes_vulkan` benchmarks preset solver workloads without rendering or
+CPU animation, using fixed colliders and pins. Each sample resets the complete
+simulation, advances `--warmup` frames, then averages `--frames` complete steps.
+The reported result is the median across those sample averages; JSON also
+contains the individual GPU sample averages. `--snapshot` writes final
+`N * vec4` FP32 positions for each sample. Floating-point atomic accumulation
+and broadphase ordering make full contact trajectories nondeterministic even
+on the untouched baseline; these snapshots are not promised byte-identical.
+
+```powershell
+.\build.ps1 all -Jobs 2
+$sceneBench = '.\build\windows\bin\Release\bench_scenes_vulkan.exe'
+& $sceneBench --scene sphere3 --mode 2 --json sphere-default.json
+& $sceneBench --scene sphere3 --mode 2 --warmup 220 --json sphere-settled.json
+
+$env:TINYNEDO_VK_DAT_INIT = 'fused'
+& $sceneBench --scene sphere3 --mode 2 --json sphere-fused.json
+Remove-Item Env:TINYNEDO_VK_DAT_INIT
+
+$env:TINYNEDO_VK_UPDATE_VERTS = '64'
+& $sceneBench --scene stress --mode 2 --json stress-wide.json
+Remove-Item Env:TINYNEDO_VK_UPDATE_VERTS
+
+$demo = '.\build\windows\bin\Release\demo_vulkan.exe'
+& $demo --scene sphere3 --backend coopmat --smoke-frames 72 --max-fps 60 --benchmark-json async.json
+& $demo --scene sphere3 --backend coopmat --smoke-frames 72 --max-fps 60 --benchmark-json sync.json --sync-step
+```
+
+For Linux use `./build/bench_scenes_vulkan` with the same options and normal shell
+environment-variable syntax. `--async` on the headless benchmark measures enqueue
+cost but immediately waits afterward; it is not an end-to-end rendering speedup
+test. The demo benchmark waits for each rendered frame to finish, excludes its
+first 12 frames, and reports median completed-frame latency, simulation GPU time
+and step-call CPU time. The optional FPS cap is excluded from that latency.
+It does not measure uncapped steady-state FPS. Repeat comparisons in alternating
+order, run serially, and disable validation layers for timings.
+
 ## Measured Performance
+
+### CUDA-inspired scheduling experiments (Intel Arc 140V, Windows)
+
+CoopMat, mapped UMA storage, separate DAT initialization and 32-vertex workgroups.
+Four alternating sync/async runs per scene plus a final sphere confirmation
+(five sphere runs per mode), each 72 frames with the first 12 excluded and a
+60 FPS thermal cap. Values below are medians of the per-run median
+completed-frame latencies, not an uncapped FPS claim:
+
+| Rendered workload | Synchronous | Asynchronous | Latency reduction |
+| --- | ---: | ---: | ---: |
+| `sphere3` | 7.82 ms | 7.54 ms | 3.7% |
+| `cape` | 7.72 ms | 6.72 ms | 12.9% |
+| `trampoline` | 7.66 ms | 7.26 ms | 5.2% |
+
+Median step-call CPU time fell from approximately 5.9-6.4 ms to 0.13-0.15 ms.
+GPU simulation time did not consistently decrease; the gain is CPU/GPU overlap.
+Individual runs varied with GPU clocks, scheduling and contact trajectories.
+
+The shader experiments were mixed. Across two runs of the fixed-preset
+benchmark (12 warmup frames, three samples of 12 measured steps), DAT fusion
+changed early-scene GPU time by approximately -0.3% for sphere, +2.4% for Cape,
+-0.9% for Trampoline and +0.2% for Hair/Rods (negative is faster). The 64-vertex
+variant versus fused 32-vertex workgroups ranged from about 1.4% faster to 1.9%
+slower. A settled-sphere run favored fusion, but that did not generalize across
+workloads. Both experiments therefore remain opt-in for discrete-GPU testing.
+SIMD32/CoopMat2 shaders compile and pass SPIR-V validation, but their performance
+was not measured on this SIMD16 Intel host.
 
 ### NVIDIA GeForce RTX 4090 (driver 580.159.03)
 
