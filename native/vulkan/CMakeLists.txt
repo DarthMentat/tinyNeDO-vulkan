@@ -125,8 +125,16 @@ foreach(APP bench_vulkan test_parity_vulkan)
 endforeach()
 if(BUILD_TESTING)
     add_test(NAME parity COMMAND test_parity_vulkan)
+    add_test(NAME storage_device COMMAND test_parity_vulkan
+        "${TINYNEDO_WEIGHTS}" "${SPV_DIR}" -1 --storage-only)
+    set_tests_properties(storage_device PROPERTIES
+        ENVIRONMENT "TINYNEDO_VK_MEMORY=device"
+        TIMEOUT 60
+        RUN_SERIAL TRUE
+    )
     set_tests_properties(parity PROPERTIES
         TIMEOUT 300
+        RUN_SERIAL TRUE
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../.."
     )
 endif()
