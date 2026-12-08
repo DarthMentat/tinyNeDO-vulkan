@@ -145,6 +145,83 @@ argument optionally limits the largest grid side, for example:
 ./build/test_parity_vulkan ../../weights/tiny_nedo_v3_w32.f16.bin build 3
 ```
 
+## Device-local storage, VRAM and ReBAR
+
+`TINYNEDO_VK_MEMORY` selects solver storage **before process startup**:
+
+| Value | Storage policy |
+| --- | --- |
+| `auto` (default) | CPU-mapped device-local storage on integrated GPUs; unmapped device-local storage on other GPUs. |
+| `device` | Require device-local storage, never map it, and use reusable staging buffers for uploads/readbacks. |
+| `mapped` | Require device-local, host-visible, host-coherent storage. This uses UMA on integrated GPUs or a CPU-visible VRAM aperture on discrete GPUs. |
+
+Neither storage path silently falls back to host-only memory. Unsupported memory
+types, exhausted mapped apertures, and allocation failures are explicit errors;
+use `device` if the GPU cannot accommodate `mapped`. Mapped VRAM does not prove
+Resizable BAR is enabled: that is a BIOS/driver setting, and a small BAR can also
+expose some host-visible VRAM. Windows/driver residency management still applies.
+On UMA both policies use shared physical memory; forcing `device` there exercises
+the staging path but cannot predict a discrete GPU's PCIe/VRAM performance.
+
+All neural iterations and physics substeps remain GPU-resident in one cached
+compute command buffer. Initialization/reset uploads are batched; pin updates
+are uploaded before the next submission. Rendering reads the same GPU buffers.
+Positions, gradients and inference outputs are downloaded only when explicitly
+requested by a CPU API (for example mouse picking or parity checks). The position
+pointer API now returns a synchronous snapshot, valid until its next call or
+solver destruction, rather than a live mapped buffer. Step/timing APIs still
+wait once per complete step; this update does not add asynchronous frame overlap.
+Uniforms and staging remain host-visible in both policies.
+
+From `native\vulkan`, compare the same bounded workload on a discrete GPU:
+
+```powershell
+.\build.ps1 all -Jobs 2
+$weights = '..\..\weights\tiny_nedo_v3_w32.f16.bin'
+$shaders = '.\build\windows\shaders'
+$bench = '.\build\windows\bin\Release\bench_vulkan.exe'
+
+$env:TINYNEDO_VK_MEMORY = 'device'
+& $bench $weights $shaders device.json 64 --profile
+$env:TINYNEDO_VK_MEMORY = 'mapped'
+& $bench $weights $shaders mapped.json 64 --profile
+Remove-Item Env:TINYNEDO_VK_MEMORY
+```
+
+Increase `64` up to `256` for larger workloads. The startup diagnostic and JSON
+report device-local storage capacity and its mapped subset; `device` must report
+zero mapped storage bytes. `--profile` additionally records three-sample
+per-pass GPU medians for every supported backend. Instrumented totals can differ
+from ordinary step timings, and medians of individual passes need not sum to the
+median total. GPU timestamps exclude CPU transfers/reset/readback overhead and
+are not end-to-end frame timings. Compare identical grid sizes, backends, driver
+settings and thermal conditions; run GPU-heavy comparisons serially.
+
+For a quick staged-memory regression check (also registered as CTest
+`storage_device`), or a bounded demo:
+
+```powershell
+$env:TINYNEDO_VK_MEMORY = 'device'
+.\build\windows\bin\Release\test_parity_vulkan.exe $weights $shaders -1 --storage-only
+.\build\windows\bin\Release\demo_vulkan.exe --smoke-frames 3
+Remove-Item Env:TINYNEDO_VK_MEMORY
+```
+
+On Linux use `TINYNEDO_VK_MEMORY=device ./build/demo_vulkan` or
+`TINYNEDO_VK_MEMORY=mapped make test`. For synchronization validation, install the
+Vulkan validation layer and set `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`
+and `VK_LAYER_VALIDATE_SYNC=1`; unset them before measuring performance.
+
+### Global neural work
+
+For meshes with at least 1,024 vertices, a single final reduction computes the
+gradient RMS instead of every encoder workgroup rescanning all partials. A
+single parallel 32-output control head computes the next log-scale and step
+scale, then the finish workgroups apply it to vertices. Smaller meshes retain
+the original fused work to avoid extra dispatch overhead. Both ordinary and
+profiled steps share this scheduling. The reduction/FMA orders and FP16/FP32
+precision are preserved; Auto still selects among the supported MLP backends.
+
 ## Measured Performance
 
 ### NVIDIA GeForce RTX 4090 (driver 580.159.03)
