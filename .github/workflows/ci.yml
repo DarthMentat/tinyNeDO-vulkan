@@ -67,6 +67,44 @@ jobs:
         working-directory: native/vulkan
         run: make -j$(nproc) all
 
+  # Real physics on a GPU-less runner: Mesa lavapipe (software Vulkan) executes the
+  # actual WGSL shaders (through engine.js on Dawn) and the actual native Vulkan backend.
+  conformance:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install software Vulkan driver and shader toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libvulkan-dev mesa-vulkan-drivers glslang-tools spirv-tools
+
+      - name: Cross-backend conformance suite (WebGPU + Vulkan vs goldens)
+        run: conformance/run.sh
+
+      - name: Native Vulkan parity suite
+        working-directory: native/vulkan
+        run: make build/test_parity_vulkan && ./build/test_parity_vulkan ../../weights/tiny_nedo_v3_w32.f16.bin build
+
+      - name: Upload conformance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-report
+          path: |
+            conformance/out/report.json
+            conformance/out/results
+          if-no-files-found: ignore
+
   native-metal-macos:
     runs-on: macos-latest
     steps:
@@ -92,6 +130,7 @@ jobs:
           node --check packages/three/src/index.js
           node --check packages/three/dist/index.js
           node --check packages/three/three-pr/examples/jsm/physics/TinyNedoPhysics.js
+          for f in conformance/*.mjs conformance/lib/*.mjs; do node --check "$f"; done
 
       - name: Verify Weight Files & Manifests
         run: |

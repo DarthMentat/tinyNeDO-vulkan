@@ -1,0 +1,30 @@
+{
+  "platform": "mesa llvmpipe: Mesa 25.2.8-0ubuntu0.24.04.5 (LLVM 20.1.2)",
+  "variants": {
+    "vulkan-glsl450": {
+      "cloth_hang": "d9568db4a7337068",
+      "cloth_sphere": "d534108e2d7bc69e",
+      "jelly_tet": "a0627f460b6c2350"
+    },
+    "vulkan-scalar_f16": {
+      "cloth_hang": "f8450ecc1c997116",
+      "cloth_sphere": "069a8cc9acbf7715",
+      "jelly_tet": "eb8f6216da92b679"
+    },
+    "webgpu-f16": {
+      "cloth_hang": "2164718a98b0b247",
+      "cloth_sphere": "469dc42eb802f084",
+      "jelly_tet": "d771281c38e1f09e"
+    },
+    "webgpu-f16_subgroups": {
+      "cloth_hang": "78418607dbd039a2",
+      "cloth_sphere": "6955c6bd19d21418",
+      "jelly_tet": "ca3660e425f2bb9c"
+    },
+    "webgpu-f32": {
+      "cloth_hang": "b05b2471ba28a107",
+      "cloth_sphere": "1e1d8ddcd4257365",
+      "jelly_tet": "044028e197906d2a"
+    }
+  }
+}

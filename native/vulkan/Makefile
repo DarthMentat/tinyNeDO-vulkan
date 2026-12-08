@@ -25,7 +25,7 @@ IMGUI_OBJS := build/imgui_imgui.o \
               build/imgui_imgui_impl_glfw.o \
               build/imgui_imgui_impl_vulkan.o
 
-all: build/bench_vulkan build/demo_vulkan build/test_parity_vulkan
+all: build/bench_vulkan build/demo_vulkan build/test_parity_vulkan build/conformance_vulkan
 
 build:
 	mkdir -p build
@@ -65,6 +65,9 @@ build/bench_vulkan: $(SPVS) src/tinynedo_vulkan.cpp bench_vulkan.cpp include/tin
 build/test_parity_vulkan: $(SPVS) src/tinynedo_vulkan.cpp test_parity_vulkan.cpp include/tinynedo_vulkan.h include/tinynedo_scenes.h include/tinynedo_app_paths.h
 	$(CXX) $(CXXFLAGS) src/tinynedo_vulkan.cpp test_parity_vulkan.cpp -o $@ $(LDFLAGS)
 
+build/conformance_vulkan: $(SPVS) src/tinynedo_vulkan.cpp conformance_vulkan.cpp include/tinynedo_vulkan.h include/tinynedo_app_paths.h ../../conformance/lib/tnpk.hpp
+	$(CXX) $(CXXFLAGS) src/tinynedo_vulkan.cpp conformance_vulkan.cpp -o $@ $(LDFLAGS)
+
 build/demo_vulkan: $(SPVS) $(IMGUI_OBJS) src/tinynedo_vulkan.cpp demo_vulkan.cpp include/tinynedo_vulkan.h include/tinynedo_scenes.h include/tinynedo_app_paths.h
 	$(CXX) $(CXXFLAGS) $(GLFW_CFLAGS) -I$(IMGUI_DIR) -I$(IMGUI_DIR)/backends src/tinynedo_vulkan.cpp demo_vulkan.cpp $(IMGUI_OBJS) -o $@ $(LDFLAGS) $(GLFW_LIBS)
 
@@ -74,10 +77,14 @@ run: build/bench_vulkan
 test: build/test_parity_vulkan
 	./build/test_parity_vulkan ../../weights/tiny_nedo_v3_w32.f16.bin build
 
+# Cross-backend conformance results (scene packs come from `node conformance/pack_scenes.mjs`).
+conformance: build/conformance_vulkan
+	./build/conformance_vulkan ../../conformance/out/packs ../../conformance/out/results ../../weights/tiny_nedo_v3_w32.f16.bin build
+
 demo: build/demo_vulkan
 	./build/demo_vulkan --weights ../../weights/tiny_nedo_v3_w32.f16.bin --spv build
 
 clean:
 	rm -rf build vulkan_benchmark.json
 
-.PHONY: all run test demo clean
+.PHONY: all run test conformance demo clean
