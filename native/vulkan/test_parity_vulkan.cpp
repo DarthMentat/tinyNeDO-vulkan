@@ -163,6 +163,7 @@ static bool testForwardModes(const TinyNedoVulkanMeshDesc& desc, const char* wei
 
 static bool testStorageTransfers(const TinyNedoVulkanMeshDesc& desc, const char* weights, const char* spv) {
     auto* solver = tinynedo_vulkan_create(&desc, weights, spv);
+    if (!solver) return false;
     const size_t count = size_t(desc.num_verts) * 4;
     const size_t bytes = count * sizeof(float);
     TinyNedoVulkanMemoryInfo memory{};
