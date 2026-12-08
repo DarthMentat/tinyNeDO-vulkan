@@ -20,8 +20,8 @@ Install these once:
 From a normal PowerShell terminal (no Developer Command Prompt, GNU Make, WSL, Python, or manually installed GLFW required):
 
 ```powershell
-git clone --recursive https://github.com/DarthMentat/tinyNeDO-vulkan.git
-cd tinyNeDO-vulkan\native\vulkan
+git clone --recursive https://github.com/wrong-nebula/tinyNeDO.git
+cd tinyNeDO\native\vulkan
 
 # Equivalent to Linux's: make -j$(nproc) all && make test && make demo
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 all
@@ -97,8 +97,8 @@ library.
 ## Linux: Clone, Build & Run
 
 ```bash
-git clone --recursive https://github.com/DarthMentat/tinyNeDO-vulkan.git
-cd tinyNeDO-vulkan/native/vulkan
+git clone --recursive https://github.com/wrong-nebula/tinyNeDO.git
+cd tinyNeDO/native/vulkan
 
 # Build demo, parity test suite, and benchmark:
 make -j$(nproc) all

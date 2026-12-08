@@ -1,46 +1,6 @@
-# tinyNeDO-vulkan
+# tinyNeDO
 
-> **Fork Notice:** This is a fork of [`wrong-nebula/tinyNeDO`](https://github.com/wrong-nebula/tinyNeDO) adding a full **native Vulkan 1.3 compute backend** with **`VK_KHR_cooperative_matrix`** hardware matrix acceleration (Intel Xe2 XMX `8×16×16` FP16→FP32, with automatic Scalar FP16 fallback) and a full-parity **Dear ImGui** interactive desktop demo (`native/vulkan/`).
-
-### Native Vulkan + Cooperative Matrix Benchmarks (Intel Lunar Lake Xe2 iGPU)
-
-Measured on **Intel Graphics (LNL / Xe2, `8×16×16` XMX)** at full boost clocks (`2050 MHz`), comparing the three live-switchable Vulkan compute paths (`max_upd_diff = 5.45e-06` CoopMat vs Scalar; `13/13` v3 scene parity tests passing):
-
-| Workload (16 solver iters) | Repo GLSL 450 | Scalar FP16 | **CoopMat XMX (`8×16×16`)** | Speedup vs Scalar / Repo |
-| :--- | ---: | ---: | ---: | :---: |
-| `33×33` (`1,089 v`, 16 iters) | 4.69 ms | 4.72 ms | **2.22 ms** *(450 FPS)* | **2.12×** / **2.11×** |
-| `48×48` (`2,304 v`, 16 iters) | 6.58 ms | 6.89 ms | **3.36 ms** *(298 FPS)* | **2.05×** / **1.96×** |
-| `64×64` (`4,096 v`, 16 iters) | 7.56 ms | 9.65 ms | **4.48 ms** *(223 FPS)* | **2.15×** / **1.69×** |
-| `128×128` (`16,384 v`, 16 iters) | 31.37 ms | 36.72 ms | **18.25 ms** *(54.8 FPS)* | **2.01×** / **1.72×** |
-| `181×181` (`32,761 v`, 16 iters) | 60.10 ms | 66.10 ms | **44.28 ms** *(22.6 FPS)* | **1.49×** / **1.36×** |
-| **3-Layer Sphere** (`sphere3`, full v3 scene + self-contact) | 8.37 ms | 8.71 ms | **4.33 ms** *(231 FPS)* | **2.01×** / **1.93×** |
-
-*Why CoopMat shines on an iGPU:* At real-time cloth sizes (`1K–16K` vertices, fitting in Xe2 L2 cache), offloading Tiny-NeDO's `32→16→32` MLP projections to hardware XMX tiles cuts 1-iteration NN time by **2.1×–2.3×** and total frame time by **~2.0×**. Under 60 FPS VSync, XMX allows the iGPU to downclock from `~1600 MHz` down to its `800 MHz` minimum power state for the same frame rate. At `256×256` (`65K v`, `117 ms` vs `132 ms`, `1.12×`), shared LPDDR5X memory bandwidth becomes the bottleneck.
-
-```bash
-# Build & run the native Vulkan + ImGui port (see native/vulkan/README.md for deps):
-git clone --recursive https://github.com/DarthMentat/tinyNeDO-vulkan.git
-cd tinyNeDO-vulkan/native/vulkan
-make -j$(nproc) all && make test && make demo
-```
-
-**Windows (native MSVC):** Install Visual Studio/Build Tools with **Desktop development with C++**, **C++ CMake tools for Windows**, and the **Vulkan SDK**, then use a normal PowerShell terminal:
-
-```powershell
-git clone --recursive https://github.com/DarthMentat/tinyNeDO-vulkan.git
-cd tinyNeDO-vulkan\native\vulkan
-powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 all
-if ($LASTEXITCODE -eq 0) { powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 test }
-if ($LASTEXITCODE -eq 0) { powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 demo }
-```
-
-Visual Studio is discovered automatically and GLFW is built from pinned sources when not already installed. No Make or WSL needed. See the [native Vulkan guide](native/vulkan/README.md) for prerequisites, troubleshooting, and CMake/Visual Studio usage.
-
----
-
-## Upstream: tinyNeDO
-
-**60+ FPS neural physics optimizer** — a **26.8 KB** (`FP16` SRAM) **3-level multigrid V-cycle** variant (**Tiny-NeDO v3**) of [NeDO (Neural Deformable Optimizer)](https://zhoujingyu.com/nedo/) running 100% on-GPU across **WebGPU, Three.js, Apple Metal, NVIDIA CUDA (Tensor Cores + Batched Multi-Env RL), Unity, Godot 4, Unreal Engine 5, and unified Slang**.
+**60+ FPS neural physics optimizer** — a **26.8 KB** (`FP16` SRAM) **3-level multigrid V-cycle** variant (**Tiny-NeDO v3**) of [NeDO (Neural Deformable Optimizer)](https://zhoujingyu.com/nedo/) running 100% on-GPU across **WebGPU, Three.js, Vulkan 1.3 (`VK_KHR_cooperative_matrix`), Apple Metal, NVIDIA CUDA (Tensor Cores + Batched Multi-Env RL), Unity, Godot 4, Unreal Engine 5, and unified Slang**.
 
 - **[Live 11-Scene WebGPU Demo → wrong-nebula.github.io/tinyNeDO](https://wrong-nebula.github.io/tinyNeDO/)** *(Chrome 113+, Edge, Safari 18+ · [UI-free showcase](https://wrong-nebula.github.io/tinyNeDO/?clean=1&showcase=1))*
 - **[Interactive Technical Write-Up → wrong-nebula.github.io/tinyNeDO/paper.html](https://wrong-nebula.github.io/tinyNeDO/paper.html)** *(live WebGPU ablation, benchmarks & BibTeX)*
@@ -132,7 +92,22 @@ Measured end-to-end **full physics + 16 V-cycle iterations/frame** (`2 substeps 
 | **`65,536`** (`256×256`) | `144.74 ms` (`1.20×` vs scalar) | **`39.95 ms`** (**25 FPS** @ 16 it) | **`2.6×`** (`2.46 ms` vs `6.49 ms`) |
 | **`200,704`** (`448×448`) | — | **`132.82 ms`** (`400K tris`) | **`2.3×`** (`7.97 ms` vs `18.26 ms`) |
 
-Numerical parity vs PyTorch FP32 reference (`weights/tiny_nedo_v2_w32.f32.bin`): WGSL FP32 **`1.16e-9`**, WGSL FP16 SRAM **`2.00e-6`**, Metal `simdgroup_matrix` **`4.01e-6`**, CUDA FP16 Tensor Core `wmma` **`9.10e-6`**.
+Numerical parity vs PyTorch FP32 reference (`weights/tiny_nedo_v2_w32.f32.bin`): WGSL FP32 **`1.16e-9`**, WGSL FP16 SRAM **`2.00e-6`**, Metal `simdgroup_matrix` **`4.01e-6`**, Vulkan `VK_KHR_cooperative_matrix` **`5.45e-6`**, CUDA FP16 Tensor Core `wmma` **`9.10e-6`**.
+
+### Native Vulkan 1.3 + Cooperative Matrix (`Intel Lunar Lake Xe2 iGPU`)
+
+Measured on **Intel Graphics (LNL / Xe2, `8×16×16` XMX)** at full boost clocks (`2050 MHz`), comparing the live-switchable Vulkan compute paths (`native/vulkan/`, Linux & Windows MSVC builds, adaptive CoopMat / CoopMat2 / Scalar FP16 auto-selection):
+
+| Workload (16 solver iters) | Repo GLSL 450 | Scalar FP16 | **CoopMat XMX (`8×16×16`)** | Speedup vs Scalar / Repo |
+| :--- | ---: | ---: | ---: | :---: |
+| `33×33` (`1,089 v`, 16 iters) | 4.63 ms | 4.64 ms | **2.18 ms** *(459 FPS)* | **2.13×** / **2.13×** |
+| `48×48` (`2,304 v`, 16 iters) | 6.37 ms | 6.63 ms | **3.13 ms** *(320 FPS)* | **2.12×** / **2.04×** |
+| `64×64` (`4,096 v`, 16 iters) | 7.26 ms | 9.31 ms | **4.10 ms** *(244 FPS)* | **2.27×** / **1.77×** |
+| `128×128` (`16,384 v`, 16 iters) | 29.87 ms | 35.75 ms | **16.58 ms** *(60.3 FPS)* | **2.16×** / **1.80×** |
+| `181×181` (`32,761 v`, 16 iters) | 58.14 ms | 65.93 ms | **40.68 ms** *(24.6 FPS)* | **1.62×** / **1.43×** |
+| **3-Layer Sphere** (`sphere3`, full v3 scene + self-contact) | 8.37 ms | 8.71 ms | **4.33 ms** *(231 FPS)* | **2.01×** / **1.93×** |
+
+See [`native/vulkan/README.md`](native/vulkan/README.md) for Linux (`make`/`CMake`) and Windows (`build.ps1`/MSVC) build, parity test, and interactive Dear ImGui demo instructions.
 
 ### Model Footprint, WebGPU Throughput & Unseen Convergence
 
@@ -158,6 +133,7 @@ All backends load the **same `26.8 KB` v3 (or `22.5 KB` v2) FP16 weight file** (
 | :--- | :--- | :--- |
 | **WebGPU Core (v3)** | [`engine.ts`](engine.ts) · [`mesh.js`](mesh.js) · [`mesh_io.js`](mesh_io.js) · [`shaders/`](shaders/) | 3-level V-cycle (`tiny_nedo_v3_super.wgsl`), GPU `.glb`/`.obj` Mesh-to-SDF (`mesh_to_sdf.wgsl`), Cosserat rods (`rod_grad.wgsl`), `1024²` PCF shadows + Silk/Linen/Denim, 2-way GPU rigid, tearing, Planar-DAT |
 | **Three.js WebGPU** | [`packages/three/`](packages/three/README.md) · [`examples/three/`](examples/three/index.html) | `tinynedo-three` `0.3.0`: `TinyNedoThreeCloth.fromBufferGeometry`, TSL `StorageBufferAttribute` zero-readback blit |
+| **Vulkan 1.3 (`CoopMat`)** | [`native/vulkan/`](native/vulkan/README.md) | Full v3 3-level V-cycle + adaptive `VK_KHR_cooperative_matrix` (`8×16×16` XMX & `16×16×16` subgroup32) / `CoopMat2` / Scalar FP16 + Linux & Windows MSVC + Dear ImGui 12-scene desktop demo |
 | **Apple Metal (`MSL`)** | [`native/metal/`](native/metal/README.md) | Full v3 3-level V-cycle + `<16 KB` `threadgroup` SRAM + `simdgroup_half8x8 -> float8x8` MMA + C API (0 warnings) |
 | **NVIDIA CUDA + RL + Diff** | [`native/cuda/`](native/cuda/README.md) · [`pyproject.toml`](native/cuda/pyproject.toml) | `16×16×16` FP16 Tensor Core `wmma` + CUDA Graphs + `BatchedTinyNedoEnv` (`B = 1..1024`), `train_ppo_fold.py`, `diff_tinynedo.py` |
 | **Unified Slang** | [`shaders/slang/`](shaders/slang/build_shaders.sh) | Verified `slangc` build: all 13 v3 kernels compile cleanly across **65/65 targets** (**SPIR-V, HLSL, MSL, WGSL, CUDA**) |
