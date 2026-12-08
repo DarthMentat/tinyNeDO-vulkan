@@ -1,0 +1,107 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const uint W = 32u;
+const uint WG_SIZE = 64u;
+const float NORM_EPS = 1.0e-5;
+const float TINY_F32 = 1.17549435e-38;
+
+const uint OFF_W1     = 0u;
+const uint OFF_B1     = 384u;
+const uint OFF_W2     = 416u;
+const uint OFF_B2     = 1440u;
+const uint OFF_GAMMA1 = 1472u;
+const uint OFF_BETA1  = 1504u;
+
+layout(push_constant) uniform NedoPC {
+    uint num_verts;
+    uint num_reduce_parts;
+    uint num_clusters;
+    uint _pad0;
+} u;
+
+layout(set = 0, binding = 0, std430) readonly buffer WeightsBuf  { float16_t weights[]; };
+layout(set = 0, binding = 1, std430) readonly buffer RawGradBuf  { vec4 raw_grad[]; };
+layout(set = 0, binding = 2, std430) readonly buffer LastGradBuf { vec4 last_grad[]; };
+layout(set = 0, binding = 3, std430) readonly buffer LastUpdBuf  { vec4 last_update[]; };
+layout(set = 0, binding = 4, std430) readonly buffer LogScaleBuf { vec4 log_scale[]; };
+layout(set = 0, binding = 5, std430) readonly buffer StatsBuf    { vec4 reduce_stats[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer H0Buf      { float h0_buf[]; };
+layout(set = 0, binding = 7, std430) writeonly buffer VBuf       { float16_t v_buf[]; };
+
+shared float16_t tg_s1[1536];
+shared float tg_rms;
+
+float safe_tanh(float x) { return tanh(clamp(x, -15.0, 15.0)); }
+float soft_clip(float x) { return 10.0 * safe_tanh(x * 0.1); }
+float silu(float x) { return x / (1.0 + exp(-clamp(x, -20.0, 20.0))); }
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint tid = gl_LocalInvocationID.x;
+
+    for (uint idx = tid; idx < 1536u; idx += WG_SIZE) {
+        tg_s1[idx] = weights[idx];
+    }
+    if (tid == 0u) {
+        float g_peak = 0.0, total_free = 0.0;
+        for (uint p = 0u; p < u.num_reduce_parts; ++p) {
+            vec4 st = reduce_stats[p];
+            g_peak = max(g_peak, st.x);
+            total_free += st.z;
+        }
+        float inv_gp = (g_peak > 0.0) ? (1.0 / g_peak) : 1.0;
+        float sq_sum = 0.0;
+        for (uint p = 0u; p < u.num_reduce_parts; ++p) {
+            vec4 st = reduce_stats[p];
+            float r = st.x * inv_gp;
+            sq_sum += st.y * (r * r);
+        }
+        float mean_sq = sq_sum / max(3.0 * total_free, 1.0);
+        tg_rms = max(g_peak * sqrt(max(mean_sq, TINY_F32)), TINY_F32);
+    }
+    barrier();
+
+    if (i >= u.num_verts) return;
+    float inv_rms = 1.0 / tg_rms;
+    vec4 rg = raw_grad[i];
+    bool is_free = rg.w < 0.5;
+    vec3 lg = is_free ? last_grad[i].xyz : vec3(0.0);
+    vec3 lu = is_free ? last_update[i].xyz : vec3(0.0);
+    vec3 inv_scale = 1.0 / max(exp(log_scale[0].xyz), vec3(TINY_F32));
+
+    float f[9];
+    f[0] = soft_clip(rg.x * inv_rms); f[1] = soft_clip(rg.y * inv_rms); f[2] = soft_clip(rg.z * inv_rms);
+    f[3] = soft_clip(lg.x * inv_rms); f[4] = soft_clip(lg.y * inv_rms); f[5] = soft_clip(lg.z * inv_rms);
+    f[6] = soft_clip(lu.x * inv_scale.x); f[7] = soft_clip(lu.y * inv_scale.y); f[8] = soft_clip(lu.z * inv_scale.z);
+
+    float h1[32];
+    for (uint o = 0u; o < W; ++o) {
+        float acc = float(tg_s1[OFF_B1 + o]);
+        for (uint k = 0u; k < 9u; ++k) acc = fma(f[k], float(tg_s1[OFF_W1 + k * W + o]), acc);
+        h1[o] = silu(acc);
+    }
+
+    float h0[32];
+    float mean = 0.0;
+    for (uint o = 0u; o < W; ++o) {
+        float acc = float(tg_s1[OFF_B2 + o]);
+        for (uint k = 0u; k < W; ++k) acc = fma(h1[k], float(tg_s1[OFF_W2 + k * W + o]), acc);
+        h0[o] = acc;
+        mean += acc;
+    }
+    mean *= (1.0 / 32.0);
+    float var_sum = 0.0;
+    for (uint o = 0u; o < W; ++o) { float d = h0[o] - mean; var_sum = fma(d, d, var_sum); }
+    float inv_std = inversesqrt(var_sum * (1.0 / 32.0) + NORM_EPS);
+
+    uint base = i * W;
+    for (uint o = 0u; o < W; ++o) {
+        float val = h0[o];
+        h0_buf[base + o] = val;
+        v_buf[base + o] = float16_t(fma((val - mean) * inv_std, float(tg_s1[OFF_GAMMA1 + o]), float(tg_s1[OFF_BETA1 + o])));
+    }
+}

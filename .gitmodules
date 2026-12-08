@@ -1,0 +1,6 @@
+[submodule "native/vulkan/third_party/imgui"]
+	path = native/vulkan/third_party/imgui
+	url = https://github.com/ocornut/imgui.git
+[submodule "native/vulkan/third_party/Vulkan-Headers"]
+	path = native/vulkan/third_party/Vulkan-Headers
+	url = https://github.com/KhronosGroup/Vulkan-Headers.git

@@ -1,0 +1,31 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct CageBinding {
+    uvec4 idx;
+    vec4 w;
+    vec4 offset;
+};
+
+layout(push_constant) uniform UpsamplePC {
+    uint num_fine_verts;
+    uint _p0;
+    uint _p1;
+    uint _p2;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly buffer CoarsePosBuf { vec4 coarse_pos[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BindingsBuf  { CageBinding bindings[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer FinePosBuf  { vec4 fine_pos[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.num_fine_verts) return;
+    CageBinding b = bindings[i];
+    vec3 p0 = coarse_pos[b.idx.x].xyz;
+    vec3 p1 = coarse_pos[b.idx.y].xyz;
+    vec3 p2 = coarse_pos[b.idx.z].xyz;
+    vec3 p3 = coarse_pos[b.idx.w].xyz;
+    vec3 base_p = b.w.x * p0 + b.w.y * p1 + b.w.z * p2 + b.w.w * p3;
+    fine_pos[i] = vec4(base_p, 1.0);
+}

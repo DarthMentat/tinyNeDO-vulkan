@@ -1,0 +1,37 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform NormPC {
+    uint nx;
+    uint ny;
+    uint num_layers;
+    uint _pad;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly buffer PosCurrBuf { vec4 pos_curr[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer NormBuf { vec4 normals[]; };
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint perLayer = pc.nx * pc.ny;
+    uint N = perLayer * max(pc.num_layers, 1u);
+    if (idx >= N) return;
+
+    uint layer = idx / perLayer;
+    uint base  = layer * perLayer;
+    uint local = idx - base;
+    uint i = local % pc.nx;
+    uint j = local / pc.nx;
+
+    uint il = (i > 0u) ? (i - 1u) : i;
+    uint ir = (i + 1u < pc.nx) ? (i + 1u) : i;
+    uint ju = (j > 0u) ? (j - 1u) : j;
+    uint jd = (j + 1u < pc.ny) ? (j + 1u) : j;
+
+    vec3 dx = pos_curr[base + j * pc.nx + ir].xyz - pos_curr[base + j * pc.nx + il].xyz;
+    vec3 dy = pos_curr[base + jd * pc.nx + i].xyz - pos_curr[base + ju * pc.nx + i].xyz;
+    vec3 n = cross(dy, dx);
+    float len = length(n);
+    n = (len > 1.0e-7) ? (n / len) : vec3(0.0, 1.0, 0.0);
+    normals[idx] = vec4(n, float(layer));
+}

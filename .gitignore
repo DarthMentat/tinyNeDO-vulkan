@@ -5,3 +5,8 @@ __pycache__/
 *.webm
 *.mp4
 tiny_nedo_v2_out/
+
+# Native Vulkan build artifacts
+native/vulkan/build/
+native/vulkan/imgui.ini
+native/vulkan/vulkan_benchmark.json

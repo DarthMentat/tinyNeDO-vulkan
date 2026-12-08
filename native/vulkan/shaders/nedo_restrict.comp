@@ -1,0 +1,27 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const uint W = 32u;
+const float POOL_SCALE = 4096.0;
+
+layout(push_constant) uniform NedoPC {
+    uint num_verts;
+    uint num_reduce_parts;
+    uint num_clusters;
+    uint _pad0;
+} u;
+
+layout(set = 0, binding = 0, std430) readonly buffer ClusterIdBuf { uint cluster_id[]; };
+layout(set = 0, binding = 1, std430) readonly buffer VBuf         { float16_t v_buf[]; };
+layout(set = 0, binding = 2, std430) buffer CoarseAccBuf          { int coarse_acc[]; };
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint i = gid >> 5u;
+    if (i >= u.num_verts) return;
+    uint o = gid & 31u;
+    uint cid = cluster_id[i];
+    atomicAdd(coarse_acc[cid * W + o], int(round(float(v_buf[gid]) * POOL_SCALE)));
+}
