@@ -19,7 +19,7 @@ Measured on **Intel Graphics (LNL / Xe2, `8×16×16` XMX)** at full boost clocks
 
 ```bash
 # Build & run the native Vulkan + ImGui port (see native/vulkan/README.md for deps):
-git clone --recursive -b vulkan-coopmat https://github.com/DarthMentat/tinyNeDO-vulkan.git
+git clone --recursive https://github.com/DarthMentat/tinyNeDO-vulkan.git
 cd tinyNeDO-vulkan/native/vulkan
 make -j$(nproc) all && make test && make demo
 ```
