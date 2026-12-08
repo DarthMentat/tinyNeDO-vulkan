@@ -52,6 +52,19 @@ an hour. With a local NVIDIA GPU, PyTorch and nvcc,
 run `python conformance/run_cuda.py conformance/out/packs conformance/out/results` instead.
 CUDA is not on CI: GitHub's hosted runners have no NVIDIA GPU.
 
+On Windows, install the Vulkan build prerequisites in
+[`native/vulkan/README.md`](../native/vulkan/README.md) and Node.js 20+, then run from the
+repository root:
+
+```powershell
+.\native\vulkan\build.ps1 conformance -Jobs 2
+```
+
+This builds the native runner, packs all six scenes, runs every supported Vulkan variant,
+and compares against the committed goldens. No npm dependencies or WebGPU addon are needed.
+Results and `report.json` are in `native\vulkan\build\windows\conformance`. It does not rerun
+for bit-exact determinism on real GPUs.
+
 ## What is covered
 
 | Backend variant | What runs | Weights | Activations |
@@ -122,7 +135,7 @@ still runs their kernel tests.
 
 ### Tolerances
 
-Every limit in [`tolerances.json`](tolerances.json) is a multiple (about 2 to 6) of the
+The original limits in [`tolerances.json`](tolerances.json) are multiples (about 2 to 6) of the
 worst value measured across all variants and scenes, on four platforms: Mesa lavapipe
 25.2.8 in Docker on Apple M1 (`LP_NUM_THREADS=1`), Mesa lavapipe 26.2.4 on the x86 GitHub
 runners, an Apple M1 GPU (WebGPU on Metal and native Metal), and an NVIDIA
@@ -151,6 +164,15 @@ FP16 activations (the variants in `tolerances.json` → `variants`):
 | `forward.small` | `4e-3` | `1.1e-3` | `8e-3` | `2.4e-3` | `2.4e-3` |
 | `*.log_scale` | `5e-4` | `1.3e-4` | `5e-4` | `5.2e-5` | `8.3e-5` |
 | `gradient` | `1e-5` | `0` (Docker) / `3.0e-7` (x86 CI) | `1e-5` | `1.5e-6` | `1.5e-6` |
+
+The cooperative-matrix Vulkan paths round matrix inputs and intermediate activations to
+FP16, beyond the scalar Vulkan path's FP16 storage. They use the existing `metal-mma`
+precision-class limits (`1e-2`, `8e-3`, `5e-4`), not the FP32 defaults. Upstream had no
+cooperative-matrix overrides because lavapipe cannot run these paths. Across all six scenes
+on Intel Arc 140V, the observed CoopMat maxima were `5.28e-3` for `forward`, `2.98e-3`
+for `forward.small`, and `1.56e-4` for log scale. No solver arithmetic, goldens, gradient
+limits, or physical trajectory limits changed. CoopMat2 shares this precision class but
+has not been validated on this GPU, which does not support it.
 
 A tagged result directory (`<backend>-<variant>-<tag>`, e.g. a repeat run) gets the limits of
 `<backend>-<variant>`.
@@ -377,5 +399,6 @@ variant to `--require` in `run.sh` or the CI job that runs it.
   RL engine (`tiny_nedo_batched_cuda.cu`) is not covered by the conformance suite: it is a
   cloth-folding environment with its own energy terms, grippers and rewards.
 - **Unity, Godot and Unreal.**
-- **The cooperative-matrix Vulkan paths** on CI (they need hardware support), and Vulkan on
-  any real GPU.
+- **The cooperative-matrix Vulkan paths** on CI (they need hardware support). Local Windows
+  coverage includes GLSL450, scalar FP16, and CoopMat on Intel Arc 140V; CoopMat2 and
+  discrete-GPU conformance still need hardware coverage.
