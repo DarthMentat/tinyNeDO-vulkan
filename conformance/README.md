@@ -293,8 +293,6 @@ variant to `--require` in `run.sh` or the CI job that runs it.
   step's dispatch order (`step_sequence.js`) with `engine.js`, so the unit tests check those.
   But it builds contact pairs once per substep, where `engine.js` rebuilds them every 4
   iterations, and it uses a different Planar-DAT safe radius, so no scene runs its settings.
-- **`engine.ts`**, a typed mirror of `engine.js`. It shares the same two modules, but nothing
-  runs it or type-checks it on CI.
 - **CUDA, Unity, Godot and Unreal.**
 - **The cooperative-matrix Vulkan paths** on CI (they need hardware support), and Vulkan on
   any real GPU.

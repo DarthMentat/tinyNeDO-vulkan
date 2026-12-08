@@ -1,5 +1,5 @@
 /**
- * The compute dispatch order of one solver step, shared by engine.js, engine.ts and demo.js.
+ * The compute dispatch order of one solver step, shared by engine.js and demo.js.
  *
  * Headless: encodeSubsteps records dispatches into a compute pass it is given and owns no GPU
  * objects. The caller supplies a pipeline and bind groups per stage, the sizes and switches

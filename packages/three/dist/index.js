@@ -741,7 +741,7 @@ function packUniforms(layout, values) {
 
 // === Solver Step Dispatch Order (step_sequence.js) ===
 /**
- * The compute dispatch order of one solver step, shared by engine.js, engine.ts and demo.js.
+ * The compute dispatch order of one solver step, shared by engine.js and demo.js.
  *
  * Headless: encodeSubsteps records dispatches into a compute pass it is given and owns no GPU
  * objects. The caller supplies a pipeline and bind groups per stage, the sizes and switches
@@ -907,9 +907,16 @@ function encodeSubsteps(pass, stages, plan, hooks = {}) {
 
 // === WebGPU Compute Solver (engine.js) ===
 /**
- * Zero-Readback 60 FPS WebGPU Tiny-NeDO v2 Engine Orchestrator (Zero-Build ESM)
- * ============================================================================
- * Browser-ready ES module mirror of `engine.ts` for zero-build WebGPU / Three.js apps.
+ * Zero-Readback 60 FPS WebGPU Tiny-NeDO Engine Orchestrator (Zero-Build ESM)
+ * ==========================================================================
+ * - Tiny-NeDO v3 (3-level V-cycle, 13,384 weights) or v2 (2-level, 11,272 weights)
+ * - 3-tier shader selection: `shader-f16 + subgroups` -> `shader-f16` -> `f32`
+ * - Zero-readback GPU VT + EE self-contact & VT + EE Planar-DAT truncation
+ * - Unified Cloth (Anisotropic + Wind/Aero) + Volumetric Neo-Hookean Tets
+ * - Colliders: Floor + Sphere + Oriented ABD Box + up to 32 Dynamic Capsules
+ * - Kinematic Moving Bone Pins (`setPinTargets`) for rigged character attachments
+ *
+ * Types are in engine.d.ts.
  */
 
 
@@ -935,7 +942,9 @@ class TinyNedoWebGPUSolver {
         `TinyNedoWebGPUSolver: expected ${EXPECTED_V3_WEIGHTS * bytesPerWeight} (v3) or ${EXPECTED_V2_WEIGHTS * bytesPerWeight} (v2) weight bytes, got ${weightBytes.byteLength}`
       );
     }
-    this.isV3 = isV3Bytes && Boolean(shaders.superV3) && Boolean(mesh.superId);
+    // The v3 level needs its shader and all four super-cluster arrays of the mesh.
+    this.isV3 = isV3Bytes && Boolean(shaders.superV3) &&
+      Boolean(mesh.superId && mesh.superInvSize && mesh.superRowPtr && mesh.superNeighbors);
     const S2 = this.isV3 ? mesh.superInvSize.length : 0;
     this.numSupers = S2;
 
