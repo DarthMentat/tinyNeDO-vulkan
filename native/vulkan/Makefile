@@ -76,6 +76,7 @@ run: build/bench_vulkan
 
 test: build/test_parity_vulkan
 	./build/test_parity_vulkan ../../weights/tiny_nedo_v3_w32.f16.bin build
+	TINYNEDO_VK_MEMORY=device ./build/test_parity_vulkan ../../weights/tiny_nedo_v3_w32.f16.bin build -1 --storage-only
 
 # Cross-backend conformance results (scene packs come from `node conformance/pack_scenes.mjs`).
 conformance: build/conformance_vulkan
