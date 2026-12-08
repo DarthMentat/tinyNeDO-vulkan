@@ -1,4 +1,32 @@
-# tinyNeDO
+# tinyNeDO-vulkan
+
+> **Fork Notice:** This is a fork of [`wrong-nebula/tinyNeDO`](https://github.com/wrong-nebula/tinyNeDO) adding a full **native Vulkan 1.3 compute backend** with **`VK_KHR_cooperative_matrix`** hardware matrix acceleration (Intel Xe2 XMX `8×16×16` FP16→FP32, with automatic Scalar FP16 fallback) and a full-parity **Dear ImGui** interactive desktop demo (`native/vulkan/`).
+
+### Native Vulkan + Cooperative Matrix Benchmarks (Intel Lunar Lake Xe2 iGPU)
+
+Measured on **Intel Graphics (LNL / Xe2, `8×16×16` XMX)** at full boost clocks (`2050 MHz`), comparing the three live-switchable Vulkan compute paths (`max_upd_diff = 5.45e-06` CoopMat vs Scalar; `13/13` v3 scene parity tests passing):
+
+| Workload (16 solver iters) | Repo GLSL 450 | Scalar FP16 | **CoopMat XMX (`8×16×16`)** | Speedup vs Scalar / Repo |
+| :--- | ---: | ---: | ---: | :---: |
+| `33×33` (`1,089 v`, 16 iters) | 4.69 ms | 4.72 ms | **2.22 ms** *(450 FPS)* | **2.12×** / **2.11×** |
+| `48×48` (`2,304 v`, 16 iters) | 6.58 ms | 6.89 ms | **3.36 ms** *(298 FPS)* | **2.05×** / **1.96×** |
+| `64×64` (`4,096 v`, 16 iters) | 7.56 ms | 9.65 ms | **4.48 ms** *(223 FPS)* | **2.15×** / **1.69×** |
+| `128×128` (`16,384 v`, 16 iters) | 31.37 ms | 36.72 ms | **18.25 ms** *(54.8 FPS)* | **2.01×** / **1.72×** |
+| `181×181` (`32,761 v`, 16 iters) | 60.10 ms | 66.10 ms | **44.28 ms** *(22.6 FPS)* | **1.49×** / **1.36×** |
+| **3-Layer Sphere** (`sphere3`, full v3 scene + self-contact) | 8.37 ms | 8.71 ms | **4.33 ms** *(231 FPS)* | **2.01×** / **1.93×** |
+
+*Why CoopMat shines on an iGPU:* At real-time cloth sizes (`1K–16K` vertices, fitting in Xe2 L2 cache), offloading Tiny-NeDO's `32→16→32` MLP projections to hardware XMX tiles cuts 1-iteration NN time by **2.1×–2.3×** and total frame time by **~2.0×**. Under 60 FPS VSync, XMX allows the iGPU to downclock from `~1600 MHz` down to its `800 MHz` minimum power state for the same frame rate. At `256×256` (`65K v`, `117 ms` vs `132 ms`, `1.12×`), shared LPDDR5X memory bandwidth becomes the bottleneck.
+
+```bash
+# Build & run the native Vulkan + ImGui port (see native/vulkan/README.md for deps):
+git clone --recursive -b vulkan-coopmat https://github.com/DarthMentat/tinyNeDO-vulkan.git
+cd tinyNeDO-vulkan/native/vulkan
+make -j$(nproc) all && make test && make demo
+```
+
+---
+
+## Upstream: tinyNeDO
 
 **60+ FPS neural physics optimizer** — a **26.8 KB** (`FP16` SRAM) **3-level multigrid V-cycle** variant (**Tiny-NeDO v3**) of [NeDO (Neural Deformable Optimizer)](https://zhoujingyu.com/nedo/) running 100% on-GPU across **WebGPU, Three.js, Apple Metal, NVIDIA CUDA (Tensor Cores + Batched Multi-Env RL), Unity, Godot 4, Unreal Engine 5, and unified Slang**.
 
