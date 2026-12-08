@@ -147,16 +147,30 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Check JS ESM syntax
         run: |
           node --check mesh.js
           node --check mesh_io.js
+          node --check uniforms.js
           node --check engine.js
           node --check demo.js
           node --check packages/three/src/index.js
           node --check packages/three/dist/index.js
           node --check packages/three/three-pr/examples/jsm/physics/TinyNedoPhysics.js
           for f in conformance/*.mjs conformance/lib/*.mjs; do node --check "$f"; done
+
+      - name: Unit tests (uniform layouts vs WGSL structs)
+        run: node --test "tests/*.test.mjs"
+
+      # dist/index.js bundles mesh.js, uniforms.js and engine.js; it must be rebuilt with them.
+      - name: packages/three bundle is up to date
+        run: |
+          node packages/three/build.mjs
+          git diff --exit-code -- packages/three
 
       - name: Verify Weight Files & Manifests
         run: |
