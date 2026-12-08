@@ -26,6 +26,23 @@ jobs:
 
       # Hosted runners have no suitable GPU; run parity and demo smoke tests locally.
 
+  native-vulkan-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Vulkan & GLFW build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libvulkan-dev libglfw3-dev glslang-tools spirv-tools
+
+      - name: Build native Vulkan applications and validate shaders
+        working-directory: native/vulkan
+        run: make -j$(nproc) all
+
   verify:
     runs-on: ubuntu-latest
     steps:

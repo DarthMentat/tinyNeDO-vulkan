@@ -75,6 +75,7 @@ static bool testRestPoseZeroForce(const std::string& preset, const char* weights
     auto sc = tn_scene::buildPresetScene(preset);
     auto desc = sc.toMeshDesc();
     auto* solver = tinynedo_vulkan_create(&desc, weights, spv);
+    if (!solver) return false;
 
     TinyNedoVulkanStepParams p = makeStepParams(sc, TINYNEDO_VK_MODE_AUTO);
     p.gravity = 0.0f;
@@ -103,6 +104,7 @@ static bool testRestPoseZeroForce(const std::string& preset, const char* weights
 
 static bool testForwardModes(const TinyNedoVulkanMeshDesc& desc, const char* weights, const char* spv, const char* label) {
     auto* solver = tinynedo_vulkan_create(&desc, weights, spv);
+    if (!solver) return false;
     uint32_t n = desc.num_verts;
     std::vector<float> g(n * 4, 0.0f), lg(n * 4, 0.0f), lu(n * 4, 0.0f);
     for (uint32_t i = 0; i < n; ++i) {
@@ -195,6 +197,7 @@ static bool testTrajectory(const std::string& preset, const char* weights, const
     auto sc = tn_scene::buildPresetScene(preset);
     auto desc = sc.toMeshDesc();
     auto* solver = tinynedo_vulkan_create(&desc, weights, spv);
+    if (!solver) return false;
     if ((mode == TINYNEDO_VK_MODE_COOPMAT && !tinynedo_vulkan_has_coopmat(solver)) ||
         (mode == TINYNEDO_VK_MODE_COOPMAT2 && !tinynedo_vulkan_has_coopmat2(solver))) {
         std::fprintf(stderr, "Requested trajectory backend %s unavailable.\n", tinynedo_vulkan_mode_name(mode));

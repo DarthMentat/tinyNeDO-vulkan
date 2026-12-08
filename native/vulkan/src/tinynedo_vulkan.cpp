@@ -167,7 +167,7 @@ struct TinyNedoVulkanSolver {
     // Pipelines
     ComputePipe pPrepare, pVertexGrad, pClothGrad, pTetGrad, pBroadphase, pDatTrunc, pDatOps, pFinishStep;
     ComputePipe pRigid, pVoxelSdf, pTear, pRod;
-    ComputePipe pReduce, pEncode, pEncodeCoopMat, pEncodeCoopMat2, pRestrict, pCoarse1, pSuper, pCoarse2, pProlong;
+    ComputePipe pReduce, pEncode, pEncodeCoopMat, pEncodeCoopMat2, pRestrict, pCoarse1, pSuper, pCoarse2;
     ComputePipe pUpdateRepo, pUpdateScalar, pUpdateCoopMat, pUpdateCoopMat2, pFinish;
 
     // Reusable command buffers
@@ -750,6 +750,86 @@ int tinynedo_vulkan_matrix_features(void* vk_instance, void* vk_physical_device)
         reinterpret_cast<VkPhysicalDevice>(vk_physical_device), subgroupSize);
 }
 
+static bool selectComputePhysicalDevice(VkInstance inst, VkPhysicalDevice& outPhys, uint32_t& outQFamily) {
+    uint32_t devCnt = 0;
+    VK_CHECK(vkEnumeratePhysicalDevices(inst, &devCnt, nullptr));
+    if (devCnt == 0) {
+        std::fprintf(stderr, "No Vulkan physical devices found.\n");
+        return false;
+    }
+    std::vector<VkPhysicalDevice> devs(devCnt);
+    VK_CHECK(vkEnumeratePhysicalDevices(inst, &devCnt, devs.data()));
+
+    int bestScore = -1;
+    VkPhysicalDevice bestPhys = VK_NULL_HANDLE;
+    uint32_t bestQf = 0;
+
+    for (VkPhysicalDevice pd : devs) {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(pd, &props);
+        if (props.apiVersion < VK_API_VERSION_1_3) continue;
+
+        uint32_t qfCnt = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(pd, &qfCnt, nullptr);
+        std::vector<VkQueueFamilyProperties> qfs(qfCnt);
+        vkGetPhysicalDeviceQueueFamilyProperties(pd, &qfCnt, qfs.data());
+        uint32_t qf = UINT32_MAX;
+        for (uint32_t i = 0; i < qfCnt; ++i) {
+            if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qf = i; break; }
+        }
+        if (qf == UINT32_MAX) continue;
+
+        uint32_t extCnt = 0;
+        if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &extCnt, nullptr) != VK_SUCCESS) continue;
+        std::vector<VkExtensionProperties> exts(extCnt);
+        if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &extCnt, exts.data()) != VK_SUCCESS) continue;
+        bool hasAtomicFloat = false;
+        for (const auto& e : exts) {
+            if (std::strcmp(e.extensionName, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME) == 0) {
+                hasAtomicFloat = true;
+                break;
+            }
+        }
+        if (!hasAtomicFloat) continue;
+
+        VkPhysicalDeviceShaderAtomicFloatFeaturesEXT fAtomic{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
+        VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        f12.pNext = &fAtomic;
+        VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+        f11.pNext = &f12;
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        f2.pNext = &f11;
+        vkGetPhysicalDeviceFeatures2(pd, &f2);
+        if (!fAtomic.shaderBufferFloat32AtomicAdd || !f11.storageBuffer16BitAccess ||
+            !f12.shaderFloat16 || !f12.vulkanMemoryModel || !f12.vulkanMemoryModelDeviceScope) {
+            continue;
+        }
+
+        int score = 10;
+        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score = 1000;
+        else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score = 500;
+        else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU) score = 100;
+        uint32_t dummySg = 0;
+        int mf = queryMatrixFeatures(inst, pd, dummySg);
+        if (mf & TINYNEDO_VK_MATRIX_COOPMAT2) score += 80;
+        else if (mf & TINYNEDO_VK_MATRIX_COOPMAT) score += 50;
+
+        if (score > bestScore) {
+            bestScore = score;
+            bestPhys = pd;
+            bestQf = qf;
+        }
+    }
+
+    if (bestPhys == VK_NULL_HANDLE) {
+        std::fprintf(stderr, "No Vulkan 1.3 device with FP16, memory model, and VK_EXT_shader_atomic_float found.\n");
+        return false;
+    }
+    outPhys = bestPhys;
+    outQFamily = bestQf;
+    return true;
+}
+
 TinyNedoVulkanSolver* tinynedo_vulkan_create(
     const TinyNedoVulkanMeshDesc* mesh,
     const char* weights_f16_path,
@@ -769,11 +849,11 @@ TinyNedoVulkanSolver* tinynedo_vulkan_create(
     ici.pApplicationInfo = &app;
     VK_CHECK(vkCreateInstance(&ici, nullptr, &s->inst));
 
-    uint32_t devCnt = 0;
-    VK_CHECK(vkEnumeratePhysicalDevices(s->inst, &devCnt, nullptr));
-    std::vector<VkPhysicalDevice> devs(devCnt);
-    VK_CHECK(vkEnumeratePhysicalDevices(s->inst, &devCnt, devs.data()));
-    s->phys = devs[0];
+    if (!selectComputePhysicalDevice(s->inst, s->phys, s->qFamily)) {
+        vkDestroyInstance(s->inst, nullptr);
+        delete s;
+        return nullptr;
+    }
 
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(s->phys, &props);
@@ -783,15 +863,6 @@ TinyNedoVulkanSolver* tinynedo_vulkan_create(
     int matrixFeatures = queryMatrixFeatures(s->inst, s->phys, s->coopSubgroupSize);
     s->hasCoopMat = (matrixFeatures & TINYNEDO_VK_MATRIX_COOPMAT) != 0;
     s->hasCoopMat2 = (matrixFeatures & TINYNEDO_VK_MATRIX_COOPMAT2) != 0;
-
-    // Queue family
-    uint32_t qfCnt = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(s->phys, &qfCnt, nullptr);
-    std::vector<VkQueueFamilyProperties> qfs(qfCnt);
-    vkGetPhysicalDeviceQueueFamilyProperties(s->phys, &qfCnt, qfs.data());
-    for (uint32_t i = 0; i < qfCnt; ++i) {
-        if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { s->qFamily = i; break; }
-    }
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -1230,8 +1301,6 @@ static void initSolverResources(
     }
     s->pCoarse2 = createComputePipe(s, dir + "/nedo_coarse2.spv",
         {S(0, s->bWeights), S(1, s->bCoarseRow), S(2, s->bCoarseNbr), S(3, s->bCoarseH), S(4, s->bCoarseOut)}, sizeof(NedoPC));
-    s->pProlong = createComputePipe(s, dir + "/nedo_prolong.spv",
-        {S(0, s->bClusterId), S(1, s->bH0), S(2, s->bCoarseOut)}, sizeof(NedoPC));
 
     std::vector<BindingSpec> updBinds = {
         S(0, s->bWeights), S(1, s->bCsrRow), S(2, s->bCsrNbr),
@@ -1290,7 +1359,6 @@ void tinynedo_vulkan_destroy(TinyNedoVulkanSolver* s) {
     destroyPipe(s->dev, s->pCoarse1);
     destroyPipe(s->dev, s->pSuper);
     destroyPipe(s->dev, s->pCoarse2);
-    destroyPipe(s->dev, s->pProlong);
     destroyPipe(s->dev, s->pUpdateRepo);
     destroyPipe(s->dev, s->pUpdateScalar);
     destroyPipe(s->dev, s->pUpdateCoopMat);

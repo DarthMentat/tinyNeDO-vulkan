@@ -44,7 +44,23 @@ try {
     $ctest = Join-Path (Split-Path $cmake) 'ctest.exe'
     $buildDir = Join-Path $PSScriptRoot 'build\windows'
     $major = ([version]$vs.installationVersion).Major
-    $generator = "Visual Studio $major $($vs.catalog.productLineVersion)"
+    $lineVer = if ($vs.PSObject.Properties['catalog'] -and $vs.catalog.PSObject.Properties['productLineVersion']) {
+        [string]$vs.catalog.productLineVersion
+    } else {
+        ''
+    }
+    if ($lineVer -match '^\d{4}$') {
+        $year = $lineVer
+    } elseif ($vs.displayName -match '\b(20\d{2})\b') {
+        $year = $Matches[1]
+    } else {
+        $year = switch ($major) {
+            17 { '2022' }
+            18 { '2026' }
+            default { $lineVer }
+        }
+    }
+    $generator = "Visual Studio $major $year"
 
     Write-Host "Using $($vs.displayName) at $($vs.installationPath)"
     Invoke-Checked $cmake @('-S', $PSScriptRoot, '-B', $buildDir, '-G', $generator, '-A', 'x64',

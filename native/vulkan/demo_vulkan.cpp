@@ -1,7 +1,8 @@
 // Tiny-NeDO v3 — Native Vulkan 1.3 + CoopMat / CoopMat2 Interactive Sandbox
-// Replicates the WebGPU sandbox (index.html / demo.js) with Dear ImGui HUD, all 9 live scenes
-// (including Soft Jelly, Cloth + Jelly Trampoline, 3-Layer Sphere, ABD Box, Curtain, Table,
-// Hammock, Cape + Capsules, 128x128 Stress), GPU smooth normals, and 3-way backend switching.
+// Replicates the WebGPU sandbox (index.html / demo.js) with Dear ImGui HUD, all 12 scenes
+// (3-Layer Sphere, Cloth + Jelly, Soft Jelly, ABD Box, Curtain, Cloth Table, Cape + Capsules,
+// 2-Way Rigid, Torus-Knot SDF, Tearable Silk, RL Cloth Fold, Hair / Rods) + 128x128 Stress,
+// GPU smooth normals, and live backend switching.
 
 #define GLFW_INCLUDE_VULKAN
 #include <GLFW/glfw3.h>
@@ -271,7 +272,7 @@ struct SceneEntry {
     const char* label;
 };
 
-static const int kNumScenes = 12;
+static const int kNumScenes = 13;
 static const SceneEntry kScenes[kNumScenes] = {
     {"sphere3",     "3-Layer Sphere"},
     {"trampoline",  "Cloth + Jelly"},
@@ -279,6 +280,7 @@ static const SceneEntry kScenes[kNumScenes] = {
     {"abd_box",     "ABD Box + Cloth"},
     {"curtain",     "Curtain"},
     {"pull",        "Cloth Table"},
+    {"cape",        "Cape + Capsules"},
     {"hammock2way", "2-Way Rigid"},
     {"torusknot",   "Torus-Knot SDF"},
     {"tear",        "Tearable Silk"},
@@ -521,12 +523,75 @@ int main(int argc, char** argv) {
     if (physCount == 0) { std::fprintf(stderr, "No Vulkan GPU found\n"); return 1; }
     std::vector<VkPhysicalDevice> physDevs(physCount);
     vkEnumeratePhysicalDevices(instance, &physCount, physDevs.data());
-    VkPhysicalDevice phys = physDevs[0];
+
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    uint32_t qFamily = 0;
+    int bestScore = -1;
     for (auto pd : physDevs) {
-        VkPhysicalDeviceProperties pr;
+        VkPhysicalDeviceProperties pr{};
         vkGetPhysicalDeviceProperties(pd, &pr);
-        if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
-            pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) { phys = pd; break; }
+        if (pr.apiVersion < VK_API_VERSION_1_3) continue;
+
+        uint32_t cnt = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(pd, &cnt, nullptr);
+        std::vector<VkQueueFamilyProperties> qlist(cnt);
+        vkGetPhysicalDeviceQueueFamilyProperties(pd, &cnt, qlist.data());
+        uint32_t qf = UINT32_MAX;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            VkBool32 present = VK_FALSE;
+            vkGetPhysicalDeviceSurfaceSupportKHR(pd, i, surface, &present);
+            if ((qlist[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
+                (qlist[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && present) {
+                qf = i;
+                break;
+            }
+        }
+        if (qf == UINT32_MAX) continue;
+
+        uint32_t extCnt = 0;
+        if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &extCnt, nullptr) != VK_SUCCESS) continue;
+        std::vector<VkExtensionProperties> exts(extCnt);
+        if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &extCnt, exts.data()) != VK_SUCCESS) continue;
+        bool hasSwapchain = false, hasAtomicFloat = false;
+        for (const auto& e : exts) {
+            if (std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) hasSwapchain = true;
+            if (std::strcmp(e.extensionName, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME) == 0) hasAtomicFloat = true;
+        }
+        if (!hasSwapchain || !hasAtomicFloat) continue;
+
+        VkPhysicalDeviceShaderAtomicFloatFeaturesEXT fAtomic{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
+        VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        f12.pNext = &fAtomic;
+        VkPhysicalDevice16BitStorageFeatures f16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+        f16.pNext = &f12;
+        VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        f13.pNext = &f16;
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        f2.pNext = &f13;
+        vkGetPhysicalDeviceFeatures2(pd, &f2);
+        if (!fAtomic.shaderBufferFloat32AtomicAdd || !f16.storageBuffer16BitAccess ||
+            !f12.shaderFloat16 || !f12.vulkanMemoryModel || !f12.vulkanMemoryModelDeviceScope ||
+            !f13.synchronization2) {
+            continue;
+        }
+
+        int score = 10;
+        if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score = 1000;
+        else if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score = 500;
+        else if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU) score = 100;
+        int mf = tinynedo_vulkan_matrix_features(instance, pd);
+        if (mf & TINYNEDO_VK_MATRIX_COOPMAT2) score += 80;
+        else if (mf & TINYNEDO_VK_MATRIX_COOPMAT) score += 50;
+
+        if (score > bestScore) {
+            bestScore = score;
+            phys = pd;
+            qFamily = qf;
+        }
+    }
+    if (phys == VK_NULL_HANDLE) {
+        std::fprintf(stderr, "No suitable Vulkan 1.3 GPU found (requires FP16, memory model, swapchain, and VK_EXT_shader_atomic_float).\n");
+        return 1;
     }
 
     VkPhysicalDeviceProperties devProps{};
@@ -534,21 +599,6 @@ int main(int argc, char** argv) {
     VkPhysicalDeviceFeatures devFeats{};
     vkGetPhysicalDeviceFeatures(phys, &devFeats);
     bool hasWireframe = (devFeats.fillModeNonSolid == VK_TRUE);
-
-    uint32_t qfCount = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(phys, &qfCount, nullptr);
-    std::vector<VkQueueFamilyProperties> qfs(qfCount);
-    vkGetPhysicalDeviceQueueFamilyProperties(phys, &qfCount, qfs.data());
-    uint32_t qFamily = 0;
-    for (uint32_t i = 0; i < qfCount; ++i) {
-        VkBool32 present = VK_FALSE;
-        vkGetPhysicalDeviceSurfaceSupportKHR(phys, i, surface, &present);
-        if ((qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
-            (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && present) {
-            qFamily = i;
-            break;
-        }
-    }
 
     int matrixFeatures = tinynedo_vulkan_matrix_features(instance, phys);
     bool canCoopMat = (matrixFeatures & TINYNEDO_VK_MATRIX_COOPMAT) != 0;
@@ -563,7 +613,6 @@ int main(int argc, char** argv) {
 
     VkPhysicalDeviceVulkan12Features feat12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     feat12.shaderFloat16 = VK_TRUE;
-    feat12.storageBuffer8BitAccess = VK_TRUE;
     feat12.vulkanMemoryModel = VK_TRUE;
     feat12.vulkanMemoryModelDeviceScope = VK_TRUE;
     feat12.pNext = &featAtomicFloat;
@@ -1675,9 +1724,9 @@ int main(int argc, char** argv) {
                                 scene.N, scene.F, scene.T, scene.C, scene.S);
             ImGui::TextDisabled("GPU: %s", devProps.deviceName);
 
-            // Scene 3x4 Grid (All 11 JS Demos + 128x128 Stress)
+            // Scene Grid (12 Interactive Scenes + 128x128 Stress)
             ImGui::Separator();
-            ImGui::TextDisabled("SCENE (11 JS DEMOS + STRESS)");
+            ImGui::TextDisabled("SCENE (12 SCENES + STRESS)");
             float bw = (ImGui::GetContentRegionAvail().x - 12.0f) / 3.0f;
             for (int i = 0; i < kNumScenes; ++i) {
                 if (i % 3 != 0) ImGui::SameLine();
@@ -1786,7 +1835,7 @@ int main(int argc, char** argv) {
             }
 
             ImGui::Separator();
-            ImGui::TextDisabled("Drag: Orbit | Shift+Drag: Pinch | 1-9: Scene | H: HUD");
+            ImGui::TextDisabled("Drag: Orbit | Shift+Drag: Pinch | 1-9: Scene | B: Backend | H: HUD");
             ImGui::End();
         }
 

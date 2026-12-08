@@ -92,7 +92,7 @@ Measured end-to-end **full physics + 16 V-cycle iterations/frame** (`2 substeps 
 | **`65,536`** (`256×256`) | `144.74 ms` (`1.20×` vs scalar) | **`39.95 ms`** (**25 FPS** @ 16 it) | **`2.6×`** (`2.46 ms` vs `6.49 ms`) |
 | **`200,704`** (`448×448`) | — | **`132.82 ms`** (`400K tris`) | **`2.3×`** (`7.97 ms` vs `18.26 ms`) |
 
-Numerical parity vs PyTorch FP32 reference (`weights/tiny_nedo_v2_w32.f32.bin`): WGSL FP32 **`1.16e-9`**, WGSL FP16 SRAM **`2.00e-6`**, Metal `simdgroup_matrix` **`4.01e-6`**, Vulkan `VK_KHR_cooperative_matrix` **`5.45e-6`**, CUDA FP16 Tensor Core `wmma` **`9.10e-6`**.
+Numerical parity vs PyTorch FP32 reference (`weights/tiny_nedo_v2_w32.f32.bin`): WGSL FP32 **`1.16e-9`**, WGSL FP16 SRAM **`2.00e-6`**, Metal `simdgroup_matrix` **`4.01e-6`**, CUDA FP16 Tensor Core `wmma` **`9.10e-6`** (Vulkan `VK_KHR_cooperative_matrix` parity: **`1.32e-6`** vs Repo GLSL / **`5.45e-6`** vs Scalar FP16).
 
 ### Native Vulkan 1.3 + Cooperative Matrix (`Intel Lunar Lake Xe2 iGPU`)
 
