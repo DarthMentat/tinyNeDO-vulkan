@@ -8,16 +8,40 @@ on:
 jobs:
   native-vulkan-windows:
     runs-on: windows-latest
+    env:
+      VULKAN_SDK_VERSION: 1.4.350.0
+      VULKAN_SDK: C:\VulkanSDK\1.4.350.0
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Install Vulkan SDK
-        uses: humbletim/install-vulkan-sdk@30ba978f977e81b72d091fc8888feb1fb26f9aff # v1.2
+      - name: Cache Vulkan SDK
+        id: cache-vulkan-sdk
+        uses: actions/cache@v4
         with:
-          version: 1.4.350.0
-          cache: true
+          path: ${{ env.VULKAN_SDK }}
+          key: windows-vulkan-sdk-${{ env.VULKAN_SDK_VERSION }}
+
+      - name: Install Vulkan SDK
+        if: steps.cache-vulkan-sdk.outputs.cache-hit != 'true'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'vulkan_sdk.exe'
+          curl.exe -fsSL -o $installer "https://sdk.lunarg.com/sdk/download/$($env:VULKAN_SDK_VERSION)/windows/vulkan_sdk.exe?Human=true"
+          $p = Start-Process -FilePath $installer -ArgumentList '--root', $env:VULKAN_SDK, '--accept-licenses', '--default-answer', '--confirm-command', 'install' -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "Vulkan SDK installer failed with exit code $($p.ExitCode)." }
+          Remove-Item -Force $installer
+
+      - name: Configure Vulkan SDK environment
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path "$env:VULKAN_SDK\Lib\vulkan-1.lib")) { throw "Missing $env:VULKAN_SDK\Lib\vulkan-1.lib" }
+          if (-not (Test-Path "$env:VULKAN_SDK\Bin\glslangValidator.exe")) { throw "Missing glslangValidator.exe" }
+          if (-not (Test-Path "$env:VULKAN_SDK\Bin\spirv-val.exe")) { throw "Missing spirv-val.exe" }
+          "$env:VULKAN_SDK\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Build native Vulkan applications and validate shaders
         shell: powershell
