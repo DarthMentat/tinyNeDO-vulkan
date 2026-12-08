@@ -16,6 +16,7 @@ import {
   buildTorusKnotRenderMesh,
 } from "./mesh.js";
 import { loadMeshFile, normalizeMesh, packObstacleMeshBuffers } from "./mesh_io.js";
+import { SIM_PARAMS, DAT_PARAMS, packUniforms } from "./uniforms.js";
 
 const EXPECTED_V3_WEIGHTS = 13384;
 const EXPECTED_V2_WEIGHTS = 11272;
@@ -1915,37 +1916,36 @@ class TinyNedoDemo {
     const windZ = (mesh.defaultWind?.[2] ?? 0) * gust + st.windSpeed * 0.25 * Math.cos(st.simTime * 1.7);
     const windDrag = Math.max(mesh.defaultWindDrag ?? 0, st.windSpeed > 0.05 ? 0.16 : 0.0);
 
-    const simArr = new ArrayBuffer(256);
-    const su32 = new Uint32Array(simArr), sf32 = new Float32Array(simArr);
-    su32[0] = mesh.N; su32[1] = mesh.F; su32[2] = mesh.H; su32[3] = mesh.E;
-    sf32[4] = dt; sf32[5] = 9.81; sf32[6] = mesh.damping; sf32[7] = mu;
-    sf32[8] = bulk; sf32[9] = slope; sf32[10] = mesh.contactR; sf32[11] = mesh.contactK;
-    sf32[12] = mesh.friction; sf32[13] = 0.01; sf32[14] = queryRadius; sf32[15] = spinMode;
-    sf32[16] = st.pullTarget[0]; sf32[17] = st.pullTarget[1]; sf32[18] = st.pullTarget[2];
-    sf32[19] = st.pullActive ? 55.0 : 0.0;
-    su32[20] = st.pullVertex; su32[21] = MAX_VT_PAIRS; sf32[22] = mesh.restExclR2; su32[23] = HASH_TABLE_SIZE - 1;
-    sf32[24] = sp.x; sf32[25] = sp.y; sf32[26] = sp.z; sf32[27] = sp.r;
-    sf32[28] = sp.vx; sf32[29] = sp.vy; sf32[30] = sp.vz; sf32[31] = mesh.sdfK;
-    sf32[32] = bx.x; sf32[33] = bx.y; sf32[34] = bx.z; sf32[35] = bx.active ? 1.0 : 0.0;
-    sf32[36] = bx.hx; sf32[37] = bx.hy; sf32[38] = bx.hz; sf32[39] = 0.085;
-    sf32[40] = bxR0[0]; sf32[41] = bxR0[1]; sf32[42] = bxR0[2]; sf32[43] = bx.vx;
-    sf32[44] = bxR1[0]; sf32[45] = bxR1[1]; sf32[46] = bxR1[2]; sf32[47] = bx.vy;
-    sf32[48] = bxR2[0]; sf32[49] = bxR2[1]; sf32[50] = bxR2[2]; sf32[51] = bx.vz;
-    su32[52] = MAX_EE_PAIRS; su32[53] = enableEE ? 1 : 0; su32[54] = 0; su32[55] = hasPinTargets ? 1 : 0;
-    sf32[56] = windX; sf32[57] = windY; sf32[58] = windZ; sf32[59] = windDrag;
-    sf32[60] = 1.0; sf32[61] = 1.0; sf32[62] = 0.35; sf32[63] = 0.0;
+    const simArr = packUniforms(SIM_PARAMS, {
+      num_verts: mesh.N, num_faces: mesh.F, num_hinges: mesh.H, num_edges: mesh.E,
+      dt, gravity: 9.81, damping: mesh.damping, mu,
+      bulk, stretch_slope: slope, contact_r: mesh.contactR, contact_k: mesh.contactK,
+      friction: mesh.friction, friction_eps: 0.01, query_radius: queryRadius, curv_thresh: spinMode,
+      pull_target: [st.pullTarget[0], st.pullTarget[1], st.pullTarget[2], st.pullActive ? 55.0 : 0.0],
+      pull_vertex: st.pullVertex, max_vt_pairs: MAX_VT_PAIRS, rest_excl_r2: mesh.restExclR2, hash_table_mask: HASH_TABLE_SIZE - 1,
+      sphere_pos: [sp.x, sp.y, sp.z, sp.r],
+      sphere_vel: [sp.vx, sp.vy, sp.vz, mesh.sdfK],
+      box_pos: [bx.x, bx.y, bx.z, bx.active ? 1.0 : 0.0],
+      box_half: [bx.hx, bx.hy, bx.hz, 0.085],
+      box_rot0: [bxR0[0], bxR0[1], bxR0[2], bx.vx],
+      box_rot1: [bxR1[0], bxR1[1], bxR1[2], bx.vy],
+      box_rot2: [bxR2[0], bxR2[1], bxR2[2], bx.vz],
+      ee_params: [MAX_EE_PAIRS, enableEE ? 1 : 0, 0, hasPinTargets ? 1 : 0],
+      wind_vec: [windX, windY, windZ, windDrag],
+      aniso_params: [1.0, 1.0, 0.35, 0.0],
+    });
     this.device.queue.writeBuffer(this.simUniformBuf, 0, simArr);
 
-    const datArr = new ArrayBuffer(128);
-    const du32 = new Uint32Array(datArr), df32 = new Float32Array(datArr);
-    du32[0] = mesh.N; du32[1] = mesh.F;
-    df32[2] = dt; df32[3] = gamma; df32[4] = 0.5 * gamma * queryRadius; df32[5] = sp.r;
-    df32[8] = sp.x; df32[9] = sp.y; df32[10] = sp.z; df32[11] = 0;
-    df32[12] = bx.x; df32[13] = bx.y; df32[14] = bx.z; df32[15] = bx.active ? 1.0 : 0.0;
-    df32[16] = bx.hx; df32[17] = bx.hy; df32[18] = bx.hz; df32[19] = 0;
-    df32[20] = bxR0[0]; df32[21] = bxR0[1]; df32[22] = bxR0[2]; df32[23] = 0;
-    df32[24] = bxR1[0]; df32[25] = bxR1[1]; df32[26] = bxR1[2]; df32[27] = 0;
-    df32[28] = bxR2[0]; df32[29] = bxR2[1]; df32[30] = bxR2[2]; df32[31] = 0;
+    const datArr = packUniforms(DAT_PARAMS, {
+      num_verts: mesh.N, num_faces: mesh.F, dt, gamma,
+      safe_radius: 0.5 * gamma * queryRadius, sphere_r: sp.r, floor_y: 0.0, num_capsules: 0,
+      sphere_pos: [sp.x, sp.y, sp.z, 0],
+      box_pos: [bx.x, bx.y, bx.z, bx.active ? 1.0 : 0.0],
+      box_half: [bx.hx, bx.hy, bx.hz, 0],
+      box_rot0: [bxR0[0], bxR0[1], bxR0[2], 0],
+      box_rot1: [bxR1[0], bxR1[1], bxR1[2], 0],
+      box_rot2: [bxR2[0], bxR2[1], bxR2[2], 0],
+    });
     this.device.queue.writeBuffer(this.datUniformBuf, 0, datArr);
 
     if (hasGpuRigid) {

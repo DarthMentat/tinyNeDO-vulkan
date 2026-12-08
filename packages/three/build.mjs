@@ -90,6 +90,7 @@ const stripImports = (code) =>
     .replace(/^export\s+\{[^}]*\};?\s*$/gm, "");
 
 const meshSrc = fs.readFileSync(path.join(repoRoot, "mesh.js"), "utf8");
+const uniformsSrc = fs.readFileSync(path.join(repoRoot, "uniforms.js"), "utf8");
 const engineSrc = fs.readFileSync(path.join(repoRoot, "engine.js"), "utf8");
 const entrySrc = fs.readFileSync(path.join(__dirname, "src/index.js"), "utf8");
 
@@ -105,8 +106,11 @@ ${embeddedBody.replace(/^export\s+/gm, "")}
 // === Mesh & 3-Level Multigrid Topology Builder (mesh.js) ===
 ${meshSrc.replace(/^export\s+/gm, "")}
 
+// === GPU Uniform Layouts (uniforms.js) ===
+${uniformsSrc.replace(/^export\s+/gm, "")}
+
 // === WebGPU Compute Solver (engine.js) ===
-${engineSrc.replace(/^export\s+/gm, "")}
+${stripImports(engineSrc).replace(/^export\s+/gm, "")}
 
 // === Three.js WebGPURenderer + TSL Adapter ===
 ${stripImports(entrySrc)}

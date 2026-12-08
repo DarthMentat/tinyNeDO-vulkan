@@ -9,6 +9,8 @@
  * - Kinematic Moving Bone Pins (`setPinTargets`) for rigged character attachments
  */
 
+import { SIM_PARAMS, DAT_PARAMS, packUniforms } from "./uniforms.js";
+
 export interface TinyNedoCapsule {
   a: [number, number, number];
   b: [number, number, number];
@@ -595,17 +597,22 @@ export class TinyNedoWebGPUSolver {
     return new TinyNedoWebGPUSolver(device, mesh, weightBytes, { physics, tet, nedo, superV3, dat }, { hasF16, hasSubgroups });
   }
 
-  encodeStep(encoder: GPUCommandEncoder, opts: TinyNedoStepOptions = {}) {
-    if (opts.capsules) this.setCapsules(opts.capsules);
+  eeEnabled(opts: TinyNedoStepOptions = {}): boolean {
+    return (opts.enableEE ?? true) && this.numEdges > 0;
+  }
+
+  /**
+   * SimParams and DatParams for one step with `opts` (the options of encodeStep).
+   * Pure: reads solver state, makes no GPU calls. Layouts are in uniforms.js.
+   */
+  packStepUniforms(opts: TinyNedoStepOptions = {}): { sim: ArrayBuffer; dat: ArrayBuffer } {
     const substeps = opts.substeps ?? 2;
-    const iterations = opts.iterations ?? 8;
     const dt = (opts.dt ?? 1 / 60) / substeps;
     const mu = opts.mu ?? 30.0;
     const ka = opts.ka ?? 30.0;
     const bulk = mu + ka;
     const slope = (bulk * (1e-10 - 1.0) - mu) / 2e-10;
     const queryRadius = opts.queryRadius ?? 0.036;
-    const enableEE = (opts.enableEE ?? true) && this.numEdges > 0;
     const usePinTargets = opts.usePinTargets ?? this.hasPinTargets;
     const sp = opts.spherePos ?? [0, -10, 0, 0];
     const sv = opts.sphereVel ?? [0, 0, 0, opts.sdfStiffness ?? 5e4];
@@ -619,37 +626,45 @@ export class TinyNedoWebGPUSolver {
     const wind = opts.wind ?? [0, 0, 0];
     const floorY = opts.floorY ?? 0.0;
 
-    const simBuf = new ArrayBuffer(256);
-    const u32 = new Uint32Array(simBuf), f32 = new Float32Array(simBuf);
-    u32[0] = this.numVerts; u32[1] = this.numFaces; u32[2] = this.numHinges; u32[3] = this.numEdges;
-    f32[4] = dt; f32[5] = opts.gravity ?? 9.81; f32[6] = opts.damping ?? 0.3; f32[7] = mu;
-    f32[8] = bulk; f32[9] = slope; f32[10] = opts.contactRadius ?? 0.012; f32[11] = opts.contactStiffness ?? 1.8e4;
-    f32[12] = opts.friction ?? 0.35; f32[13] = 0.01; f32[14] = queryRadius; f32[15] = 0.0;
-    f32[16] = pt[0]; f32[17] = pt[1]; f32[18] = pt[2]; f32[19] = opts.pullStiffness ?? 0.0;
-    u32[20] = opts.pullVertex ?? 0; u32[21] = MAX_VT_PAIRS; f32[22] = this.restExclR2; u32[23] = HASH_TABLE_SIZE - 1;
-    f32[24] = sp[0]; f32[25] = sp[1]; f32[26] = sp[2]; f32[27] = sp[3];
-    f32[28] = sv[0]; f32[29] = sv[1]; f32[30] = sv[2]; f32[31] = sv[3];
-    f32[32] = bp[0]; f32[33] = bp[1]; f32[34] = bp[2]; f32[35] = bp[3];
-    f32[36] = bh[0]; f32[37] = bh[1]; f32[38] = bh[2]; f32[39] = opts.pinchRadius ?? 0.085;
-    f32[40] = r0[0]; f32[41] = r0[1]; f32[42] = r0[2]; f32[43] = bv[0];
-    f32[44] = r1[0]; f32[45] = r1[1]; f32[46] = r1[2]; f32[47] = bv[1];
-    f32[48] = r2[0]; f32[49] = r2[1]; f32[50] = r2[2]; f32[51] = bv[2];
-    u32[52] = MAX_EE_PAIRS; u32[53] = enableEE ? 1 : 0; u32[54] = this.activeCapsules; u32[55] = usePinTargets ? 1 : 0;
-    f32[56] = wind[0]; f32[57] = wind[1]; f32[58] = wind[2]; f32[59] = opts.windDrag ?? 0.0;
-    f32[60] = opts.warpScale ?? 1.0; f32[61] = opts.weftScale ?? 1.0; f32[62] = opts.windLift ?? 0.35; f32[63] = floorY;
-    this.device.queue.writeBuffer(this.simUniformBuf, 0, simBuf);
+    const sim = packUniforms(SIM_PARAMS, {
+      num_verts: this.numVerts, num_faces: this.numFaces, num_hinges: this.numHinges, num_edges: this.numEdges,
+      dt, gravity: opts.gravity ?? 9.81, damping: opts.damping ?? 0.3, mu,
+      bulk, stretch_slope: slope, contact_r: opts.contactRadius ?? 0.012, contact_k: opts.contactStiffness ?? 1.8e4,
+      friction: opts.friction ?? 0.35, friction_eps: 0.01, query_radius: queryRadius, curv_thresh: 0.0,
+      pull_target: [pt[0], pt[1], pt[2], opts.pullStiffness ?? 0.0],
+      pull_vertex: opts.pullVertex ?? 0, max_vt_pairs: MAX_VT_PAIRS, rest_excl_r2: this.restExclR2, hash_table_mask: HASH_TABLE_SIZE - 1,
+      sphere_pos: [sp[0], sp[1], sp[2], sp[3]],
+      sphere_vel: [sv[0], sv[1], sv[2], sv[3]],
+      box_pos: [bp[0], bp[1], bp[2], bp[3]],
+      box_half: [bh[0], bh[1], bh[2], opts.pinchRadius ?? 0.085],
+      box_rot0: [r0[0], r0[1], r0[2], bv[0]],
+      box_rot1: [r1[0], r1[1], r1[2], bv[1]],
+      box_rot2: [r2[0], r2[1], r2[2], bv[2]],
+      ee_params: [MAX_EE_PAIRS, this.eeEnabled(opts) ? 1 : 0, this.activeCapsules, usePinTargets ? 1 : 0],
+      wind_vec: [wind[0], wind[1], wind[2], opts.windDrag ?? 0.0],
+      aniso_params: [opts.warpScale ?? 1.0, opts.weftScale ?? 1.0, opts.windLift ?? 0.35, floorY],
+    });
+    const dat = packUniforms(DAT_PARAMS, {
+      num_verts: this.numVerts, num_faces: this.numFaces, dt, gamma: 0.85,
+      safe_radius: queryRadius * 0.45, sphere_r: sp[3], floor_y: floorY, num_capsules: this.activeCapsules,
+      sphere_pos: [sp[0], sp[1], sp[2], 0],
+      box_pos: [bp[0], bp[1], bp[2], bp[3]],
+      box_half: [bh[0], bh[1], bh[2], 0],
+      box_rot0: [r0[0], r0[1], r0[2], 0],
+      box_rot1: [r1[0], r1[1], r1[2], 0],
+      box_rot2: [r2[0], r2[1], r2[2], 0],
+    });
+    return { sim, dat };
+  }
 
-    const datBuf = new ArrayBuffer(128);
-    const du32 = new Uint32Array(datBuf), df32 = new Float32Array(datBuf);
-    du32[0] = this.numVerts; du32[1] = this.numFaces; df32[2] = dt; df32[3] = 0.85;
-    df32[4] = queryRadius * 0.45; df32[5] = sp[3]; df32[6] = floorY; du32[7] = this.activeCapsules;
-    df32[8] = sp[0]; df32[9] = sp[1]; df32[10] = sp[2]; df32[11] = 0;
-    df32[12] = bp[0]; df32[13] = bp[1]; df32[14] = bp[2]; df32[15] = bp[3];
-    df32[16] = bh[0]; df32[17] = bh[1]; df32[18] = bh[2]; df32[19] = 0;
-    df32[20] = r0[0]; df32[21] = r0[1]; df32[22] = r0[2]; df32[23] = 0;
-    df32[24] = r1[0]; df32[25] = r1[1]; df32[26] = r1[2]; df32[27] = 0;
-    df32[28] = r2[0]; df32[29] = r2[1]; df32[30] = r2[2]; df32[31] = 0;
-    this.device.queue.writeBuffer(this.datUniformBuf, 0, datBuf);
+  encodeStep(encoder: GPUCommandEncoder, opts: TinyNedoStepOptions = {}) {
+    if (opts.capsules) this.setCapsules(opts.capsules);
+    const substeps = opts.substeps ?? 2;
+    const iterations = opts.iterations ?? 8;
+    const enableEE = this.eeEnabled(opts);
+    const { sim, dat } = this.packStepUniforms(opts);
+    this.device.queue.writeBuffer(this.simUniformBuf, 0, sim);
+    this.device.queue.writeBuffer(this.datUniformBuf, 0, dat);
 
     const wgV = Math.ceil(this.numVerts / 64);
     const wgC = Math.ceil(this.numClusters / 64);
