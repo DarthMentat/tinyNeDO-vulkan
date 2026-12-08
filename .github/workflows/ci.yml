@@ -12,13 +12,13 @@ jobs:
       VULKAN_SDK_VERSION: 1.4.350.0
       VULKAN_SDK: C:\VulkanSDK\1.4.350.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           submodules: recursive
 
       - name: Cache Vulkan SDK
         id: cache-vulkan-sdk
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ env.VULKAN_SDK }}
           key: windows-vulkan-sdk-${{ env.VULKAN_SDK_VERSION }}
@@ -53,7 +53,7 @@ jobs:
   native-vulkan-linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           submodules: recursive
 
@@ -67,10 +67,21 @@ jobs:
         working-directory: native/vulkan
         run: make -j$(nproc) all
 
+  native-metal-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build native Metal benchmark and validate MSL shader
+        working-directory: native/metal
+        run: |
+          make all
+          xcrun -sdk macosx metal -c shaders/tiny_nedo_v2.metal -o "${RUNNER_TEMP}/tiny_nedo_v2.air"
+
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Check JS ESM syntax
         run: |

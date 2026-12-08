@@ -176,7 +176,7 @@ update difference from Scalar FP16: `5.458e-06` on the benchmark parity input).
 *Parity*: CoopMat vs Repo GLSL max abs diff = `1.317e-06` (FP16 tolerance).
 
 ## Interactive Controls
-- **HUD Panel**: Full v3 parity controls (12 scenes, Fabric presets, Iterations, Wind, Gravity, Tear/Plasticity, RL Fold, VSync toggle, live GPU MHz readout, and backend benchmark)
+- **HUD Panel**: Full v3 parity controls (12 scenes + 128×128 stress test, Fabric presets, Iterations, Wind, Gravity, Tear/Plasticity, RL Fold, VSync toggle, live GPU MHz readout, and backend benchmark)
 - **Left-Drag / Scroll**: Orbit / Zoom · **`Shift` + Left-Drag**: Soft Pinch-Pull cloth
 - **`B`**: Cycle **Auto** / **Repo GLSL** / **Scalar FP16** / **CoopMat** / **CoopMat2**, skipping unavailable paths. The HUD badge and window title show the active backend.
 - **`Space` / `R` / `Esc`**: Pause / Reset / Quit
