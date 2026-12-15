@@ -277,7 +277,20 @@ static bool testStretchedBroadphase(const char* weights, const char* spv) {
     auto p = makeStepParams(sc, TINYNEDO_VK_MODE_SCALAR_F16);
     p.substeps = p.iterations = 1;
     bool ok = true;
-    for (bool longFirst : {true, false}) {
+    for (int trial = 0; trial < 3; ++trial) {
+        bool longFirst = trial != 1;
+        if (trial == 2) {
+            // Rotate the stretch onto Y and pad with disabled faces to exercise half-pitch
+            // buckets. The vertices at the tip are two cells from the triangle centre.
+            for (uint32_t i = 0; i < sc.N; ++i) {
+                std::swap(sc.restPos[4 * i], sc.restPos[4 * i + 1]);
+                std::swap(sc.positions[4 * i], sc.positions[4 * i + 1]);
+            }
+            sc.F = 32769;
+            sc.faces.resize(4 * sc.F, 1u);
+            sc.faceDmInv.resize(4 * sc.F);
+            sc.faceArea.resize(sc.F);
+        }
         sc.edges = longFirst ? std::vector<uint32_t>{0, 1, 3, 4} : std::vector<uint32_t>{3, 4, 0, 1};
         auto desc = sc.toMeshDesc();
         auto* solver = tinynedo_vulkan_create(&desc, weights, spv);
@@ -286,10 +299,10 @@ static bool testStretchedBroadphase(const char* weights, const char* spv) {
         TinyNedoVulkanBroadphaseStats stats{};
         tinynedo_vulkan_read_broadphase_stats(solver, &stats);
         tinynedo_vulkan_destroy(solver);
-        bool pass = stats.vt.max_total == 2 && stats.ee.max_total == 1 &&
+        bool pass = stats.vt.max_total == 2 && stats.ee.max_total == 1 && stats.vt.max_half_extent == 0.5f &&
             stats.vt.over_limit == stats.vt.broadphases && stats.ee.over_limit == stats.ee.broadphases;
-        std::printf("[%s] Stretched broadphase (%s edge first): VT %u, EE %u\n",
-            pass ? "PASS" : "FAIL", longFirst ? "long" : "short", stats.vt.max_total, stats.ee.max_total);
+        std::printf("[%s] Stretched broadphase (%s edge first, F=%u): VT %u, EE %u\n",
+            pass ? "PASS" : "FAIL", longFirst ? "long" : "short", sc.F, stats.vt.max_total, stats.ee.max_total);
         ok &= pass;
     }
     return ok;
