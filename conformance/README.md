@@ -271,6 +271,14 @@ and three AMD models do not show that every x86 CPU gives the same bits. GitHub 
 several CPU models, so strict checking only applies on a recorded one (7763 and 9V74 so far).
 A run on another model passes with a warning, and recording its report adds that model.
 
+The EPYC 9V74 WebGPU hashes were refreshed after the self-contact safeguards in
+[wrong-nebula/tinyNeDO#19](https://github.com/wrong-nebula/tinyNeDO/pull/19).
+[Main run 49319956395](https://github.com/wrong-nebula/tinyNeDO/actions/runs/49319956395)
+and [PR run 49476887696](https://github.com/wrong-nebula/tinyNeDO/actions/runs/49476887696)
+used the exact recorded CPU, driver and toolchain and produced byte-identical result files
+for all 36 variant/scene combinations, including the portable subgroup reduction.
+Only the 24 WebGPU hashes changed; Vulkan and other platforms' hashes were retained.
+
 After an intended solver change, the goldens and fingerprints need re-recording:
 
 ```bash
