@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
@@ -34,6 +35,10 @@ layout(set = 0, binding = 7, std430) writeonly buffer VBuf       { float16_t v_b
 
 shared float16_t tg_s1[1536];
 shared float tg_rms;
+
+vec4 weights4(uint idx) {
+    return vec4(tg_s1[idx], tg_s1[idx + 1u], tg_s1[idx + 2u], tg_s1[idx + 3u]);
+}
 
 float safe_tanh(float x) { return tanh(clamp(x, -15.0, 15.0)); }
 float soft_clip(float x) { return 10.0 * safe_tanh(x * 0.1); }
@@ -83,19 +88,21 @@ void main() {
     f[6] = soft_clip(lu.x * inv_scale.x); f[7] = soft_clip(lu.y * inv_scale.y); f[8] = soft_clip(lu.z * inv_scale.z);
 
     float h1[32];
-    for (uint o = 0u; o < W; ++o) {
-        float acc = float(tg_s1[OFF_B1 + o]);
-        for (uint k = 0u; k < 9u; ++k) acc = fma(f[k], float(tg_s1[OFF_W1 + k * W + o]), acc);
-        h1[o] = silu(acc);
+    for (uint o = 0u; o < W; o += 4u) {
+        vec4 acc = weights4(OFF_B1 + o);
+        [[unroll]] for (uint k = 0u; k < 9u; ++k) acc = fma(vec4(f[k]), weights4(OFF_W1 + k * W + o), acc);
+        for (uint j = 0u; j < 4u; ++j) h1[o + j] = silu(acc[j]);
     }
 
     float h0[32];
     float mean = 0.0;
-    for (uint o = 0u; o < W; ++o) {
-        float acc = float(tg_s1[OFF_B2 + o]);
-        for (uint k = 0u; k < W; ++k) acc = fma(h1[k], float(tg_s1[OFF_W2 + k * W + o]), acc);
-        h0[o] = acc;
-        mean += acc;
+    for (uint o = 0u; o < W; o += 4u) {
+        vec4 acc = weights4(OFF_B2 + o);
+        [[unroll]] for (uint k = 0u; k < W; ++k) acc = fma(vec4(h1[k]), weights4(OFF_W2 + k * W + o), acc);
+        for (uint j = 0u; j < 4u; ++j) {
+            h0[o + j] = acc[j];
+            mean += acc[j];
+        }
     }
     mean *= (1.0 / 32.0);
     float var_sum = 0.0;

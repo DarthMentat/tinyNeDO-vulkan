@@ -5,8 +5,8 @@ Full native Vulkan 1.3 + Dear ImGui port of **Tiny-NeDO v3** (12 interactive sce
 - **`TINYNEDO_VK_MODE_AUTO` (`-1`, demo default)**: On solver creation, checks update/log-scale parity against Scalar FP16, warms up Scalar FP16 and supported matrix paths, then compares median GPU forward-pass times in rotating order. Selects the fastest correct candidate for that mesh, including Scalar FP16 if matrices are slower.
 - **CoopMat (`TINYNEDO_VK_MODE_COOPMAT`, `2`)**: `VK_KHR_cooperative_matrix`, using `8×16×16` FP16→FP32 tiles with 16-lane subgroups or `16×16×16` tiles with 32-lane subgroups. The original 16-lane shaders are preserved. `TINYNEDO_VK_MODE_COOPMAT_XMX` remains a source-compatibility alias.
 - **CoopMat2 (`TINYNEDO_VK_MODE_COOPMAT2`, `3`)**: `VK_NV_cooperative_matrix2` flexible dimensions with 32-lane subgroups and wider `16×32×16` / `16×32×32` tiles. Requires the extension, feature bit, supported dimensions/types/scope, and compiled shaders; an extension name alone does not enable it.
-- **`TINYNEDO_VK_MODE_SCALAR_F16` (`1`)**: Native `float16_t` shared memory + `subgroupAdd`/`subgroupMax` reductions (no CoopMat).
-- **`TINYNEDO_VK_MODE_REPO_GLSL450` (`0`)**: Direct port of the upstream GLSL 450 path (`unpackHalf2x16()` + barrier shared-memory pooling).
+- **`TINYNEDO_VK_MODE_SCALAR_F16` (`1`)**: Native FP16 weights + `subgroupAdd`/`subgroupMax` reductions (no CoopMat).
+- **`TINYNEDO_VK_MODE_REPO_GLSL450` (`0`)**: Packed FP16 weights with `unpackHalf2x16()` and barrier-based shared-memory pooling.
 
 ## Windows: Clone, Build & Run
 
@@ -223,6 +223,12 @@ the original fused work to avoid extra dispatch overhead. Both ordinary and
 profiled steps share this scheduling. The reduction/FMA orders and FP16/FP32
 precision are preserved; Auto still selects among the supported MLP backends.
 
+Both non-matrix paths process four independent output channels at a time,
+without changing the order of each FP32 dot product. The 32-lane matrix
+update uses two lanes per vertex to gather all 16 CSR rows concurrently.
+These updates read weights directly instead of staging 12,872 bytes per
+workgroup. Rebuild shaders and binaries together when updating.
+
 ### Asynchronous submission and CUDA-inspired experiments
 
 `tinynedo_vulkan_step_async` submits the same cached, complete solver step and
@@ -244,7 +250,8 @@ Two experiments are available before solver creation, but are **not defaults**:
 | `TINYNEDO_VK_DAT_INIT` | `separate` (default), `fused` | Initialize truncation fractions in predictor/neural-finish producers instead of separate dispatches. Full VT/EE truncation and acceptance remain intact. |
 | `TINYNEDO_VK_UPDATE_VERTS` | `32` (default), `64` | Cooperative-matrix update vertices per workgroup, including SIMD16, SIMD32 and optional CoopMat2 variants. |
 
-The 64-vertex variant uses 128 threads and about 36.6 KiB shared memory; unsupported
+The 64-vertex variant uses 128 threads and 24 KiB of shared memory on SIMD32
+or about 36.6 KiB on SIMD16 (12 and 24.6 KiB respectively for 32 vertices); unsupported
 workgroup limits fail explicitly. Auto still selects the MLP backend, not these
 experimental settings. Neither experiment changes precision or removes physics.
 
@@ -253,9 +260,9 @@ CPU animation, using fixed colliders and pins. Each sample resets the complete
 simulation, advances `--warmup` frames, then averages `--frames` complete steps.
 The reported result is the median across those sample averages; JSON also
 contains the individual GPU sample averages. `--snapshot` writes final
-`N * vec4` FP32 positions for each sample. Floating-point atomic accumulation
-and broadphase ordering make full contact trajectories nondeterministic even
-on the untouched baseline; these snapshots are not promised byte-identical.
+`N * vec4` FP32 positions for each sample. Fixed-point integer scatter makes
+gradient sums independent of contact ordering. Compare bytes on the same
+device, driver and backend, not across different precision or reduction paths.
 
 ```powershell
 .\build.ps1 all -Jobs 2
@@ -315,20 +322,30 @@ workloads. Both experiments therefore remain opt-in for discrete-GPU testing.
 SIMD32/CoopMat2 shaders compile and pass SPIR-V validation, but their performance
 was not measured on this SIMD16 Intel host.
 
-### NVIDIA GeForce RTX 4090 (driver 580.159.03)
+### RTX 4090 and integrated Radeon, fixed-point scatter
 
-Full 16-iteration steps, median milliseconds; performance is workload-dependent:
+`bench_vulkan` full-step GPU times in ms, before and after tiled updates.
+The baseline includes the upstream self-contact changes and the removal of
+the obsolete float-atomic requirement on Radeon. The synthetic grid uses
+two levels, two substeps and eight iterations per substep; these are medians
+of 15 rotating-order samples after three warmups, not rendered frame times.
 
-| Grid | Scalar FP16 | CoopMat | CoopMat2 | Auto |
-| --- | ---: | ---: | ---: | --- |
-| 33×33 | 1.727 | 1.340 | **1.325** | CoopMat2 |
-| 128×128 | 2.874 | 2.126 | **2.107** | CoopMat2 |
-| 256×256 | 6.462 | **5.981** | 6.029 | CoopMat |
+| GPU / grid | Repo GLSL | Scalar FP16 | CoopMat | CoopMat2 |
+| --- | ---: | ---: | ---: | ---: |
+| RTX 4090 / 64×64 | 2.16 → 1.70 | 1.96 → 1.72 | 1.52 → 1.36 | 1.51 → 1.35 |
+| RTX 4090 / 128×128 | 3.48 → 3.02 | 3.35 → 3.02 | 2.54 → 2.38 | 2.52 → 2.38 |
+| RTX 4090 / 256×256 | 10.40 → 9.16 | 10.08 → 9.26 | 8.42 → 7.31 | 8.35 → 7.28 |
+| Ryzen 9 7950X iGPU / 64×64 | 48.53 → 10.82 | 37.05 → 11.44 | — | — |
+| Ryzen 9 7950X iGPU / 128×128 | 198.61 → 48.28 | 142.37 → 51.81 | — | — |
+| Ryzen 9 7950X iGPU / 256×256 | 877.59 → 278.89 | 646.95 → 298.42 | — | — |
 
-CoopMat2 is only slightly faster on smaller meshes; CoopMat wins at 65,536
-vertices. Auto measures the local GPU rather than hard-coding either extension
-as universally faster. Both paths passed update/log-scale parity (maximum
-update difference from Scalar FP16: `5.458e-06` on the benchmark parity input).
+NVIDIA 580.159.03 used staged device-local storage; RADV RAPHAEL_MENDOCINO
+(Mesa 25.2.8) used mapped UMA. At 256×256, `--profile` showed the CoopMat2
+update falling from 1.91 to 0.84 ms and the Radeon scalar update from 428.55
+to 82.91 ms. Broadphase alone took 3.63 and 140.35 ms respectively. All six
+conformance scenes matched the corresponding pre-optimization result bytes
+on each tested backend. Auto still measures the local GPU; the fastest
+matrix tile is not universal.
 
 ### Intel Lunar Lake Xe2 (original 16-lane CoopMat measurements)
 
