@@ -256,7 +256,7 @@ static bool testStorageTransfers(const TinyNedoVulkanMeshDesc& desc, const char*
 
 static bool testBroadphaseStorage(const char* weights, const char* spv) {
     // Disjoint, pinned triangles within query range force both pair buffers to overflow.
-    constexpr uint32_t f = 384, n = f * 3;
+    constexpr uint32_t f = 385, n = f * 3;  // Partial final VT prefetch.
     std::vector<float> positions(n * 4, 0.0f), rest(n * 4, 0.0f), pinned(n, 1.0f);
     std::vector<float> dm(f * 4, 0.0f), area(f, 5e-9f);
     std::vector<uint32_t> faces(f * 4, 0u), edges(f * 2), row(n + 1), neighbors(n), clusters(n, 0u);
@@ -276,7 +276,8 @@ static bool testBroadphaseStorage(const char* weights, const char* spv) {
     }
     row[n] = n;
     rest = positions;
-    for (uint32_t i = 0; i < n; ++i) rest[i * 4 + 3] = float(i / 3);
+    // Only the first two triangles share a rest group: exclude six VT pairs and one EE pair.
+    for (uint32_t i = 0; i < n; ++i) rest[i * 4 + 3] = i < 6 ? 0.0f : float(i / 3);
     uint32_t coarseRow[2] = {0, 1}, coarseNeighbor = 0;
     float clusterInv = 1.0f / float(n);
     TinyNedoVulkanMeshDesc desc{};
@@ -308,7 +309,7 @@ static bool testBroadphaseStorage(const char* weights, const char* spv) {
     tinynedo_vulkan_step_async(solver, &p);
     TinyNedoVulkanBroadphaseStats vt{};
     tinynedo_vulkan_read_broadphase_stats(solver, &vt);
-    ok &= vt.vt.max_total == n * (f - 1) && vt.vt.overflows > 0 && vt.vt.broadphases > 0 &&
+    ok &= vt.vt.max_total == n * (f - 1) - 6 && vt.vt.overflows > 0 && vt.vt.broadphases > 0 &&
         vt.ee.capacity == 0 && vt.vt.over_limit == 0;
     ok &= tinynedo_vulkan_grow_broadphase(solver) == 1;
     TinyNedoVulkanBroadphaseStats vtGrown{};
@@ -321,7 +322,7 @@ static bool testBroadphaseStorage(const char* weights, const char* spv) {
     tinynedo_vulkan_step_async(solver, &p);
     TinyNedoVulkanBroadphaseStats ee{};
     tinynedo_vulkan_read_broadphase_stats(solver, &ee);
-    ok &= ee.ee.max_total == f * (f - 1) / 2 && ee.ee.overflows > 0 &&
+    ok &= ee.ee.max_total == f * (f - 1) / 2 - 1 && ee.ee.overflows > 0 &&
         ee.ee.broadphases > 0 && ee.ee.over_limit == 0 &&
         std::fabs(ee.ee.half_extent_limit - 0.0002f) < 1e-7f;
     ok &= ee.vt.overflows == vt.vt.overflows;
