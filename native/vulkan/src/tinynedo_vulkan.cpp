@@ -921,6 +921,11 @@ static void initSolverResources(
 );
 static void selectPreferredMode(TinyNedoVulkanSolver* s, const float* pinned);
 
+static constexpr uint32_t updateSharedBytes(uint32_t vertices, uint32_t subgroupSize) {
+    // Each row has 64 FP16 inputs and 64 FP32 outputs. Only SIMD16 stages weights.
+    return vertices * 64u * (2u + 4u) + (subgroupSize == 16 ? 6436u * 2u : 0u);
+}
+
 static int queryMatrixFeatures(VkInstance inst, VkPhysicalDevice phys, uint32_t& subgroupSize, uint32_t preferredSubgroup = 0) {
     subgroupSize = 0;
     uint32_t extCount = 0;
@@ -950,10 +955,10 @@ static int queryMatrixFeatures(VkInstance inst, VkPhysicalDevice phys, uint32_t&
     p2.pNext = &p13;
     p13.pNext = hasNV ? &pnv : nullptr;
     vkGetPhysicalDeviceProperties2(phys, &p2);
-    if (p2.properties.limits.maxComputeSharedMemorySize < 25160) return 0;
     if ((p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) == 0) return 0;
-    bool subgroup16 = p13.minSubgroupSize <= 16 && p13.maxSubgroupSize >= 16;
-    bool subgroup32 = p13.minSubgroupSize <= 32 && p13.maxSubgroupSize >= 32;
+    uint32_t sharedBytes = p2.properties.limits.maxComputeSharedMemorySize;
+    bool subgroup16 = p13.minSubgroupSize <= 16 && p13.maxSubgroupSize >= 16 && sharedBytes >= updateSharedBytes(32, 16);
+    bool subgroup32 = p13.minSubgroupSize <= 32 && p13.maxSubgroupSize >= 32 && sharedBytes >= updateSharedBytes(32, 32);
     subgroupSize = preferredSubgroup == 32 && subgroup32 ? 32u : (subgroup16 ? 16u : (subgroup32 ? 32u : 0u));
     if (subgroupSize == 0) return 0;
 
@@ -1414,7 +1419,7 @@ static void initSolverResources(
         p2.pNext = &p13;
         vkGetPhysicalDeviceProperties2(s->phys, &p2);
         uint32_t minSubgroup = s->hasCoopMat ? s->coopSubgroupSize : 32u;
-        if (p2.properties.limits.maxComputeSharedMemorySize < 37448u ||
+        if (p2.properties.limits.maxComputeSharedMemorySize < updateSharedBytes(64, minSubgroup) ||
             p2.properties.limits.maxComputeWorkGroupInvocations < 128u ||
             p2.properties.limits.maxComputeWorkGroupSize[0] < 128u ||
             p13.maxComputeWorkgroupSubgroups < 128u / minSubgroup) {
