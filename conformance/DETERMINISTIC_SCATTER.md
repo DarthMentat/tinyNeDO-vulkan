@@ -77,11 +77,12 @@ full; [`native/vulkan/shaders/broadphase_contact.comp`](../native/vulkan/shaders
 is its port. Per pair type (faces for VT, edges for EE), each broadphase:
 
 1. computes every element's box and the largest half-extent `H` (a GPU reduction);
-2. sizes the cells `max(1.01 * (query radius + H), 1e-4)` using the full `H` on both
-   WebGPU and Vulkan;
+2. sets the search reach to `max(1.01 * (query radius + H), 1e-4)` using the full `H`.
+   Vulkan uses the full maximum on each axis separately for VT. Cell pitch equals reach
+   except for Vulkan VT above 32,768 faces, where Y pitch is half the Y reach;
 3. counts the elements per bucket, scans the counts into bucket starts, and scatters each
    element's box record into its bucket's contiguous segment (a counting sort);
-4. for each query element, visits every cell its own box, widened by one cell, touches (at
+4. for each query element, visits every cell its own box, widened by the full reach, touches (at
    most 5 per axis), and checks **every** element there: there is no cap. An element is
    taken only from its own cell (its record keeps the cell coordinates modulo 1024), so a
    bucket shared by two visited cells does not report its elements twice.

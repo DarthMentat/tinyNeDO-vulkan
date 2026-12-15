@@ -7,12 +7,12 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 //   BP_CLEAR    the bucket counts and the largest half-extent H (the VT clear also zeroes both
 //               pair counts)
 //   BP_EXTENT   each element's box (candidate positions) into *_elems, and H
-//   BP_COUNT    the element's cell (its box centre over the cell size 1.01 * (query radius + H)),
+//   BP_COUNT    the element's cell (its box centre over the cell pitch),
 //               the bucket's element count and the element's rank in it
 //   BP_SCAN, BP_SCAN_ADD   the counts into the buckets' starts
 //   BP_SCATTER  the element's box record to *_cells[start + rank], then reuse the VT box
 //               scratch for each face's rest centroid and group
-//   BP_QUERY_*  every cell the query's box, widened by one cell, touches (at most 5 per axis),
+//   BP_QUERY_*  every cell the query's box, widened by the full reach, touches (at most 5 per axis),
 //               every element there (no cap), each taken only from its own cell (cell_key), so
 //               no pair is listed twice; pairs appended in batches of PAIR_BATCH
 // then BP_CHECK records the statistics and, when a pair buffer overflowed, the dispatch sizes of
@@ -111,12 +111,13 @@ const uint S_OVERFLOWS = 5u;
 const uint S_BROADPHASES = 6u;
 const uint S_MAX_H = 7u;
 const uint S_OVER_LIMIT = 8u;
+const uint S_VT_H = 9u;        // three per-axis maxima in the VT table's 16 state words
 const uint BP_NONE = 0xffffffffu;
 const uint PAIR_BATCH = 8u;
 const uint VT_PREFETCH = 3u;
 const uint SCAN_BLOCK = 1024u; // 16 entries per thread
 
-shared uint wg_h;
+shared uint wg_h[3];
 shared uint wsum[64];
 
 // ---- Fixed-point gradient scatter: the same formula as grad_fix_add in physics_grad.wgsl,
@@ -176,13 +177,25 @@ void scan_store(uint i, uint v) {
 
 uint bp_state(uint k) { return 2u * (sim.hash_table_mask + 1u) + k; }
 
-float bp_cell_size(uint t) {
-    // The centre of a stretched element can be its full half-extent away from a contact.
-    float h = uintBitsToFloat(tbl_load(t, bp_state(S_H)));
+vec3 vt_reach() {
+    // Stretch along one axis need not enlarge the other two. Keep each axis's full bound.
+    uint i = bp_state(S_VT_H);
+    vec3 h = uintBitsToFloat(uvec3(vt_table[i], vt_table[i + 1u], vt_table[i + 2u]));
+    return max((sim.query_radius + h) * 1.01, vec3(1.0e-4));
+}
+
+vec3 vt_pitch(vec3 reach) {
+    // On large sheets, split across rows (Y) to thin buckets while keeping adjacent
+    // X queries coherent. The same reach spans five Y cells instead of three.
+    return sim.num_faces > 32768u ? reach * vec3(1.0, 0.5, 1.0) : reach;
+}
+
+float ee_cell_size() {
+    float h = uintBitsToFloat(ee_table[bp_state(S_H)]);
     return max((sim.query_radius + h) * 1.01, 1.0e-4);
 }
 
-ivec3 bp_cell(vec3 x, float s) {
+ivec3 bp_cell(vec3 x, vec3 s) {
     return ivec3(clamp(floor(x / s), vec3(-2147483520.0), vec3(2147483520.0)));
 }
 
@@ -225,6 +238,7 @@ void op_clear(uint gid) {
         tbl_store(t, bp_state(S_RAN), 1u);
         // VT always runs; the concurrent EE clear must not write the same counter.
         if (t == 0u) {
+            for (uint k = 0u; k < 3u; ++k) vt_table[bp_state(S_VT_H + k)] = 0u;
             pair_counts[0] = 0u;
             pair_counts[1] = 0u;
         }
@@ -233,7 +247,7 @@ void op_clear(uint gid) {
 
 void op_extent(uint gid, uint li) {
     uint t = pc.a;
-    if (li == 0u) wg_h = 0u;
+    if (li < 3u) wg_h[li] = 0u;
     memoryBarrierShared();
     barrier();
     if (t == 0u) {
@@ -250,7 +264,10 @@ void op_extent(uint gid, uint li) {
                 vec3 hi = max(a, max(b, c));
                 vt_elems[2u * gid] = uvec4(floatBitsToUint(lo), gid);
                 vt_elems[2u * gid + 1u] = uvec4(floatBitsToUint(hi), 0u);
-                atomicMax(wg_h, bp_half_extent(lo, hi));
+                uvec3 h = floatBitsToUint(abs(0.5 * (hi - lo)));
+                atomicMax(wg_h[0], h.x);
+                atomicMax(wg_h[1], h.y);
+                atomicMax(wg_h[2], h.z);
             }
         }
     } else {
@@ -262,12 +279,13 @@ void op_extent(uint gid, uint li) {
             vec3 hi = max(p, q);
             ee_elems[2u * gid] = uvec4(floatBitsToUint(lo), gid);
             ee_elems[2u * gid + 1u] = uvec4(floatBitsToUint(hi), 0u);
-            atomicMax(wg_h, bp_half_extent(lo, hi));
+            atomicMax(wg_h[0], bp_half_extent(lo, hi));
         }
     }
     memoryBarrierShared();
     barrier();
-    if (li == 0u) tbl_max(t, bp_state(S_H), wg_h);
+    if (t == 0u && li < 3u) atomicMax(vt_table[bp_state(S_VT_H + li)], wg_h[li]);
+    if (li == 0u) tbl_max(t, bp_state(S_H), max(wg_h[0], max(wg_h[1], wg_h[2])));
 }
 
 void op_count(uint e) {
@@ -280,7 +298,8 @@ void op_count(uint e) {
     }
     uvec4 r1 = elems_load(t, 2u * e + 1u);
     vec3 centre = 0.5 * (uintBitsToFloat(r0.xyz) + uintBitsToFloat(r1.xyz));
-    ivec3 cell = bp_cell(centre, bp_cell_size(t));
+    vec3 pitch = t == 0u ? vt_pitch(vt_reach()) : vec3(ee_cell_size());
+    ivec3 cell = bp_cell(centre, pitch);
     uint b = cell_bucket(cell);
     uint T = sim.hash_table_mask + 1u;
     rank_store(t, e, uvec2(tbl_add(t, T + b, 1u), b));
@@ -374,11 +393,12 @@ void flush_ee(uint e0, uint batch[PAIR_BATCH], uint nb) {
 uint visit_vt(uint v_id, bool rebuild, uint off) {
     vec3 p = candidate[v_id].xyz;
     vec4 rv = rest_pos[v_id];
-    float s = bp_cell_size(0u);
+    vec3 reach = vt_reach();
+    vec3 pitch = vt_pitch(reach);
     float r2 = sim.query_radius * sim.query_radius;
     uint T = sim.hash_table_mask + 1u;
-    ivec3 c0 = bp_cell(p - vec3(s), s);
-    ivec3 nc = bp_window(c0, bp_cell(p + vec3(s), s));
+    ivec3 c0 = bp_cell(p - reach, pitch);
+    ivec3 nc = bp_window(c0, bp_cell(p + reach, pitch));
     uint batch[PAIR_BATCH];
     uint nb = 0u;
     uint n = 0u;
@@ -439,12 +459,12 @@ uint visit_ee(uint e0, bool rebuild, uint off) {
     vec3 hi0 = max(p0, q0);
     vec4 ra0 = rest_pos[ea.x];
     vec3 rmid0 = 0.5 * (ra0.xyz + rest_pos[ea.y].xyz);
-    float s = bp_cell_size(1u);
+    vec3 s = vec3(ee_cell_size());
     float r2 = sim.query_radius * sim.query_radius;
     uint max_ee = sim.ee_params.x;
     uint T = sim.hash_table_mask + 1u;
-    ivec3 c0 = bp_cell(lo0 - vec3(s), s);
-    ivec3 nc = bp_window(c0, bp_cell(hi0 + vec3(s), s));
+    ivec3 c0 = bp_cell(lo0 - s, s);
+    ivec3 nc = bp_window(c0, bp_cell(hi0 + s, s));
     uint batch[PAIR_BATCH];
     uint nb = 0u;
     uint n = 0u;
