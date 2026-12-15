@@ -3,7 +3,7 @@
 //
 // Uses hardware subgroup reductions (`subgroupMax` / `subgroupAdd`) in BOTH
 // `nedo_reduce` (2 barriers instead of 12) and `nedo_update` (zero pool-tile
-// shared-memory waves -> 13.4 KB total SRAM!), while keeping ALL activations,
+// shared-memory waves), while keeping ALL activations,
 // LayerNorms, and dot accumulators in full `f32`.
 // ============================================================================
 enable f16;
@@ -24,18 +24,16 @@ const OFF_W2: u32     = 416u;
 const OFF_B2: u32     = 1440u;
 const OFF_GAMMA1: u32 = 1472u;
 const OFF_BETA1: u32  = 1504u;
-const S3_BASE: u32    = 1536u;
-const S3_COUNT: u32   = 6436u;
-const OFF_PROJ_W: u32 = 0u;
-const OFF_PROJ_B: u32 = 1024u;
-const OFF_W3: u32     = 1056u;
-const OFF_B3: u32     = 3104u;
-const OFF_W4: u32     = 3168u;
-const OFF_B4: u32     = 5216u;
-const OFF_D1_W: u32   = 5248u;
-const OFF_D1_B: u32   = 6272u;
-const OFF_D2_W: u32   = 6304u;
-const OFF_D2_B: u32   = 6432u;
+const OFF_PROJ_W: u32 = 1536u;
+const OFF_PROJ_B: u32 = 2560u;
+const OFF_W3: u32     = 2592u;
+const OFF_B3: u32     = 4640u;
+const OFF_W4: u32     = 4704u;
+const OFF_B4: u32     = 6752u;
+const OFF_D1_W: u32   = 6784u;
+const OFF_D1_B: u32   = 7808u;
+const OFF_D2_W: u32   = 7840u;
+const OFF_D2_B: u32   = 7968u;
 const OFF_S1_W: u32   = 7972u;
 const OFF_S1_B: u32   = 8996u;
 const OFF_S2_W: u32   = 9028u;
@@ -339,22 +337,14 @@ fn nedo_prolong(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// STAGE 3: nedo_update — 12.8 KB f16 SRAM + subgroupAdd global pool (0 pool barriers!)
-var<workgroup> wg_s3_w: array<f16, 6436>;
+// STAGE 3: nedo_update — direct f16 weight reads + subgroupAdd global pool
 
 @compute @workgroup_size(64)
 fn nedo_update(
     @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(subgroup_invocation_id) sg_lane: u32,
 ) {
     let i = gid.x;
-    let tid = lid.x;
-
-    for (var idx: u32 = tid; idx < S3_COUNT; idx += WG_SIZE) {
-        wg_s3_w[idx] = weights[S3_BASE + idx];
-    }
-    workgroupBarrier();
 
     let is_active = i < u_nedo.num_verts;
     var h_ln: array<f32, 32>;
@@ -377,8 +367,8 @@ fn nedo_update(
         var r: array<f32, 32>;
         var r_mean = 0.0;
         for (var o: u32 = 0u; o < W; o++) {
-            var acc = h0_buf[base + o] + f32(wg_s3_w[OFF_PROJ_B + o]);
-            for (var k: u32 = 0u; k < W; k++) { acc += m[k] * f32(wg_s3_w[OFF_PROJ_W + k * W + o]); }
+            var acc = h0_buf[base + o] + f32(weights[OFF_PROJ_B + o]);
+            for (var k: u32 = 0u; k < W; k++) { acc += m[k] * f32(weights[OFF_PROJ_W + k * W + o]); }
             r[o] = acc;
             r_mean += acc;
         }
@@ -391,16 +381,16 @@ fn nedo_update(
 
         var mid: array<f32, 64>;
         for (var o: u32 = 0u; o < HIDDEN; o++) {
-            var acc = f32(wg_s3_w[OFF_B3 + o]);
-            for (var k: u32 = 0u; k < W; k++) { acc += r_ln[k] * f32(wg_s3_w[OFF_W3 + k * HIDDEN + o]); }
+            var acc = f32(weights[OFF_B3 + o]);
+            for (var k: u32 = 0u; k < W; k++) { acc += r_ln[k] * f32(weights[OFF_W3 + k * HIDDEN + o]); }
             mid[o] = gelu(acc);
         }
 
         var h_out: array<f32, 32>;
         var h_mean = 0.0;
         for (var o: u32 = 0u; o < W; o++) {
-            var acc = r[o] + f32(wg_s3_w[OFF_B4 + o]);
-            for (var k: u32 = 0u; k < HIDDEN; k++) { acc += mid[k] * f32(wg_s3_w[OFF_W4 + k * W + o]); }
+            var acc = r[o] + f32(weights[OFF_B4 + o]);
+            for (var k: u32 = 0u; k < HIDDEN; k++) { acc += mid[k] * f32(weights[OFF_W4 + k * W + o]); }
             h_out[o] = acc;
             h_mean += acc;
         }
@@ -412,21 +402,21 @@ fn nedo_update(
 
         var dh: array<f32, 32>;
         for (var o: u32 = 0u; o < W; o++) {
-            var acc = f32(wg_s3_w[OFF_D1_B + o]);
-            for (var k: u32 = 0u; k < W; k++) { acc += h_ln[k] * f32(wg_s3_w[OFF_D1_W + k * W + o]); }
+            var acc = f32(weights[OFF_D1_B + o]);
+            for (var k: u32 = 0u; k < W; k++) { acc += h_ln[k] * f32(weights[OFF_D1_W + k * W + o]); }
             dh[o] = silu(acc);
         }
         var d3 = vec3<f32>(
-            f32(wg_s3_w[OFF_D2_B]),
-            f32(wg_s3_w[OFF_D2_B + 1u]),
-            f32(wg_s3_w[OFF_D2_B + 2u])
+            f32(weights[OFF_D2_B]),
+            f32(weights[OFF_D2_B + 1u]),
+            f32(weights[OFF_D2_B + 2u])
         );
         for (var k: u32 = 0u; k < W; k++) {
             let v = dh[k];
             let row = OFF_D2_W + k * 4u;
-            d3.x += v * f32(wg_s3_w[row]);
-            d3.y += v * f32(wg_s3_w[row + 1u]);
-            d3.z += v * f32(wg_s3_w[row + 2u]);
+            d3.x += v * f32(weights[row]);
+            d3.y += v * f32(weights[row + 1u]);
+            d3.z += v * f32(weights[row + 2u]);
         }
         dir_buf[i] = vec4<f32>(safe_tanh(d3.x), safe_tanh(d3.y), safe_tanh(d3.z), 1.0);
     }

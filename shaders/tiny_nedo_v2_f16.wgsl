@@ -1,12 +1,7 @@
 // ============================================================================
 // Tiny-NeDO v2 (2-Level V-Cycle) — `shader-f16` + On-Chip Workgroup SRAM Cache
-// Reads 22.5 KB packed `f16` weights (`tiny_nedo_v2_w32.f16.bin`) into fast
-// `var<workgroup>` SRAM for BOTH Stage 1 (3.0 KB) and Stage 3 (12.6 KB),
-// while keeping ALL activations, LayerNorms, and dot accumulators in full `f32`!
-//
-// Workgroup SRAM budget in `nedo_update`:
-//   6,436 f16 weights (12,872 B) + 512 f32 pool tile (2,048 B) = 14,920 B (< 16 KB!)
-// Zero visual/physical quality loss (parity ~1e-6 vs FP32), ~90% fewer VRAM reads!
+// Stage 1 and the coarse layers cache weights in workgroup memory. Stage 3
+// reads f16 weights directly, keeping activations and accumulators in f32.
 // ============================================================================
 enable f16;
 
@@ -25,19 +20,16 @@ const OFF_W2: u32     = 416u;
 const OFF_B2: u32     = 1440u;
 const OFF_GAMMA1: u32 = 1472u;
 const OFF_BETA1: u32  = 1504u;
-// Stage 3 contiguous block: 1536 .. 7971 (6,436 f16 = 12,872 bytes)
-const S3_BASE: u32    = 1536u;
-const S3_COUNT: u32   = 6436u;
-const OFF_PROJ_W: u32 = 0u;      // relative to S3_BASE (1536)
-const OFF_PROJ_B: u32 = 1024u;   // 2560
-const OFF_W3: u32     = 1056u;   // 2592
-const OFF_B3: u32     = 3104u;   // 4640
-const OFF_W4: u32     = 3168u;   // 4704
-const OFF_B4: u32     = 5216u;   // 6752
-const OFF_D1_W: u32   = 5248u;   // 6784
-const OFF_D1_B: u32   = 6272u;   // 7808
-const OFF_D2_W: u32   = 6304u;   // 7840
-const OFF_D2_B: u32   = 6432u;   // 7968
+const OFF_PROJ_W: u32 = 1536u;
+const OFF_PROJ_B: u32 = 2560u;
+const OFF_W3: u32     = 2592u;
+const OFF_B3: u32     = 4640u;
+const OFF_W4: u32     = 4704u;
+const OFF_B4: u32     = 6752u;
+const OFF_D1_W: u32   = 6784u;
+const OFF_D1_B: u32   = 7808u;
+const OFF_D2_W: u32   = 7840u;
+const OFF_D2_B: u32   = 7968u;
 // Global offsets for scale head & coarse V-cycle
 const OFF_S1_W: u32   = 7972u;
 const OFF_S1_B: u32   = 8996u;
@@ -336,8 +328,7 @@ fn nedo_prolong(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// STAGE 3: nedo_update (7 storage buffers, 14,920 B total SRAM < 16 KB guaranteed!)
-var<workgroup> wg_s3_w: array<f16, 6436>;       // 12,872 B: ALL Stage-3 weights on-chip!
+// STAGE 3: nedo_update (7 storage buffers, 2 KiB workgroup memory)
 var<workgroup> wg_pool_tile: array<f32, 512>;   //  2,048 B: 64 threads * 8 channels/wave
 
 @compute @workgroup_size(64)
@@ -347,12 +338,6 @@ fn nedo_update(
 ) {
     let i = gid.x;
     let tid = lid.x;
-
-    // 1. Collaboratively load ALL 6,436 Stage-3 f16 weights into fast workgroup SRAM!
-    for (var idx: u32 = tid; idx < S3_COUNT; idx += WG_SIZE) {
-        wg_s3_w[idx] = weights[S3_BASE + idx];
-    }
-    workgroupBarrier();
 
     let is_active = i < u_nedo.num_verts;
     var h_ln: array<f32, 32>;
@@ -375,8 +360,8 @@ fn nedo_update(
         var r: array<f32, 32>;
         var r_mean = 0.0;
         for (var o: u32 = 0u; o < W; o++) {
-            var acc = h0_buf[base + o] + f32(wg_s3_w[OFF_PROJ_B + o]);
-            for (var k: u32 = 0u; k < W; k++) { acc += m[k] * f32(wg_s3_w[OFF_PROJ_W + k * W + o]); }
+            var acc = h0_buf[base + o] + f32(weights[OFF_PROJ_B + o]);
+            for (var k: u32 = 0u; k < W; k++) { acc += m[k] * f32(weights[OFF_PROJ_W + k * W + o]); }
             r[o] = acc;
             r_mean += acc;
         }
@@ -389,16 +374,16 @@ fn nedo_update(
 
         var mid: array<f32, 64>;
         for (var o: u32 = 0u; o < HIDDEN; o++) {
-            var acc = f32(wg_s3_w[OFF_B3 + o]);
-            for (var k: u32 = 0u; k < W; k++) { acc += r_ln[k] * f32(wg_s3_w[OFF_W3 + k * HIDDEN + o]); }
+            var acc = f32(weights[OFF_B3 + o]);
+            for (var k: u32 = 0u; k < W; k++) { acc += r_ln[k] * f32(weights[OFF_W3 + k * HIDDEN + o]); }
             mid[o] = gelu(acc);
         }
 
         var h_out: array<f32, 32>;
         var h_mean = 0.0;
         for (var o: u32 = 0u; o < W; o++) {
-            var acc = r[o] + f32(wg_s3_w[OFF_B4 + o]);
-            for (var k: u32 = 0u; k < HIDDEN; k++) { acc += mid[k] * f32(wg_s3_w[OFF_W4 + k * W + o]); }
+            var acc = r[o] + f32(weights[OFF_B4 + o]);
+            for (var k: u32 = 0u; k < HIDDEN; k++) { acc += mid[k] * f32(weights[OFF_W4 + k * W + o]); }
             h_out[o] = acc;
             h_mean += acc;
         }
@@ -410,21 +395,21 @@ fn nedo_update(
 
         var dh: array<f32, 32>;
         for (var o: u32 = 0u; o < W; o++) {
-            var acc = f32(wg_s3_w[OFF_D1_B + o]);
-            for (var k: u32 = 0u; k < W; k++) { acc += h_ln[k] * f32(wg_s3_w[OFF_D1_W + k * W + o]); }
+            var acc = f32(weights[OFF_D1_B + o]);
+            for (var k: u32 = 0u; k < W; k++) { acc += h_ln[k] * f32(weights[OFF_D1_W + k * W + o]); }
             dh[o] = silu(acc);
         }
         var d3 = vec3<f32>(
-            f32(wg_s3_w[OFF_D2_B]),
-            f32(wg_s3_w[OFF_D2_B + 1u]),
-            f32(wg_s3_w[OFF_D2_B + 2u])
+            f32(weights[OFF_D2_B]),
+            f32(weights[OFF_D2_B + 1u]),
+            f32(weights[OFF_D2_B + 2u])
         );
         for (var k: u32 = 0u; k < W; k++) {
             let v = dh[k];
             let row = OFF_D2_W + k * 4u;
-            d3.x += v * f32(wg_s3_w[row]);
-            d3.y += v * f32(wg_s3_w[row + 1u]);
-            d3.z += v * f32(wg_s3_w[row + 2u]);
+            d3.x += v * f32(weights[row]);
+            d3.y += v * f32(weights[row + 1u]);
+            d3.z += v * f32(weights[row + 2u]);
         }
         dir_buf[i] = vec4<f32>(safe_tanh(d3.x), safe_tanh(d3.y), safe_tanh(d3.z), 1.0);
     }

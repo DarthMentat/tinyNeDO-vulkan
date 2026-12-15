@@ -2,7 +2,7 @@
  * Tiny-NeDO v2 60 FPS Live WebGPU Interactive Physics Sandbox
  * ============================================================
  * - 2-Level Geometric Multigrid V-Cycle Tiny-NeDO v2 (11.2K params)
- * - Automatic `shader-f16` (22.5 KB) with Stage 1 + Stage 3 on-chip workgroup SRAM caching
+ * - Automatic `shader-f16` with Stage 1 and coarse-layer workgroup caching
  *   and full `f32` accumulation (zero quality loss, automatic `f32` fallback)
  * - Zero-readback GPU VT + EE self-contact & Planar-DAT truncation
  * - Unified Cloth Membranes + Volumetric Heterogeneous Neo-Hookean Tetrahedra + Oriented Rigid ABD Box
