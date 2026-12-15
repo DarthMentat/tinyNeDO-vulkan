@@ -133,6 +133,11 @@ still runs their kernel tests.
 | `determinism` | a second run of the same variant is bit-identical (lavapipe only) |
 | `fingerprint` | exact output hash vs the run recorded for this platform; fails only with `--strict-fingerprints` |
 
+Before its scene tests, `webgpu-f16_subgroups` also runs
+[`subgroup_reduction.mjs`](subgroup_reduction.mjs) against the real reduction shader.
+It checks contiguous and interleaved local invocation IDs, a partial final workgroup,
+and clearing the pooled and coarse accumulators.
+
 ### Tolerances
 
 The original limits in [`tolerances.json`](tolerances.json) are multiples (about 2 to 6) of the

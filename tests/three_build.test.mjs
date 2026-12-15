@@ -2,17 +2,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 test("Three.js bundles are identical for LF and CRLF source checkouts", () => {
-  const root = mkdtempSync(join(tmpdir(), "tinynedo-three-build-"));
+  const root = mkdtempSync(join(repo, ".tinynedo-three-build-"));
   try {
     for (const file of [
-      "mesh.js", "uniforms.js", "step_sequence.js", "engine.js",
+      "mesh.js", "uniforms.js", "step_sequence.js", "broadphase.js", "engine.js",
       "engine.d.ts", "step_sequence.d.ts", "LICENSE",
       "packages/three/build.mjs", "packages/three/package.json",
       "packages/three/src/index.js", "packages/three/src/index.d.ts",
@@ -21,7 +20,7 @@ test("Three.js bundles are identical for LF and CRLF source checkouts", () => {
       cpSync(join(repo, file), join(root, file), { recursive: true });
     }
     const sources = [
-      "mesh.js", "uniforms.js", "step_sequence.js", "engine.js",
+      "mesh.js", "uniforms.js", "step_sequence.js", "broadphase.js", "engine.js",
       "engine.d.ts", "step_sequence.d.ts", "packages/three/src/index.js",
       "packages/three/src/index.d.ts",
       ...[
