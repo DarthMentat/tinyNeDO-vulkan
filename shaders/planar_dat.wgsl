@@ -49,14 +49,15 @@ struct CapsuleSet {
 @group(1) @binding(0) var<storage, read_write> pos_curr: array<vec4<f32>>;
 @group(1) @binding(1) var<storage, read_write> vel_curr: array<vec4<f32>>;
 @group(1) @binding(2) var<storage, read_write> candidate: array<vec4<f32>>;
-@group(1) @binding(3) var<storage, read> update_in: array<vec4<f32>>;
+@group(1) @binding(3) var<storage, read_write> update_in: array<vec4<f32>>;
 @group(1) @binding(4) var<storage, read> raw_grad: array<vec4<f32>>;
 @group(1) @binding(5) var<storage, read_write> last_grad: array<vec4<f32>>;
 @group(1) @binding(6) var<storage, read_write> last_update: array<vec4<f32>>;
 @group(1) @binding(7) var<storage, read_write> log_scale: array<vec4<f32>>;
 @group(1) @binding(8) var<storage, read_write> frac_u32: array<atomic<u32>>;
 
-const SEP_EPS: f32 = 1.0e-6;
+struct QueryVertex { pos: vec3<f32>, blocked: u32 };
+@group(1) @binding(9) var<storage, read> snapshot: array<QueryVertex>;
 
 fn plane_truncation_t(v: vec3<f32>, dv: vec3<f32>, n: vec3<f32>, d: vec3<f32>, gamma: f32, eps: f32) -> f32 {
     let s0 = dot(n, v - d) - eps;
@@ -68,8 +69,8 @@ fn plane_truncation_t(v: vec3<f32>, dv: vec3<f32>, n: vec3<f32>, d: vec3<f32>, g
     return clamp((s0 / max(s0 - s1, 1.0e-20)) * gamma, 0.0, 1.0);
 }
 
-fn clip_vertex(v_idx: u32, p: vec3<f32>, dp: vec3<f32>, n: vec3<f32>, plane: vec3<f32>) {
-    let t = plane_truncation_t(p, dp, n, plane, dat.gamma, SEP_EPS);
+fn clip_vertex(v_idx: u32, p: vec3<f32>, dp: vec3<f32>, n: vec3<f32>, plane: vec3<f32>, eps: f32) {
+    let t = plane_truncation_t(p, dp, n, plane, dat.gamma, eps);
     if (t < 1.0) {
         atomicMin(&frac_u32[v_idx], bitcast<u32>(t));
     }
@@ -164,157 +165,190 @@ fn project_sdf(p_in: vec3<f32>) -> vec3<f32> {
     return prop;
 }
 
-// 1. Initialize per-vertex DAT fraction = 1.0
+// Adapted from NeDO collision/separators.py and collision/dat.py (Apache-2.0).
+// Copyright (c) 2025-2026 The Newton Developers. WGSL adaptation for tinyNeDO.
+// Verify the support gap of each axis in both orientations. Represent a
+// vertex as a zero-length edge and an edge as a triangle with a repeated end.
+struct Separator {
+    normal: vec3<f32>,
+    gap: f32,
+    support: vec3<f32>,
+};
+
+fn certify(best: Separator, axis: vec3<f32>, a: vec3<f32>, b: vec3<f32>,
+           c: vec3<f32>, d: vec3<f32>, e: vec3<f32>) -> Separator {
+    let len = length(axis);
+    if (len <= 1.0e-9) { return best; }
+    let n = axis / len;
+    let pa = dot(n, a - c);
+    let pb = dot(n, b - c);
+    let pd = dot(n, d - c);
+    let pe = dot(n, e - c);
+    let gap = min(pa, pb) - max(0.0, max(pd, pe));
+    if (gap > best.gap) {
+        let peak = select(d, e, pe > pd);
+        return Separator(n, gap, select(c, peak, max(pd, pe) > 0.0));
+    }
+    let reverse = min(0.0, min(pd, pe)) - max(pa, pb);
+    if (reverse > best.gap) {
+        let low = select(d, e, pe < pd);
+        return Separator(-n, reverse, select(c, low, min(pd, pe) < 0.0));
+    }
+    return best;
+}
+
+fn pair_eps(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> f32 {
+    let scale = max(max(abs(a), abs(b)), max(abs(c), abs(d)));
+    return max(1.0e-6, 4.7683716e-7 * max(scale.x, max(scale.y, scale.z)));
+}
+
+fn division_plane(s: Separator, pos: f32, neg: f32, eps: f32) -> vec3<f32> {
+    var ratio = 0.5;
+    if (s.gap >= 2.0 * eps && pos + neg > 0.0) {
+        let lo = max(0.05, eps / s.gap);
+        ratio = clamp(neg / (pos + neg), lo, 1.0 - lo);
+    }
+    return s.support + (ratio * s.gap) * s.normal;
+}
+
+fn segment_delta(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    let ab = b - a;
+    return p - a - ab * clamp(dot(p - a, ab) / max(dot(ab, ab), 1.0e-18), 0.0, 1.0);
+}
+
+// Project the proposal BEFORE computing separators. A correction applied
+// afterwards could move a vertex through the plane it just respected.
 @compute @workgroup_size(64)
 fn dat_init(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
-    if (i < dat.num_verts) {
-        atomicStore(&frac_u32[i], bitcast<u32>(f32(1.0)));
+    if (i >= dat.num_verts) { return; }
+    let p = candidate[i];
+    // Keep the original substep speed limit on the proposal so a vertex
+    // at that limit can still slide tangentially during optimization.
+    let origin = pos_curr[i].xyz;
+    let offset = (p.xyz - origin) + update_in[i].xyz;
+    let len = length(offset);
+    if (len > dat.safe_radius && dat.safe_radius > 0.0) {
+        update_in[i] = vec4<f32>(offset * (dat.safe_radius / len) - (p.xyz - origin), update_in[i].w);
     }
+    if (p.w < 0.5) {
+        let proposed = p.xyz + update_in[i].xyz;
+        let projected = project_sdf(proposed);
+        if (any(projected != proposed)) {
+            update_in[i] = vec4<f32>(projected - p.xyz, update_in[i].w);
+        }
+    }
+    atomicStore(&frac_u32[i], select(bitcast<u32>(1.0), 0u, snapshot[i].blocked != 0u));
 }
 
-// 2a. Planar-DAT VT separator truncation (Indirect dispatch offset 0)
 @compute @workgroup_size(64)
 fn dat_vt_truncate(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let pair_idx = gid.x;
-    if (pair_idx >= pair_counts[0]) { return; }
-
-    let pair = vt_pairs[pair_idx];
+    if (gid.x >= pair_counts[0]) { return; }
+    let pair = vt_pairs[gid.x];
     let v = pair.x;
     let f = faces[pair.y];
-    let pv = candidate[v].xyz;
-    let p0 = candidate[f.x].xyz;
-    let p1 = candidate[f.y].xyz;
-    let p2 = candidate[f.z].xyz;
-    let dv = update_in[v].xyz;
-    let d0 = update_in[f.x].xyz;
-    let d1 = update_in[f.y].xyz;
-    let d2 = update_in[f.z].xyz;
-
-    let closest = tri_closest_pt(p0, p1, p2, pv);
-    let axis = pv - closest;
-    let len = length(axis);
-    if (len <= 1.0e-8) { return; }
-    let n = axis / len;
-
-    let neg_max = max(0.0, max(dot(n, p1 - p0), dot(n, p2 - p0)));
-    let pos_min = dot(n, pv - p0);
-    let gap = pos_min - neg_max;
-    if (gap <= 0.0) { return; }
-
-    var neg_support = p0;
-    if (dot(n, p1 - p0) >= neg_max - 1.0e-7) { neg_support = p1; }
-    if (dot(n, p2 - p0) >= neg_max - 1.0e-7) { neg_support = p2; }
-
-    let v_app = max(-dot(n, dv), 0.0);
-    let t_app = max(0.0, max(dot(n, d0), max(dot(n, d1), dot(n, d2))));
-    let total = v_app + t_app;
-    var ratio = 0.5;
-    if (gap >= 2.0 * SEP_EPS && total > 0.0) {
-        ratio = t_app / total;
-        let lo = max(0.05, SEP_EPS / gap);
-        ratio = clamp(ratio, lo, 1.0 - lo);
+    let p = candidate[v].xyz;
+    let a = candidate[f.x].xyz;
+    let b = candidate[f.y].xyz;
+    let c = candidate[f.z].xyz;
+    let eps = pair_eps(p, a, b, c);
+    var s = certify(Separator(), p - tri_closest_pt(a, b, c, p), p, p, a, b, c);
+    if (s.gap < 2.0 * eps) {
+        let face = cross(b - a, c - a);
+        s = certify(s, face, p, p, a, b, c);
+        s = certify(s, segment_delta(p, a, b), p, p, a, b, c);
+        s = certify(s, segment_delta(p, b, c), p, p, a, b, c);
+        s = certify(s, segment_delta(p, c, a), p, p, a, b, c);
     }
-    let plane = neg_support + (ratio * gap) * n;
-
-    clip_vertex(v,   pv, dv,  n, plane);
-    clip_vertex(f.x, p0, d0, -n, plane);
-    clip_vertex(f.y, p1, d1, -n, plane);
-    clip_vertex(f.z, p2, d2, -n, plane);
+    if (s.gap <= 0.0) { return; }
+    let n = s.normal;
+    let dv = update_in[v].xyz;
+    let da = update_in[f.x].xyz;
+    let db = update_in[f.y].xyz;
+    let dc = update_in[f.z].xyz;
+    let pos = max(-dot(n, dv), 0.0);
+    let neg = max(0.0, max(dot(n, da), max(dot(n, db), dot(n, dc))));
+    let plane = division_plane(s, pos, neg, eps);
+    clip_vertex(v, p, dv, n, plane, eps);
+    clip_vertex(f.x, a, da, -n, plane, eps);
+    clip_vertex(f.y, b, db, -n, plane, eps);
+    clip_vertex(f.z, c, dc, -n, plane, eps);
 }
 
-// 2b. Planar-DAT EE separator truncation (Indirect dispatch offset 16)
 @compute @workgroup_size(64)
 fn dat_ee_truncate(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let pair_idx = gid.x;
-    if (pair_idx >= pair_counts[1]) { return; }
-
-    let pair = ee_pairs[pair_idx];
+    if (gid.x >= pair_counts[1]) { return; }
+    let pair = ee_pairs[gid.x];
     let ea = edges[pair.x];
     let eb = edges[pair.y];
-    let p1 = candidate[ea.x].xyz; let q1 = candidate[ea.y].xyz;
-    let p2 = candidate[eb.x].xyz; let q2 = candidate[eb.y].xyz;
-    let dp1 = update_in[ea.x].xyz; let dq1 = update_in[ea.y].xyz;
-    let dp2 = update_in[eb.x].xyz; let dq2 = update_in[eb.y].xyz;
-
-    let st = seg_seg_st(p1, q1, p2, q2);
-    let c1 = mix(p1, q1, st.x);
-    let c2 = mix(p2, q2, st.y);
-    let axis = c1 - c2;
-    let len = length(axis);
-    if (len <= 1.0e-8) { return; }
-    let n = axis / len;
-
-    let pos_min = min(dot(n, p1 - p2), dot(n, q1 - p2));
-    let neg_max = max(0.0, dot(n, q2 - p2));
-    let gap = pos_min - neg_max;
-    if (gap <= 0.0) { return; }
-
-    let neg_support = select(p2, q2, dot(n, q2 - p2) >= neg_max - 1.0e-7);
-    let a_app = max(0.0, max(-dot(n, dp1), -dot(n, dq1)));
-    let b_app = max(0.0, max(dot(n, dp2), dot(n, dq2)));
-    let total = a_app + b_app;
-    var ratio = 0.5;
-    if (gap >= 2.0 * SEP_EPS && total > 0.0) {
-        ratio = b_app / total;
-        let lo = max(0.05, SEP_EPS / gap);
-        ratio = clamp(ratio, lo, 1.0 - lo);
+    let a = candidate[ea.x].xyz;
+    let b = candidate[ea.y].xyz;
+    let c = candidate[eb.x].xyz;
+    let d = candidate[eb.y].xyz;
+    let st = seg_seg_st(a, b, c, d);
+    let axis = mix(a, b, st.x) - mix(c, d, st.y);
+    let eps = pair_eps(a, b, c, d);
+    var s = certify(Separator(), axis, a, b, c, d, d);
+    if (s.gap < 2.0 * eps) {
+        s = certify(s, cross(b - a, d - c), a, b, c, d, d);
+        s = certify(s, segment_delta(a, c, d), a, b, c, d, d);
+        s = certify(s, segment_delta(b, c, d), a, b, c, d, d);
+        s = certify(s, segment_delta(c, a, b), a, b, c, d, d);
+        s = certify(s, segment_delta(d, a, b), a, b, c, d, d);
     }
-    let plane = neg_support + (ratio * gap) * n;
-
-    clip_vertex(ea.x, p1, dp1,  n, plane);
-    clip_vertex(ea.y, q1, dq1,  n, plane);
-    clip_vertex(eb.x, p2, dp2, -n, plane);
-    clip_vertex(eb.y, q2, dq2, -n, plane);
+    if (s.gap <= 0.0) { return; }
+    let n = s.normal;
+    let da = update_in[ea.x].xyz;
+    let db = update_in[ea.y].xyz;
+    let dc = update_in[eb.x].xyz;
+    let dd = update_in[eb.y].xyz;
+    let pos = max(0.0, max(-dot(n, da), -dot(n, db)));
+    let neg = max(0.0, max(dot(n, dc), dot(n, dd)));
+    let plane = division_plane(s, pos, neg, eps);
+    clip_vertex(ea.x, a, da, n, plane, eps);
+    clip_vertex(ea.y, b, db, n, plane, eps);
+    clip_vertex(eb.x, c, dc, -n, plane, eps);
+    clip_vertex(eb.y, d, dd, -n, plane, eps);
 }
 
-// 2c. Apply Planar-DAT truncated ballistic prediction (or kinematic bone pin move)
+// Intersect the clipped ray with the query sphere. Radially projecting its
+// endpoint instead would change direction and invalidate the separators.
+fn motion_budget(offset: vec3<f32>, delta: vec3<f32>) -> f32 {
+    let radius = dat.safe_radius;
+    let a = dot(delta, delta);
+    if (radius <= 0.0 || length(offset + delta) <= radius || a == 0.0) {
+        return 1.0;
+    }
+    let b = dot(offset, delta);
+    let c = dot(offset, offset) - radius * radius;
+    let disc = sqrt(max(0.0, b * b - a * c));
+    var t = (disc - b) / a;
+    if (b >= 0.0) { t = -c / max(b + disc, 1.0e-30); }
+    return clamp(t, 0.0, 1.0);
+}
+
+fn accepted_position(i: u32, p: vec3<f32>) -> vec3<f32> {
+    let delta = update_in[i].xyz * bitcast<f32>(atomicLoad(&frac_u32[i]));
+    return p + delta * motion_budget(p - snapshot[i].pos, delta);
+}
+
 @compute @workgroup_size(64)
 fn dat_apply_pred(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= dat.num_verts) { return; }
-    let cur = pos_curr[i].xyz;
-    let pinned = vel_curr[i].w > 0.5;
-    var prop = cur;
-    if (pinned) {
-        // Kinematic bone pins follow update_in directly (0 for static pins)
-        prop = cur + update_in[i].xyz;
-    } else {
-        let t = bitcast<f32>(atomicLoad(&frac_u32[i]));
-        var disp = update_in[i].xyz * t;
-        let dlen = length(disp);
-        if (dlen > dat.safe_radius && dat.safe_radius > 0.0) {
-            disp = disp * (dat.safe_radius / dlen);
-        }
-        prop = project_sdf(cur + disp);
-    }
-    candidate[i] = vec4<f32>(prop, vel_curr[i].w);
+    let cur = candidate[i];
+    candidate[i] = vec4<f32>(accepted_position(i, cur.xyz), cur.w);
 }
 
-// 3. Apply truncated update + SDF hard clamp + feed ACTUAL displacement into NeDO history
 @compute @workgroup_size(64)
 fn dat_apply_and_accept(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= dat.num_verts) { return; }
-
-    let cur = candidate[i].xyz;
-    let pinned = vel_curr[i].w > 0.5;
-    var prop = cur;
-    if (!pinned) {
-        let t = bitcast<f32>(atomicLoad(&frac_u32[i]));
-        var disp = update_in[i].xyz * t;
-        let offset = cur - pos_curr[i].xyz;
-        let next_off = offset + disp;
-        let next_len = length(next_off);
-        if (next_len > dat.safe_radius && dat.safe_radius > 0.0) {
-            disp = next_off * (dat.safe_radius / next_len) - offset;
-        }
-        prop = project_sdf(cur + disp);
-    }
-
-    candidate[i] = vec4<f32>(prop, vel_curr[i].w);
+    let cur = candidate[i];
+    let prop = accepted_position(i, cur.xyz);
+    candidate[i] = vec4<f32>(prop, cur.w);
     last_grad[i] = raw_grad[i];
-    last_update[i] = vec4<f32>(prop - cur, 0.0);
+    last_update[i] = vec4<f32>(prop - cur.xyz, 0.0);
 }
 
 // 3b. Copy next log_scale -> current log_scale (1 storage buffer)

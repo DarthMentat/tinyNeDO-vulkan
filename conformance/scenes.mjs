@@ -53,8 +53,8 @@ const BASE_PARAMS = {
  * disconnected in the fine graph, and the two coarse levels are rebuilt on the
  * merged graph with the same `buildCoarseGraph` that `mesh.js` uses. Each layer
  * must have been built with its own `layerId` (stored in `restPos.w`): the
- * solver skips same-layer contact pairs that are close in the rest pose, and
- * never skips pairs from different layers.
+ * native Vulkan solver uses it for rest-pose exclusions. WebGPU uses the
+ * disconnected fine graphs to keep cross-layer contacts eligible.
  */
 export function mergeClothLayers(layers) {
   const cat = (Type, key) => {

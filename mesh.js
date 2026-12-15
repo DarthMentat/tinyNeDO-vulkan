@@ -96,7 +96,7 @@ function buildCsrFromEdges(numVerts, adjSets) {
  * @param {object} [opts]
  * @param {number} [opts.density=0.28] Mass per m^2 (kg/m^2)
  * @param {number} [opts.kb=1.2e-4] Dihedral bending stiffness
- * @param {number} [opts.layerId=0] Layer ID for same-layer rest-pose exclusion
+ * @param {number} [opts.layerId=0] Layer ID for picking and native rest-pose exclusion
  * @param {Uint8Array|Float32Array|((x:number,y:number,z:number,i:number)=>boolean)} [opts.pinMask]
  * @param {number} [opts.clusterSize=16] Target vertices per V-cycle coarse cluster
  */

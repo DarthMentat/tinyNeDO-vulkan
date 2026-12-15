@@ -17,7 +17,9 @@ import {
 } from "./mesh.js";
 import { loadMeshFile, normalizeMesh, packObstacleMeshBuffers } from "./mesh_io.js";
 import { SIM_PARAMS, DAT_PARAMS, packUniforms } from "./uniforms.js";
-import { HASH_TABLE_SIZE, MAX_VT_PAIRS, MAX_EE_PAIRS, encodeSubsteps } from "./step_sequence.js";
+import { encodeSubsteps } from "./step_sequence.js";
+import { Broadphase, createBroadphasePipelines } from "./broadphase.js";
+import { SmokeSolver } from "./smoke.js";
 
 const EXPECTED_V3_WEIGHTS = 13384;
 const EXPECTED_V2_WEIGHTS = 11272;
@@ -825,15 +827,19 @@ function buildScene(preset, customData = null) {
 
 // --- WebGPU Engine + Renderer ---
 class TinyNedoDemo {
-  constructor(device, context, format, shaders, weightBytes, hasF16, isV3 = false, ppoPolicy = null) {
+  constructor(device, context, format, shaders, weightBytes, hasF16, isV3 = false, ppoPolicy = null, smokeWeightBytes = null) {
     this.device = device;
     this.context = context;
     this.format = format;
     this.shaders = shaders;
     this.weightBytes = weightBytes;
+    this.smokeWeightBytes = smokeWeightBytes;
     this.hasF16 = hasF16;
     this.isV3 = isV3;
     this.ppoPolicy = ppoPolicy;
+    this.smokeActive = false;
+    this.smoke = null;
+    this._smokeLastDom = null;
 
     this.state = {
       preset: "sphere3",
@@ -899,32 +905,6 @@ class TinyNedoDemo {
     const mNorm = dev.createShaderModule({ label: "normals", code: this.shaders.normals });
     const mRend = dev.createShaderModule({ label: "render", code: this.shaders.render });
 
-    // Dedicated tiny shader builds indirect dispatch args for BOTH VT (offset 0) & EE (offset 16)
-    const mInd = dev.createShaderModule({
-      label: "build_indirect",
-      code: `
-        struct IndParams { max_vt: u32, max_ee: u32, _p0: u32, _p1: u32 };
-        @group(0) @binding(0) var<uniform> ip: IndParams;
-        @group(0) @binding(1) var<storage, read_write> pair_counts: array<atomic<u32>>;
-        @group(0) @binding(2) var<storage, read_write> indirect_args: array<u32>;
-        @compute @workgroup_size(1)
-        fn build_indirect_args() {
-          let vt_n = min(atomicLoad(&pair_counts[0]), ip.max_vt);
-          atomicStore(&pair_counts[0], vt_n);
-          indirect_args[0] = (vt_n + 63u) / 64u;
-          indirect_args[1] = 1u;
-          indirect_args[2] = 1u;
-          indirect_args[3] = 0u;
-          let ee_n = min(atomicLoad(&pair_counts[1]), ip.max_ee);
-          atomicStore(&pair_counts[1], ee_n);
-          indirect_args[4] = (ee_n + 63u) / 64u;
-          indirect_args[5] = 1u;
-          indirect_args[6] = 1u;
-          indirect_args[7] = 0u;
-        }
-      `,
-    });
-
     this._shaderModules = [
       ["physics_grad.wgsl", mPhys],
       ["tet_grad.wgsl", mTet],
@@ -939,7 +919,6 @@ class TinyNedoDemo {
       ["upsample_cage.wgsl", mUp],
       ["normals.wgsl", mNorm],
       ["render.wgsl", mRend],
-      ["build_indirect.wgsl", mInd],
     ];
 
     const cp = (module, entryPoint) =>
@@ -947,15 +926,11 @@ class TinyNedoDemo {
 
     this.pPrepare = cp(mPhys, "prepare_step");
     this.pVertexGrad = cp(mPhys, "vertex_grad_sdf");
+    this.pGradResolve = cp(mPhys, "grad_resolve");
     this.pElasticGrad = cp(mPhys, "cloth_elastic_grad");
     this.pTetElastic = cp(mTet, "tet_elastic_grad");
-    this.pHashClear = cp(mPhys, "hash_clear");
-    this.pHashClearEE = cp(mPhys, "hash_clear_ee");
-    this.pHashInsert = cp(mPhys, "hash_insert_faces");
-    this.pHashQuery = cp(mPhys, "hash_query_vt");
-    this.pHashInsertEE = cp(mPhys, "hash_insert_edges");
-    this.pHashQueryEE = cp(mPhys, "hash_query_ee");
-    this.pBuildIndirect = cp(mInd, "build_indirect_args");
+    // Self-contact broadphase (broadphase.js); its buffers are made per scene.
+    this.bpPipelines = createBroadphasePipelines(dev, mPhys);
     this.pVtContactGrad = cp(mPhys, "cloth_vt_contact_grad");
     this.pEeContactGrad = cp(mPhys, "cloth_ee_contact_grad");
 
@@ -998,6 +973,34 @@ class TinyNedoDemo {
     this.pClearNorm = cp(mNorm, "clear_normals");
     this.pAccumNorm = cp(mNorm, "accum_normals");
     this.pFinalNorm = cp(mNorm, "finalize_normals");
+
+    // 2D & 3D Eulerian Smoke Solver (reuses the exact Tiny-NeDO v3 V-cycle pipelines above)
+    if (this.smokeWeightBytes && this.shaders.smokeSim && this.shaders.smokeRender) {
+      this.smoke = new SmokeSolver(
+        dev,
+        this.format,
+        {
+          pNedoReduce: this.pNedoReduce,
+          pNedoEncode: this.pNedoEncode,
+          pNedoRestrict: this.pNedoRestrict,
+          pNedoCoarse1: this.pNedoCoarse1,
+          pSuperClear: this.pSuperClear,
+          pSuperRestrict: this.pSuperRestrict,
+          pSuperHop1: this.pSuperHop1,
+          pSuperHop2: this.pSuperHop2,
+          pSuperProlong: this.pSuperProlong,
+          pNedoCoarse2: this.pNedoCoarse2,
+          pNedoProlong: this.pNedoProlong,
+          pNedoUpdate: this.pNedoUpdate,
+          pNedoFinish: this.pNedoFinish,
+        },
+        this.smokeWeightBytes,
+        this.hasF16,
+        this.shaders.smokeSim,
+        this.shaders.smokeRender,
+      );
+      this._shaderModules.push(...this.smoke._shaderModules);
+    }
 
     // Render pipelines: Group 0 (scene/geometry) + Group 1 (1024x1024 PCF shadow map)
     this.bglRend = dev.createBindGroupLayout({ entries: [un(0), ro(1), ro(2), ro(3), ro(4), ro(5)] });
@@ -1189,24 +1192,26 @@ class TinyNedoDemo {
     this.bakeUniformBuf = this._mkBuf(48, U);
     this.capSetBuf = this._mkBuf(1552, U);
     this.camUniformBuf = this._mkBuf(320, U);
-    this.hashHeadBuf = this._mkBuf(HASH_TABLE_SIZE * 4, S);
-    this.vtPairsBuf = this._mkBuf(MAX_VT_PAIRS * 8, S);
-    this.eePairsBuf = this._mkBuf(MAX_EE_PAIRS * 8, S);
-    this.pairCountsBuf = this._mkBuf(16, S);
-    this.indirectBuf = this._mkBuf(32, S | GPUBufferUsage.INDIRECT);
-    this.indUniformBuf = this._mkBuf(new Uint32Array([MAX_VT_PAIRS, MAX_EE_PAIRS, 0, 0]), U);
-    this.bgInd = dev.createBindGroup({
-      layout: this.pBuildIndirect.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.indUniformBuf } },
-        { binding: 1, resource: { buffer: this.pairCountsBuf } },
-        { binding: 2, resource: { buffer: this.indirectBuf } },
-      ],
-    });
     this.poolAccBuf = this._mkBuf(32 * 4, S);
   }
 
   loadScene(preset, customData = null) {
+    if ((preset === "smoke2d" || preset === "smoke3d") && this.smoke) {
+      this.smokeActive = true;
+      this.state.preset = preset;
+      this.state.simTime = 0;
+      this.state.pullActive = false;
+      this.state.colDragActive = false;
+      this.smoke.loadMode(preset);
+      if (preset === "smoke3d") {
+        this.camera.target = [0, 0.48, 0];
+        this.camera.dist = 1.92;
+        this.camera.yaw = 0.52;
+        this.camera.pitch = 0.26;
+      }
+      return;
+    }
+    this.smokeActive = false;
     const mesh = buildScene(preset, customData);
     this.mesh = mesh;
     this.state.preset = preset;
@@ -1271,6 +1276,8 @@ class TinyNedoDemo {
     this.inertialBuf = this._mkBuf(mesh.N * 16, S);
     this.candidateBuf = this._mkBuf(mesh.positions, S);
     this.gradBuf = this._mkBuf(mesh.N * 16, S);
+    // Order-independent scatter sum: 64-bit fixed point per component (physics_grad.wgsl).
+    this.gradAccBuf = this._mkBuf(mesh.N * 32, S);
     this.rawGradBuf = this._mkBuf(mesh.N * 16, S);
     this.lastGradBuf = this._mkBuf(mesh.N * 16, S);
     this.lastUpdateBuf = this._mkBuf(mesh.N * 16, S);
@@ -1341,7 +1348,14 @@ class TinyNedoDemo {
     this.ribbonDrawBuf = this._mkBuf(rd ? rd.ribbonDrawIds : new Uint32Array(3), GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST);
     this.pinTargetsCpu = new Float32Array(mesh.N * 4);
 
-    this.primNextBuf = this._mkBuf(Math.max(mesh.F, mesh.E, 1) * 4, S);
+    // Self-contact broadphase: hash grid and pair buffers sized for this mesh.
+    this.broadphase?.destroy();
+    this.broadphase = new Broadphase(this.device, this.bpPipelines,
+      { verts: mesh.N, faces: mesh.F, edges: mesh.E, faceIdx: mesh.faces, edgeIdx: mesh.edges, restPos: mesh.restPos,
+        csrRowPtr: mesh.csrRowPtr, csrNeighbors: mesh.csrNeighbors });
+    this.bpGrowFrame = 0;
+    this.bpGrowing = false;
+    this.indirectBuf = this.broadphase.indirect;
     this.fracU32Buf = this._mkBuf(mesh.N * 4, S);
     this.stagingPosBuf = this.device.createBuffer({
       size: mesh.N * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
@@ -1372,6 +1386,9 @@ class TinyNedoDemo {
       layout, entries: bufs.map((buffer, binding) => ({ binding, resource: { buffer } })),
     });
 
+    this.broadphase.bind({
+      sim: this.simUniformBuf, faces: this.facesBuf, edges: this.edgesBuf, candidate: this.candidateBuf,
+    });
     this.bgs = {
       prepare: [
         bgAuto(this.pPrepare, 0, [[0, this.simUniformBuf]]),
@@ -1379,58 +1396,22 @@ class TinyNedoDemo {
         bgAuto(this.pPrepare, 2, []),
         bgAuto(this.pPrepare, 3, [[0, this.capSetBuf], [1, this.pinTargetsBuf]]),
       ],
-      hashClear: [
-        bgAuto(this.pHashClear, 0, [[0, this.simUniformBuf]]),
-        bgAuto(this.pHashClear, 1, []),
-        bgAuto(this.pHashClear, 2, [[0, this.hashHeadBuf], [3, this.pairCountsBuf]]),
-      ],
-      hashClearEE: [
-        bgAuto(this.pHashClearEE, 0, [[0, this.simUniformBuf]]),
-        bgAuto(this.pHashClearEE, 1, []),
-        bgAuto(this.pHashClearEE, 2, [[0, this.hashHeadBuf], [3, this.pairCountsBuf]]),
-      ],
-      hashInsert: [
-        bgAuto(this.pHashInsert, 0, [[0, this.simUniformBuf], [1, this.facesBuf]]),
-        bgAuto(this.pHashInsert, 1, [[3, this.candidateBuf]]),
-        bgAuto(this.pHashInsert, 2, [[0, this.hashHeadBuf], [1, this.primNextBuf]]),
-      ],
-      hashQuery: [
-        bgAuto(this.pHashQuery, 0, [[0, this.simUniformBuf], [1, this.facesBuf], [7, this.restPosBuf]]),
-        bgAuto(this.pHashQuery, 1, [[3, this.candidateBuf]]),
-        bgAuto(this.pHashQuery, 2, [[0, this.hashHeadBuf], [1, this.primNextBuf], [2, this.vtPairsBuf], [3, this.pairCountsBuf]]),
-      ],
-      hashInsertEE: [
-        bgAuto(this.pHashInsertEE, 0, [[0, this.simUniformBuf], [6, this.edgesBuf]]),
-        bgAuto(this.pHashInsertEE, 1, [[3, this.candidateBuf]]),
-        bgAuto(this.pHashInsertEE, 2, [[0, this.hashHeadBuf], [1, this.primNextBuf]]),
-      ],
-      hashQueryEE: [
-        bgAuto(this.pHashQueryEE, 0, [[0, this.simUniformBuf], [6, this.edgesBuf], [7, this.restPosBuf]]),
-        bgAuto(this.pHashQueryEE, 1, [[3, this.candidateBuf]]),
-        bgAuto(this.pHashQueryEE, 2, [[0, this.hashHeadBuf], [1, this.primNextBuf], [3, this.pairCountsBuf], [4, this.eePairsBuf]]),
-      ],
       vertexGrad: [
         bgAuto(this.pVertexGrad, 0, [[0, this.simUniformBuf], [7, this.restPosBuf]]),
-        bgAuto(this.pVertexGrad, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.inertialBuf], [3, this.candidateBuf], [4, this.gradBuf]]),
+        bgAuto(this.pVertexGrad, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.inertialBuf], [3, this.candidateBuf], [4, this.gradBuf], [6, this.gradAccBuf]]),
         bgAuto(this.pVertexGrad, 2, []),
         bgAuto(this.pVertexGrad, 3, [[0, this.capSetBuf]]),
       ],
       elasticGrad: [
         bgAuto(this.pElasticGrad, 0, [[0, this.simUniformBuf], [1, this.facesBuf], [2, this.dmBuf], [3, this.areaBuf], [4, this.hingesBuf], [5, this.hingeWBuf]]),
-        bgAuto(this.pElasticGrad, 1, [[1, this.velCurrBuf], [3, this.candidateBuf], [4, this.gradBuf]]),
+        bgAuto(this.pElasticGrad, 1, [[1, this.velCurrBuf], [3, this.candidateBuf], [6, this.gradAccBuf]]),
       ],
       tetElastic: [
-        bgAuto(this.pTetElastic, 0, [[0, this.tetUniformBuf], [1, this.tetsBuf], [2, this.tetDmBuf], [3, this.tetMatBuf], [4, this.candidateBuf], [5, this.gradBuf]]),
+        bgAuto(this.pTetElastic, 0, [[0, this.tetUniformBuf], [1, this.tetsBuf], [2, this.tetDmBuf], [3, this.tetMatBuf], [4, this.candidateBuf], [5, this.gradAccBuf]]),
       ],
-      vtContactGrad: [
-        bgAuto(this.pVtContactGrad, 0, [[0, this.simUniformBuf], [1, this.facesBuf]]),
-        bgAuto(this.pVtContactGrad, 1, [[0, this.posCurrBuf], [3, this.candidateBuf], [4, this.gradBuf]]),
-        bgAuto(this.pVtContactGrad, 2, [[2, this.vtPairsBuf], [3, this.pairCountsBuf]]),
-      ],
-      eeContactGrad: [
-        bgAuto(this.pEeContactGrad, 0, [[0, this.simUniformBuf], [6, this.edgesBuf]]),
-        bgAuto(this.pEeContactGrad, 1, [[0, this.posCurrBuf], [3, this.candidateBuf], [4, this.gradBuf]]),
-        bgAuto(this.pEeContactGrad, 2, [[3, this.pairCountsBuf], [4, this.eePairsBuf]]),
+      gradResolve: [
+        bgAuto(this.pGradResolve, 0, [[0, this.simUniformBuf]]),
+        bgAuto(this.pGradResolve, 1, [[4, this.gradBuf], [6, this.gradAccBuf]]),
       ],
       nedoReduce: [
         bgAuto(this.pNedoReduce, 0, [[0, this.nedoUniformBuf]]),
@@ -1473,24 +1454,16 @@ class TinyNedoDemo {
         bgAuto(this.pNedoFinish, 2, [[3, this.dirBuf], [4, this.poolAccBuf]]),
       ],
       datInit: [
-        bgAuto(this.pDatInit, 0, [[0, this.datUniformBuf]]),
-        bgAuto(this.pDatInit, 1, [[8, this.fracU32Buf]]),
-      ],
-      datVtTrunc: [
-        bgAuto(this.pDatVtTrunc, 0, [[0, this.datUniformBuf], [1, this.facesBuf], [2, this.vtPairsBuf], [3, this.pairCountsBuf]]),
-        bgAuto(this.pDatVtTrunc, 1, [[2, this.candidateBuf], [3, this.updateOutBuf], [8, this.fracU32Buf]]),
-      ],
-      datEeTrunc: [
-        bgAuto(this.pDatEeTrunc, 0, [[0, this.datUniformBuf], [3, this.pairCountsBuf], [4, this.edgesBuf], [5, this.eePairsBuf]]),
-        bgAuto(this.pDatEeTrunc, 1, [[2, this.candidateBuf], [3, this.updateOutBuf], [8, this.fracU32Buf]]),
+        bgAuto(this.pDatInit, 0, [[0, this.datUniformBuf], [6, this.capSetBuf]]),
+        bgAuto(this.pDatInit, 1, [[0, this.posCurrBuf], [2, this.candidateBuf], [3, this.updateOutBuf], [8, this.fracU32Buf], [9, this.broadphase.snapshot]]),
       ],
       datApplyPred: [
-        bgAuto(this.pDatApplyPred, 0, [[0, this.datUniformBuf], [6, this.capSetBuf]]),
-        bgAuto(this.pDatApplyPred, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.candidateBuf], [3, this.updateOutBuf], [8, this.fracU32Buf]]),
+        bgAuto(this.pDatApplyPred, 0, [[0, this.datUniformBuf]]),
+        bgAuto(this.pDatApplyPred, 1, [[2, this.candidateBuf], [3, this.updateOutBuf], [8, this.fracU32Buf], [9, this.broadphase.snapshot]]),
       ],
       datApply: [
-        bgAuto(this.pDatApply, 0, [[0, this.datUniformBuf], [6, this.capSetBuf]]),
-        bgAuto(this.pDatApply, 1, [[0, this.posCurrBuf], [1, this.velCurrBuf], [2, this.candidateBuf], [3, this.updateOutBuf], [4, this.rawGradBuf], [5, this.lastGradBuf], [6, this.lastUpdateBuf], [8, this.fracU32Buf]]),
+        bgAuto(this.pDatApply, 0, [[0, this.datUniformBuf]]),
+        bgAuto(this.pDatApply, 1, [[2, this.candidateBuf], [3, this.updateOutBuf], [4, this.rawGradBuf], [5, this.lastGradBuf], [6, this.lastUpdateBuf], [8, this.fracU32Buf], [9, this.broadphase.snapshot]]),
       ],
       datCommitScale: [
         bgAuto(this.pDatCommitScale, 0, []),
@@ -1534,8 +1507,8 @@ class TinyNedoDemo {
 
       // 2-Way GPU Rigid-Deformable Coupling bind groups
       rigidClear: [bgAuto(this.pRigidClear, 0, [[0, this.rigidUniformBuf], [2, this.rigidAccBuf]])],
-      rigidCouple: [bgAuto(this.pRigidCouple, 0, [[0, this.rigidUniformBuf], [1, this.rigidBodiesBuf], [2, this.rigidAccBuf], [3, this.posCurrBuf], [4, this.candidateBuf], [6, this.gradBuf]])],
-      rigidProject: [bgAuto(this.pRigidProject, 0, [[0, this.rigidUniformBuf], [1, this.rigidBodiesBuf], [4, this.candidateBuf], [5, this.velCurrBuf]])],
+      rigidCouple: [bgAuto(this.pRigidCouple, 0, [[0, this.rigidUniformBuf], [1, this.rigidBodiesBuf], [2, this.rigidAccBuf], [3, this.posCurrBuf], [4, this.candidateBuf], [6, this.gradAccBuf]])],
+      rigidProject: [bgAuto(this.pRigidProject, 0, [[0, this.rigidUniformBuf], [1, this.rigidBodiesBuf], [4, this.candidateBuf], [5, this.velCurrBuf], [7, this.updateOutBuf]])],
       rigidIntegrate: [bgAuto(this.pRigidIntegrate, 0, [[0, this.rigidUniformBuf], [1, this.rigidBodiesBuf], [2, this.rigidAccBuf]])],
 
       // 64^3 3D Texture Voxel SDF bind groups
@@ -1547,7 +1520,7 @@ class TinyNedoDemo {
           { binding: 2, resource: this.voxelSdfSampler },
           { binding: 3, resource: { buffer: this.posCurrBuf } },
           { binding: 4, resource: { buffer: this.candidateBuf } },
-          { binding: 6, resource: { buffer: this.gradBuf } },
+          { binding: 6, resource: { buffer: this.gradAccBuf } },
         ],
       })],
       voxelProject: [this.device.createBindGroup({
@@ -1558,6 +1531,7 @@ class TinyNedoDemo {
           { binding: 2, resource: this.voxelSdfSampler },
           { binding: 4, resource: { buffer: this.candidateBuf } },
           { binding: 5, resource: { buffer: this.velCurrBuf } },
+          { binding: 7, resource: { buffer: this.updateOutBuf } },
         ],
       })],
 
@@ -1569,13 +1543,14 @@ class TinyNedoDemo {
       rodGrad: [bgAuto(this.pRodGrad, 0, [
         [0, this.rodUniformBuf], [1, this.rodSegsBuf], [2, this.rodSegMetaBuf],
         [3, this.rodBendsBuf], [4, this.rodBendMetaBuf], [5, this.candidateBuf],
-        [6, this.velCurrBuf], [7, this.gradBuf],
+        [6, this.velCurrBuf], [7, this.gradAccBuf],
       ])],
       rodRibbons: [
         null,
         bgAuto(this.pRodRibbons, 1, [[0, this.ribbonUniformBuf], [1, this.posCurrBuf], [2, this.ribbonPosBuf], [3, this.ribbonNormBuf]]),
       ],
     };
+    this.bindPairPasses();
 
     this.bgRendCoarse = bgExplicit(this.bglRend, [this.camUniformBuf, this.posCurrBuf, this.coarseNormBuf, this.coarseMetaBuf, this.areaBuf, this.rigidBodiesBuf]);
     this.bgRendFine = bgExplicit(this.bglRend, [this.camUniformBuf, this.finePosBuf, this.fineNormBuf, this.fineMetaBuf, this.areaBuf, this.rigidBodiesBuf]);
@@ -1777,18 +1752,63 @@ class TinyNedoDemo {
     });
   }
 
+  /**
+   * Bind groups of the passes that read the contact pairs. The broadphase replaces its pair
+   * buffers when it makes the EE structures or grows (broadphase.js), and its version tells.
+   */
+  bindPairPasses() {
+    const bp = this.broadphase;
+    const bgAuto = (pipe, group, pairs) => this.device.createBindGroup({
+      layout: pipe.getBindGroupLayout(group),
+      entries: pairs.map(([binding, buffer]) => ({ binding, resource: { buffer } })),
+    });
+    Object.assign(this.bgs, {
+      vtContactGrad: [
+        bgAuto(this.pVtContactGrad, 0, [[0, this.simUniformBuf], [1, this.facesBuf]]),
+        bgAuto(this.pVtContactGrad, 1, [[0, this.posCurrBuf], [3, this.candidateBuf], [6, this.gradAccBuf]]),
+        bgAuto(this.pVtContactGrad, 2, [[2, bp.vtPairs], [3, bp.pairCounts]]),
+      ],
+      datVtTrunc: [
+        bgAuto(this.pDatVtTrunc, 0, [[0, this.datUniformBuf], [1, this.facesBuf], [2, bp.vtPairs], [3, bp.pairCounts]]),
+        bgAuto(this.pDatVtTrunc, 1, [[2, this.candidateBuf], [3, this.updateOutBuf], [8, this.fracU32Buf]]),
+      ],
+    });
+    if (bp.eePairs) {
+      Object.assign(this.bgs, {
+        eeContactGrad: [
+          bgAuto(this.pEeContactGrad, 0, [[0, this.simUniformBuf], [6, this.edgesBuf]]),
+          bgAuto(this.pEeContactGrad, 1, [[0, this.posCurrBuf], [3, this.candidateBuf], [6, this.gradAccBuf]]),
+          bgAuto(this.pEeContactGrad, 2, [[3, bp.pairCounts], [4, bp.eePairs]]),
+        ],
+        datEeTrunc: [
+          bgAuto(this.pDatEeTrunc, 0, [[0, this.datUniformBuf], [3, bp.pairCounts], [4, this.edgesBuf], [5, bp.eePairs]]),
+          bgAuto(this.pDatEeTrunc, 1, [[2, this.candidateBuf], [3, this.updateOutBuf], [8, this.fracU32Buf]]),
+        ],
+      });
+    }
+    this.bpVersion = bp.version;
+  }
+
+  /**
+   * The demo starts each scene with the default pair buffers and lets them grow while it runs
+   * (every 120 frames). That makes a run depend on readback timing; the demo is interactive, so
+   * it is not reproducible anyway. An application that needs reproducible runs grows between
+   * scenes (TinyNedoWebGPUSolver.growBroadphase).
+   */
+  maybeGrowBroadphase() {
+    if (this.bpGrowing || ++this.bpGrowFrame < 120) return;
+    this.bpGrowFrame = 0;
+    this.bpGrowing = true;
+    const bp = this.broadphase;
+    bp.grow().catch(() => {}).finally(() => { if (this.broadphase === bp) this.bpGrowing = false; });
+  }
+
   /** Pipeline and bind groups for each stage of step_sequence.js (bind groups change with the scene). */
   stepStages() {
     const b = this.bgs;
     return {
       prepare: [this.pPrepare, b.prepare],
-      hashClear: [this.pHashClear, b.hashClear],
-      hashInsert: [this.pHashInsert, b.hashInsert],
-      hashQuery: [this.pHashQuery, b.hashQuery],
-      hashClearEE: [this.pHashClearEE, b.hashClearEE],
-      hashInsertEE: [this.pHashInsertEE, b.hashInsertEE],
-      hashQueryEE: [this.pHashQueryEE, b.hashQueryEE],
-      buildIndirect: [this.pBuildIndirect, [this.bgInd]],
+      ...this.broadphase.stages,
       datInit: [this.pDatInit, b.datInit],
       datVtPred: [this.pDatVtTrunc, b.datVtTrunc],
       datEePred: [this.pDatEeTrunc, b.datEeTrunc],
@@ -1798,6 +1818,7 @@ class TinyNedoDemo {
       tetElastic: [this.pTetElastic, b.tetElastic],
       vtContactGrad: [this.pVtContactGrad, b.vtContactGrad],
       eeContactGrad: [this.pEeContactGrad, b.eeContactGrad],
+      gradResolve: [this.pGradResolve, b.gradResolve],
       nedoReduce: [this.pNedoReduce, b.nedoReduce],
       nedoEncode: [this.pNedoEncode, b.nedoEncode],
       nedoRestrict: [this.pNedoRestrict, b.nedoRestrict],
@@ -1819,7 +1840,129 @@ class TinyNedoDemo {
     };
   }
 
+  smokePointerToDomain(ndcX, ndcY, aspect) {
+    if (!this.smoke) return null;
+    if (this.smoke.mode === "smoke2d") {
+      const halfExtent = 0.88;
+      const u = (ndcX * aspect / halfExtent) * 0.5 + 0.5;
+      const v = (ndcY / halfExtent) * 0.5 + 0.5;
+      if (u < 0 || u > 1 || v < 0 || v > 1) return null;
+      return [u, v, 0.5];
+    }
+    const ray = this.screenRay(ndcX, ndcY, aspect);
+    const center = [0, 0.5, 0];
+    const planeN = vec3Norm(vec3Sub(ray.origin, center));
+    const denom = vec3Dot(ray.dir, planeN);
+    if (Math.abs(denom) < 1e-4) return null;
+    const t = vec3Dot(vec3Sub(center, ray.origin), planeN) / denom;
+    if (t <= 0.05) return null;
+    const hp = vec3Add(ray.origin, vec3Scale(ray.dir, t));
+    const u = Math.max(0.06, Math.min(0.94, hp[0] + 0.5));
+    const v = Math.max(0.06, Math.min(0.94, hp[1]));
+    const w = Math.max(0.06, Math.min(0.94, hp[2] + 0.5));
+    return [u, v, w];
+  }
+
+  beginSmokeDrag(ndcX, ndcY, aspect, shiftKey) {
+    if (!this.smoke) return "orbit";
+    const dom = this.smokePointerToDomain(ndcX, ndcY, aspect);
+    if (this.smoke.mode === "smoke2d") {
+      if (!dom) return "orbit";
+      const dObs = Math.hypot(dom[0] - this.smoke.obs.x, dom[1] - this.smoke.obs.y);
+      if (this.state.mode === "collider" || dObs < this.smoke.obs.r * 1.25) {
+        this._smokeLastDom = dom;
+        return "smoke_obs";
+      }
+      this._smokeLastDom = dom;
+      this.smoke.brush.active = true;
+      this.smoke.brush.x = dom[0];
+      this.smoke.brush.y = dom[1];
+      this.smoke.brush.z = 0.5;
+      this.smoke.brush.vx = 0;
+      this.smoke.brush.vy = 0.8;
+      this.smoke.brush.vz = 0;
+      return "smoke_brush";
+    }
+    // 3D smoke: orbit by default; Drag Collider moves obstacle sphere; Pinch / Shift+drag injects 3D smoke
+    if (this.state.mode === "collider" && dom) {
+      const ray = this.screenRay(ndcX, ndcY, aspect);
+      const obsW = [this.smoke.obs.x - 0.5, this.smoke.obs.y, this.smoke.obs.z - 0.5];
+      const toC = vec3Sub(obsW, ray.origin);
+      const t = vec3Dot(toC, ray.dir);
+      const proj = vec3Add(ray.origin, vec3Scale(ray.dir, t));
+      if (t > 0.1 && vec3Len(vec3Sub(obsW, proj)) <= this.smoke.obs.r * 1.6) {
+        this._smokeLastDom = dom;
+        return "smoke_obs";
+      }
+    }
+    if ((this.state.mode === "pull" || shiftKey) && dom) {
+      this._smokeLastDom = dom;
+      this.smoke.brush.active = true;
+      this.smoke.brush.x = dom[0];
+      this.smoke.brush.y = dom[1];
+      this.smoke.brush.z = dom[2];
+      this.smoke.brush.vx = 0;
+      this.smoke.brush.vy = 0.6;
+      this.smoke.brush.vz = 0;
+      return "smoke_brush";
+    }
+    return "orbit";
+  }
+
+  moveSmokeDrag(ndcX, ndcY, aspect, dragKind) {
+    if (!this.smoke) return;
+    const dom = this.smokePointerToDomain(ndcX, ndcY, aspect);
+    if (!dom) return;
+    const prev = this._smokeLastDom || dom;
+    const dx = dom[0] - prev[0];
+    const dy = dom[1] - prev[1];
+    const dz = dom[2] - prev[2];
+    this._smokeLastDom = dom;
+    if (dragKind === "smoke_obs") {
+      const m = this.smoke.obs.r + 0.04;
+      this.smoke.obs.x = Math.max(m, Math.min(1 - m, dom[0]));
+      this.smoke.obs.y = Math.max(m, Math.min(1 - m, dom[1]));
+      if (this.smoke.mode === "smoke3d") {
+        this.smoke.obs.z = Math.max(m, Math.min(1 - m, dom[2]));
+      }
+    } else if (dragKind === "smoke_brush") {
+      const scale = this.smoke.mode === "smoke3d" ? 28.0 : 55.0;
+      this.smoke.brush.active = true;
+      this.smoke.brush.x = dom[0];
+      this.smoke.brush.y = dom[1];
+      this.smoke.brush.z = dom[2];
+      this.smoke.brush.vx = Math.max(-3.0, Math.min(3.0, dx * scale));
+      this.smoke.brush.vy = Math.max(-3.0, Math.min(3.0, dy * scale + 0.25));
+      this.smoke.brush.vz = Math.max(-3.0, Math.min(3.0, dz * scale));
+    }
+  }
+
+  endSmokeDrag() {
+    if (this.smoke) this.smoke.brush.active = false;
+    this._smokeLastDom = null;
+  }
+
   frame(width, height, forceStep = false) {
+    if (this.smokeActive && this.smoke) {
+      const st = this.state;
+      const doSim = !st.paused || forceStep;
+      const aspect = width / Math.max(height, 1);
+      const { eye } = this.getCameraMatrices(aspect);
+      const fwd = vec3Norm(vec3Sub(this.camera.target, eye));
+      const right = vec3Norm(vec3Cross(fwd, [0, 1, 0]));
+      const up = vec3Cross(right, fwd);
+      const camBasis = { eye, fwd, right, up, tanHalfFov: Math.tan(21 * Math.PI / 180) };
+
+      const enc = this.device.createCommandEncoder();
+      if (doSim) {
+        this.smoke.step(enc, st.iterations, st.windSpeed);
+        st.simTime += 1.0 / 60.0;
+      }
+      this.smoke.render(enc, this.context.getCurrentTexture().createView(), width, height, camBasis, st.wireframe);
+      this.device.queue.submit([enc.finish()]);
+      return;
+    }
+
     this.ensureDepth(width, height);
     const mesh = this.mesh;
     const st = this.state;
@@ -1949,6 +2092,7 @@ class TinyNedoDemo {
     const bulk = mu + mesh.ka * st.stiffScale;
     const slope = (bulk * (1e-10 - 1.0) - mu) / 2e-10;
     const enableEE = st.enableEE && mesh.E > 0 && !hasRods;
+    if (enableEE) this.broadphase.ensureEE(); // before simFields(): it sets the EE capacity
 
     const gust = 1.0 + 0.35 * Math.sin(st.simTime * 2.4);
     const windX = (mesh.defaultWind?.[0] ?? 0) * gust + st.windSpeed * gust;
@@ -1956,13 +2100,14 @@ class TinyNedoDemo {
     const windZ = (mesh.defaultWind?.[2] ?? 0) * gust + st.windSpeed * 0.25 * Math.cos(st.simTime * 1.7);
     const windDrag = Math.max(mesh.defaultWindDrag ?? 0, st.windSpeed > 0.05 ? 0.16 : 0.0);
 
+    const bpf = this.broadphase.simFields();
     const simArr = packUniforms(SIM_PARAMS, {
       num_verts: mesh.N, num_faces: mesh.F, num_hinges: mesh.H, num_edges: mesh.E,
       dt, gravity: 9.81, damping: mesh.damping, mu,
       bulk, stretch_slope: slope, contact_r: mesh.contactR, contact_k: mesh.contactK,
       friction: mesh.friction, friction_eps: 0.01, query_radius: queryRadius, curv_thresh: spinMode,
       pull_target: [st.pullTarget[0], st.pullTarget[1], st.pullTarget[2], st.pullActive ? 55.0 : 0.0],
-      pull_vertex: st.pullVertex, max_vt_pairs: MAX_VT_PAIRS, rest_excl_r2: mesh.restExclR2, hash_table_mask: HASH_TABLE_SIZE - 1,
+      pull_vertex: st.pullVertex, max_vt_pairs: bpf.max_vt_pairs, rest_excl_r2: mesh.restExclR2, hash_table_mask: bpf.hash_table_mask,
       sphere_pos: [sp.x, sp.y, sp.z, sp.r],
       sphere_vel: [sp.vx, sp.vy, sp.vz, mesh.sdfK],
       box_pos: [bx.x, bx.y, bx.z, bx.active ? 1.0 : 0.0],
@@ -1970,7 +2115,7 @@ class TinyNedoDemo {
       box_rot0: [bxR0[0], bxR0[1], bxR0[2], bx.vx],
       box_rot1: [bxR1[0], bxR1[1], bxR1[2], bx.vy],
       box_rot2: [bxR2[0], bxR2[1], bxR2[2], bx.vz],
-      ee_params: [MAX_EE_PAIRS, enableEE ? 1 : 0, 0, hasPinTargets ? 1 : 0],
+      ee_params: [bpf.max_ee_pairs, enableEE ? 1 : 0, 0, hasPinTargets ? 1 : 0],
       wind_vec: [windX, windY, windZ, windDrag],
       aniso_params: [1.0, 1.0, 0.35, 0.0],
     });
@@ -2071,14 +2216,17 @@ class TinyNedoDemo {
     };
 
     if (doSim) {
+      if (this.bpVersion !== this.broadphase.version) this.bindPairPasses();
+      this.maybeGrowBroadphase();
       // The solver step is shared with engine.js (step_sequence.js); the demo-only stages
       // (GPU rigid bodies, voxel SDF obstacles, rods, tearing) go in through its hooks.
       encodeSubsteps(cpass, this.stepStages(), {
         verts: mesh.N, faces: mesh.F, hinges: mesh.H, edges: mesh.E, tets: mesh.T, clusters: mesh.C,
         supers: this.isV3 ? mesh.S2 : 0, substeps, iterations,
-        broadphaseEvery: 0, enableEE, indirect: this.indirectBuf,
+        broadphaseEvery: 0, buckets: this.broadphase.tableSize, enableEE, indirect: this.indirectBuf,
+        rebuildArgs: this.broadphase.rebuildArgs,
       }, {
-        afterPredict: (run) => {
+        beforeDat: (run) => {
           if (hasGpuRigid) run(this.pRigidProject, this.bgs.rigidProject, wgV);
           if (hasVoxelSdf) run(this.pVoxelSdfProject, this.bgs.voxelProject, wgV);
         },
@@ -2091,10 +2239,6 @@ class TinyNedoDemo {
             run(this.pRigidCouple, this.bgs.rigidCouple, wgV);
           }
           if (hasVoxelSdf) run(this.pVoxelSdfGrad, this.bgs.voxelGrad, wgV);
-        },
-        afterApply: (run) => {
-          if (hasGpuRigid) run(this.pRigidProject, this.bgs.rigidProject, wgV);
-          if (hasVoxelSdf) run(this.pVoxelSdfProject, this.bgs.voxelProject, wgV);
         },
         afterSubstep: (run) => {
           if (hasGpuRigid) run(this.pRigidIntegrate, this.bgs.rigidIntegrate, 1);
@@ -2281,7 +2425,10 @@ async function boot() {
     return;
   }
 
-  const [physics, tet, nedo, superV3, rigid, voxel, bakeSdf, tear, rod, dat, upsample, normals, render, ppoPolicy] = await Promise.all([
+  const [
+    physics, tet, nedo, superV3, rigid, voxel, bakeSdf, tear, rod, dat, upsample, normals, render,
+    smokeSim, smokeRender, ppoPolicy, smokeWeightBytes,
+  ] = await Promise.all([
     fetch("./shaders/physics_grad.wgsl", noCache).then((r) => r.text()),
     fetch("./shaders/tet_grad.wgsl", noCache).then((r) => r.text()),
     fetch(nedoShaderUrl, noCache).then((r) => r.text()),
@@ -2295,13 +2442,18 @@ async function boot() {
     fetch("./shaders/upsample_cage.wgsl", noCache).then((r) => r.text()),
     fetch("./shaders/normals.wgsl", noCache).then((r) => r.text()),
     fetch("./shaders/render.wgsl", noCache).then((r) => r.text()),
+    fetch("./shaders/smoke_sim.wgsl", noCache).then((r) => (r.ok ? r.text() : null)).catch(() => null),
+    fetch("./shaders/smoke_render.wgsl", noCache).then((r) => (r.ok ? r.text() : null)).catch(() => null),
     fetch("./weights/ppo_fold_policy.json", noCache).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+    fetch(`./weights/tiny_nedo_v3_smoke_joint_w32.${ext}.bin`, noCache)
+      .then((r) => (r.ok ? r.arrayBuffer() : null))
+      .catch(() => null),
   ]);
 
   const demo = new TinyNedoDemo(
     device, context, format,
-    { physics, tet, nedo, superV3, rigid, voxel, bakeSdf, tear, rod, dat, upsample, normals, render },
-    weightBytes, hasF16, isV3, ppoPolicy,
+    { physics, tet, nedo, superV3, rigid, voxel, bakeSdf, tear, rod, dat, upsample, normals, render, smokeSim, smokeRender },
+    weightBytes, hasF16, isV3, ppoPolicy, smokeWeightBytes,
   );
   window.__tinyNedoDemo = demo;
 
@@ -2351,6 +2503,10 @@ async function boot() {
     dragging = true; lastX = e.clientX; lastY = e.clientY;
     const aspect = canvas.width / Math.max(canvas.height, 1);
     const [nx, ny] = toNdc(e);
+    if (demo.smokeActive) {
+      dragMode = e.button === 0 ? demo.beginSmokeDrag(nx, ny, aspect, e.shiftKey) : "orbit";
+      return;
+    }
     if (e.button === 0 && demo.state.mode === "collider") {
       dragMode = demo.beginColliderDrag(nx, ny, aspect) ? "collider" : "orbit";
     } else if (e.button === 0 && (demo.state.mode === "pull" || e.shiftKey)) {
@@ -2363,7 +2519,10 @@ async function boot() {
   canvas.addEventListener("pointermove", (e) => {
     if (!dragging) return;
     const aspect = canvas.width / Math.max(canvas.height, 1);
-    if (dragMode === "collider") {
+    if (dragMode === "smoke_obs" || dragMode === "smoke_brush") {
+      const [nx, ny] = toNdc(e);
+      demo.moveSmokeDrag(nx, ny, aspect, dragMode);
+    } else if (dragMode === "collider") {
       const [nx, ny] = toNdc(e);
       demo.moveColliderDrag(nx, ny, aspect);
     } else if (dragMode === "pull") {
@@ -2376,7 +2535,7 @@ async function boot() {
       demo.camera.pitch = Math.max(0.06, Math.min(1.45, demo.camera.pitch + dy * 0.006));
     }
   });
-  const endDrag = () => { dragging = false; demo.endPull(); demo.endColliderDrag(); };
+  const endDrag = () => { dragging = false; demo.endPull(); demo.endColliderDrag(); demo.endSmokeDrag(); };
   canvas.addEventListener("pointerup", endDrag);
   canvas.addEventListener("pointercancel", endDrag);
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
@@ -2399,6 +2558,13 @@ async function boot() {
   };
 
   const updateMeshBadge = () => {
+    if (demo.smokeActive && demo.smoke?.grid) {
+      const g = demo.smoke.grid;
+      const kind = g.is3d ? `${g.nx}³ 3D Volumetric` : `${g.nx}×${g.ny} 2D Eulerian`;
+      statMesh.textContent = `${g.N.toLocaleString()} cells (${g.C}/${g.S2} cl) · ${kind}`;
+      syncUpsampleBtn();
+      return;
+    }
     const m = demo.mesh;
     const rendTris = m.rods ? Math.floor(m.rods.ribbonVertCount / 3) : (demo.state.upsample ? m.fineF : m.F);
     const extraStr = m.T > 0 ? ` · ${m.T.toLocaleString()} tets` : (m.rods ? ` · ${m.rods.numStrands} strands` : "");
@@ -2582,8 +2748,13 @@ async function boot() {
       const fps = 1000 / emaDt;
       statFps.textContent = `${fps.toFixed(1)} FPS`;
       statMs.textContent = `${emaDt.toFixed(1)} ms (${encodeMs.toFixed(2)} ms JS)`;
-      const eeTag = demo.state.enableEE ? "VT+EE" : "VT";
-      statSim.textContent = `${demo.state.substeps}×1/${demo.state.substeps * 60}s · ${demo.state.iterations} iters · ${eeTag}`;
+      if (demo.smokeActive) {
+        const nIt = Math.max(4, Math.min(demo.state.iterations, 20));
+        statSim.textContent = `1×60Hz · ${nIt} iters · Tiny-NeDO v3 Poisson (26.8 KB)`;
+      } else {
+        const eeTag = demo.state.enableEE ? "VT+EE" : "VT";
+        statSim.textContent = `${demo.state.substeps}×1/${demo.state.substeps * 60}s · ${demo.state.iterations} iters · ${eeTag}`;
+      }
       statTime.textContent = `t = ${demo.state.simTime.toFixed(2)} s`;
     }
     requestAnimationFrame(tick);

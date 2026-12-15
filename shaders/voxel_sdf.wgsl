@@ -19,17 +19,31 @@ struct VoxelSdfParams {
 @group(0) @binding(3) var<storage, read> pos_curr: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> candidate: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> vel_curr: array<vec4<f32>>;
-@group(0) @binding(6) var<storage, read_write> grad_u32: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> grad_acc: array<atomic<u32>>; // 8 u32 per vertex
+@group(0) @binding(7) var<storage, read_write> proposal: array<vec4<f32>>;
 
-fn atomicAddF32_v(idx: u32, delta: f32) {
-    if (delta == 0.0) { return; }
-    var old_bits = atomicLoad(&grad_u32[idx]);
-    loop {
-        let new_bits = bitcast<u32>(bitcast<f32>(old_bits) + delta);
-        let res = atomicCompareExchangeWeak(&grad_u32[idx], old_bits, new_bits);
-        if (res.exchanged) { break; }
-        old_bits = res.old_value;
+// Fixed-point gradient scatter, the same as grad_fix_add in physics_grad.wgsl (which
+// explains it): grad_acc holds 8 u32 per vertex (lo.xyz, flags, hi.xyz, unused), and
+// grad_resolve adds the exact sum to the vertex term after every scatter of the iteration.
+const GRAD_FIX_LIMIT_v: f32 = 16777216.0;
+
+fn grad_fix_add_v(word: u32, c: f32) {
+    if (c == 0.0) { return; }
+    let m = abs(c);
+    if (!(m < GRAD_FIX_LIMIT_v)) {
+        atomicOr(&grad_acc[(word & ~7u) + 3u], 1u);
+        return;
     }
+    let hm = floor(m);
+    var lo = u32(round((m - hm) * 4294967296.0));
+    var hi = u32(hm);
+    if (c < 0.0) {
+        hi = ~hi + select(0u, 1u, lo == 0u);
+        lo = 0u - lo;
+    }
+    let old = atomicAdd(&grad_acc[word], lo);
+    let dh = hi + select(0u, 1u, old > ~lo);
+    if (dh != 0u) { atomicAdd(&grad_acc[word + 4u], dh); }
 }
 
 @compute @workgroup_size(64)
@@ -62,10 +76,10 @@ fn voxel_sdf_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
         g += (vsdf.contact.z * load * dpsi / s) * u_t;
     }
 
-    let base = i * 4u;
-    atomicAddF32_v(base + 0u, g.x);
-    atomicAddF32_v(base + 1u, g.y);
-    atomicAddF32_v(base + 2u, g.z);
+    let base = i * 8u;
+    grad_fix_add_v(base + 0u, g.x);
+    grad_fix_add_v(base + 1u, g.y);
+    grad_fix_add_v(base + 2u, g.z);
 }
 
 @compute @workgroup_size(64)
@@ -74,7 +88,7 @@ fn voxel_sdf_project(@builtin(global_invocation_id) gid: vec3<u32>) {
     let nverts = u32(vsdf.contact.w);
     if (vsdf.bmin.w < 0.5 || i >= nverts || vel_curr[i].w > 0.5) { return; }
 
-    let p = candidate[i].xyz;
+    let p = candidate[i].xyz + proposal[i].xyz;
     let uvw = (p - vsdf.bmin.xyz) * vsdf.inv_size.xyz;
     if (any(uvw < vec3<f32>(0.01)) || any(uvw > vec3<f32>(0.99))) { return; }
 
@@ -82,7 +96,7 @@ fn voxel_sdf_project(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (s4.w < 0.0) {
         let n_len = length(s4.xyz);
         if (n_len > 1.0e-5) {
-            candidate[i] = vec4<f32>(p - s4.w * (s4.xyz / n_len), candidate[i].w);
+            proposal[i] = vec4<f32>(proposal[i].xyz - s4.w * (s4.xyz / n_len), proposal[i].w);
         }
     }
 }
