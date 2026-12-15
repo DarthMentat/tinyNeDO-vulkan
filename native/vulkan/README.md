@@ -324,25 +324,34 @@ was not measured on this SIMD16 Intel host.
 
 ### RTX 4090 and integrated Radeon, fixed-point scatter
 
-`bench_vulkan` full-step GPU times in ms, before and after tiled updates.
-The baseline includes the upstream self-contact changes and the removal of
-the obsolete float-atomic requirement on Radeon. The synthetic grid uses
-two levels, two substeps and eight iterations per substep; these are medians
-of 15 rotating-order samples after three warmups, not rendered frame times.
+`bench_vulkan` full-step GPU time in ms, before → after tiled updates and
+contact-search optimizations. The baseline is `008b7d2` on NVIDIA and
+`8644bee` on Radeon (same shaders, obsolete float-atomic requirement removed).
+The optimized build (`d690e02`) uses the full measured contact extent, even
+where the baseline capped it.
+
+The synthetic grid uses two levels, two substeps and eight iterations per
+substep. Each run takes the median of 15 samples per backend after three
+warmups, rotating backend order. The baseline is one run; optimized times
+average two run medians with the comparison order reversed. These are
+simulation times, not rendered frame times.
 
 | GPU / grid | Repo GLSL | Scalar FP16 | CoopMat | CoopMat2 |
 | --- | ---: | ---: | ---: | ---: |
-| RTX 4090 / 64×64 | 2.16 → 1.70 | 1.96 → 1.72 | 1.52 → 1.36 | 1.51 → 1.35 |
-| RTX 4090 / 128×128 | 3.48 → 3.02 | 3.35 → 3.02 | 2.54 → 2.38 | 2.52 → 2.38 |
-| RTX 4090 / 256×256 | 10.40 → 9.16 | 10.08 → 9.26 | 8.42 → 7.31 | 8.35 → 7.28 |
-| Ryzen 9 7950X iGPU / 64×64 | 48.53 → 10.82 | 37.05 → 11.44 | — | — |
-| Ryzen 9 7950X iGPU / 128×128 | 198.61 → 48.28 | 142.37 → 51.81 | — | — |
-| Ryzen 9 7950X iGPU / 256×256 | 877.59 → 278.89 | 646.95 → 298.42 | — | — |
+| RTX 4090 / 64×64 | 2.16 → 1.53 | 1.96 → 1.55 | 1.52 → 1.19 | 1.51 → 1.19 |
+| RTX 4090 / 128×128 | 3.48 → 2.52 | 3.35 → 2.51 | 2.54 → 1.88 | 2.52 → 1.89 |
+| RTX 4090 / 181×181 | 5.59 → 3.91 | 5.42 → 3.98 | 4.39 → 2.85 | 4.37 → 2.84 |
+| RTX 4090 / 256×256 | 10.40 → 7.21 | 10.08 → 7.32 | 8.42 → 5.37 | 8.35 → 5.31 |
+| Ryzen 9 7950X iGPU / 64×64 | 48.53 → 10.35 | 37.05 → 10.98 | — | — |
+| Ryzen 9 7950X iGPU / 128×128 | 198.61 → 41.59 | 142.37 → 45.01 | — | — |
+| Ryzen 9 7950X iGPU / 181×181 | 413.13 → 88.48 | 298.42 → 97.51 | — | — |
+| Ryzen 9 7950X iGPU / 256×256 | 877.59 → 200.26 | 646.95 → 221.02 | — | — |
 
 NVIDIA 580.159.03 used staged device-local storage; RADV RAPHAEL_MENDOCINO
-(Mesa 25.2.8) used mapped UMA. At 256×256, `--profile` showed the CoopMat2
-update falling from 1.91 to 0.84 ms and the Radeon scalar update from 428.55
-to 82.91 ms. Broadphase alone took 3.63 and 140.35 ms respectively. All six
+(Mesa 25.2.8) used mapped UMA. At 256×256, `--profile` showed the RTX 4090
+CoopMat2 update falling from 1.91 to 0.84 ms and broadphase from 3.62 to
+1.65 ms. On Radeon scalar FP16, the update fell from 428.55 to 82.87 ms
+and broadphase from 141.01 to 62.93 ms. All six
 conformance scenes matched the corresponding pre-optimization result bytes
 on each tested backend. Auto still measures the local GPU; the fastest
 matrix tile is not universal.
