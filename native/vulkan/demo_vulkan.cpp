@@ -30,7 +30,8 @@
 #define VK_CHECK(x) do { \
     VkResult err__ = (x); \
     if (err__ != VK_SUCCESS) { \
-        std::fprintf(stderr, "Vulkan error %d at %s:%d\n", (int)err__, __FILE__, __LINE__); \
+        std::fprintf(stderr, "Vulkan error %d%s at %s:%d\n", (int)err__, \
+            err__ == VK_ERROR_SURFACE_LOST_KHR ? " (presentation surface lost)" : "", __FILE__, __LINE__); \
         std::exit(1); \
     } \
 } while (0)
@@ -743,24 +744,34 @@ int main(int argc, char** argv) {
     };
 
     auto createSwapchain = [&](bool wantVsync) {
-        vkDeviceWaitIdle(device);
+        VK_CHECK(vkDeviceWaitIdle(device));
         destroySwapchainResources();
 
         VkSurfaceCapabilitiesKHR caps;
-        vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &caps);
+        VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &caps));
         uint32_t fmtCount = 0;
-        vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &fmtCount, nullptr);
+        VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &fmtCount, nullptr));
         std::vector<VkSurfaceFormatKHR> fmts(fmtCount);
-        vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &fmtCount, fmts.data());
+        if (fmtCount) VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &fmtCount, fmts.data()));
+        fmts.resize(fmtCount);
+        if (fmts.empty()) {
+            std::fprintf(stderr, "No Vulkan surface formats available for %s.\n", devProps.deviceName);
+            std::exit(1);
+        }
         VkSurfaceFormatKHR chosen = fmts[0];
         for (auto f : fmts)
             if (f.format == VK_FORMAT_B8G8R8A8_UNORM && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { chosen = f; break; }
         swapFmt = chosen.format;
 
         uint32_t pmCount = 0;
-        vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surface, &pmCount, nullptr);
+        VK_CHECK(vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surface, &pmCount, nullptr));
         std::vector<VkPresentModeKHR> pms(pmCount);
-        vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surface, &pmCount, pms.data());
+        if (pmCount) VK_CHECK(vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surface, &pmCount, pms.data()));
+        pms.resize(pmCount);
+        if (pms.empty()) {
+            std::fprintf(stderr, "No Vulkan presentation modes available for %s.\n", devProps.deviceName);
+            std::exit(1);
+        }
         VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
         if (!wantVsync) {
             for (auto m : pms) if (m == VK_PRESENT_MODE_IMMEDIATE_KHR) { presentMode = m; break; }
@@ -2080,6 +2091,9 @@ int main(int argc, char** argv) {
         pi.pSwapchains = &swapchain;
         pi.pImageIndices = &imgIdx;
         VkResult pres = vkQueuePresentKHR(queue, &pi);
+        if (pres != VK_SUCCESS && pres != VK_ERROR_OUT_OF_DATE_KHR && pres != VK_SUBOPTIMAL_KHR) {
+            VK_CHECK(pres);
+        }
         if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR || st.fbResized) {
             st.fbResized = false;
             createSwapchain(st.vsync);
