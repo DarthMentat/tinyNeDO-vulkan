@@ -120,6 +120,7 @@ struct BufferTransfer {
     VkBuffer src;
     VkDeviceSize size;
     VkDeviceSize srcOffset = 0;
+    VkDeviceSize dstOffset = 0;
 };
 
 struct TinyNedoVulkanSolver {
@@ -289,21 +290,22 @@ static void waitPending(TinyNedoVulkanSolver* s) {
     s->submissionPending = false;
 }
 
-static void writeBuf(TinyNedoVulkanSolver* s, const VkBuf& b, const void* data, VkDeviceSize size) {
+static void writeBuf(TinyNedoVulkanSolver* s, const VkBuf& b, const void* data, VkDeviceSize size,
+                     VkDeviceSize dstOffset = 0) {
     waitPending(s);
     if (size == 0) return;
-    if (size > b.size || size % 4u != 0u) {
+    if (dstOffset > b.size || size > b.size - dstOffset || (size | dstOffset) % 4u != 0u) {
         std::fprintf(stderr, "Invalid Vulkan buffer upload size: %llu (capacity %llu); transfers require 4-byte alignment.\n",
             static_cast<unsigned long long>(size), static_cast<unsigned long long>(b.size));
         std::abort();
     }
     if (b.mapped) {
-        std::memcpy(b.mapped, data, size);
+        std::memcpy(static_cast<uint8_t*>(b.mapped) + dstOffset, data, size);
     } else {
         VkDeviceSize offset = s->uploadBytes.size();
         s->uploadBytes.resize(size_t(offset + size));
         std::memcpy(s->uploadBytes.data() + offset, data, size);
-        s->transfers.push_back({BufferTransfer::Upload, b.buf, VK_NULL_HANDLE, size, offset});
+        s->transfers.push_back({BufferTransfer::Upload, b.buf, VK_NULL_HANDLE, size, offset, dstOffset});
     }
 }
 
@@ -320,13 +322,14 @@ static void clearBuf(TinyNedoVulkanSolver* s, const VkBuf& b, VkDeviceSize size 
     else s->transfers.push_back({BufferTransfer::Clear, b.buf, VK_NULL_HANDLE, size});
 }
 
-static void copyBuf(TinyNedoVulkanSolver* s, const VkBuf& dst, const VkBuf& src, VkDeviceSize size) {
-    if (size > dst.size || size > src.size || size % 4u != 0u) {
+static void copyBuf(TinyNedoVulkanSolver* s, const VkBuf& dst, const VkBuf& src, VkDeviceSize size,
+                    VkDeviceSize srcOffset = 0) {
+    if (size > dst.size || srcOffset > src.size || size > src.size - srcOffset || (size | srcOffset) % 4u != 0u) {
         std::fprintf(stderr, "Invalid Vulkan buffer copy size: %llu; check capacities and 4-byte alignment.\n",
             static_cast<unsigned long long>(size));
         std::abort();
     }
-    s->transfers.push_back({BufferTransfer::Copy, dst.buf, src.buf, size});
+    s->transfers.push_back({BufferTransfer::Copy, dst.buf, src.buf, size, srcOffset});
 }
 
 static VkBuf createBuf(TinyNedoVulkanSolver* s, VkDeviceSize size, VkBufferUsageFlags usage, const void* data = nullptr) {
@@ -343,6 +346,12 @@ static VkBuf createBuf(TinyNedoVulkanSolver* s, VkDeviceSize size, VkBufferUsage
     clearBuf(s, b);
     if (data) writeBuf(s, b, data, size);
     return b;
+}
+
+static void destroyStorageBuf(TinyNedoVulkanSolver* s, VkBuf& b) {
+    s->storageBytes -= b.size;
+    if (b.mapped) s->mappedStorageBytes -= b.size;
+    destroyBuf(s->dev, b);
 }
 
 static void submitCommands(TinyNedoVulkanSolver* s, VkCommandBuffer compute = VK_NULL_HANDLE,
@@ -373,7 +382,7 @@ static void submitCommands(TinyNedoVulkanSolver* s, VkCommandBuffer compute = VK
         for (const auto& t : s->transfers) {
             if (t.kind == BufferTransfer::Clear) vkCmdFillBuffer(s->cmdTransfer, t.dst, 0, t.size, 0);
             else {
-                VkBufferCopy region{t.srcOffset, 0, t.size};
+                VkBufferCopy region{t.srcOffset, t.dstOffset, t.size};
                 VkBuffer src = t.kind == BufferTransfer::Upload ? s->uploadBuffer.buf : t.src;
                 vkCmdCopyBuffer(s->cmdTransfer, src, t.dst, 1, &region);
             }
@@ -404,7 +413,8 @@ static void submitCommands(TinyNedoVulkanSolver* s, VkCommandBuffer compute = VK
     if (wait) waitPending(s);
 }
 
-static void readBuf(TinyNedoVulkanSolver* s, const VkBuf& src, void* data, VkDeviceSize size) {
+static void readBuf(TinyNedoVulkanSolver* s, const VkBuf& src, void* data, VkDeviceSize size,
+                    VkDeviceSize srcOffset = 0) {
     waitPending(s);
     if (size == 0) return;
     if (s->readbackBuffer.size < size) {
@@ -413,7 +423,7 @@ static void readBuf(TinyNedoVulkanSolver* s, const VkBuf& src, void* data, VkDev
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true);
     }
-    copyBuf(s, s->readbackBuffer, src, size);
+    copyBuf(s, s->readbackBuffer, src, size, srcOffset);
     submitCommands(s);
     std::memcpy(data, s->readbackBuffer.mapped, size);
 }
@@ -1249,7 +1259,7 @@ static void makeBroadphaseType(TinyNedoVulkanSolver* s, bool ee) {
     VkBufferUsageFlags SSBO = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     VkBuf table = createBuf(s, (2u * s->hashTableSize + BP_STATE_WORDS) * 4u, SSBO);
     float hlim = ee ? s->eeHLimit : s->vtHLimit;
-    std::memcpy(static_cast<uint32_t*>(table.mapped) + 2u * s->hashTableSize + BP_S_HLIM, &hlim, 4);
+    writeBuf(s, table, &hlim, sizeof(hlim), VkDeviceSize(2u * s->hashTableSize + BP_S_HLIM) * 4u);
     (ee ? s->bEeTable : s->bVtTable) = table;
     (ee ? s->bEeCells : s->bVtCells) = createBuf(s, VkDeviceSize(elements) * 32u, SSBO);
     (ee ? s->bEeElems : s->bVtElems) = createBuf(s, VkDeviceSize(elements) * 32u, SSBO);
@@ -1270,7 +1280,7 @@ static void writeStorageDescriptor(VkDevice dev, const ComputePipe& cp, uint32_t
 
 // After ensureEE or a grow replaced broadphase buffers: rebinds them, and drops the recorded step
 // command buffers that bound the old ones (they are recorded again on the next step). Only called
-// between steps; every step waits for its fence, so no command buffer is pending.
+// between steps after waiting for any pending submission.
 static void bindBroadphaseBuffers(TinyNedoVulkanSolver* s) {
     const VkBuf& ph = s->bBpPlaceholder;
     auto ee = [&](const VkBuf& b) -> const VkBuf& { return s->eeReady ? b : ph; };
@@ -2396,11 +2406,12 @@ static uint64_t broadphaseBytes(const TinyNedoVulkanSolver* s) {
     return n;
 }
 
-static void readPairStats(const VkBuf& table, uint32_t stateOffset, uint32_t capacity, TinyNedoVulkanPairStats* out) {
+static void readPairStats(TinyNedoVulkanSolver* s, const VkBuf& table, uint32_t stateOffset,
+                          uint32_t capacity, TinyNedoVulkanPairStats* out) {
     std::memset(out, 0, sizeof(*out));
     out->capacity = capacity;
-    if (!table.mapped) return;
-    const uint32_t* st = static_cast<const uint32_t*>(table.mapped) + stateOffset;
+    uint32_t st[BP_STATE_WORDS];
+    readBuf(s, table, st, sizeof(st), VkDeviceSize(stateOffset) * 4u);
     out->max_total = st[BP_S_MAX_TOTAL];
     out->overflows = st[BP_S_OVERFLOWS];
     out->broadphases = st[BP_S_BROADPHASES];
@@ -2412,11 +2423,11 @@ static void readPairStats(const VkBuf& table, uint32_t stateOffset, uint32_t cap
 void tinynedo_vulkan_read_broadphase_stats(TinyNedoVulkanSolver* s, TinyNedoVulkanBroadphaseStats* out) {
     std::memset(out, 0, sizeof(*out));
     if (!s) return;
-    vkQueueWaitIdle(s->queue);
+    VK_CHECK(vkQueueWaitIdle(s->queue));
     out->table_size = s->hashTableSize;
     out->bytes = broadphaseBytes(s);
-    readPairStats(s->bVtTable, 2u * s->hashTableSize, s->maxVtPairs, &out->vt);
-    if (s->eeReady) readPairStats(s->bEeTable, 2u * s->hashTableSize, s->maxEePairs, &out->ee);
+    readPairStats(s, s->bVtTable, 2u * s->hashTableSize, s->maxVtPairs, &out->vt);
+    if (s->eeReady) readPairStats(s, s->bEeTable, 2u * s->hashTableSize, s->maxEePairs, &out->ee);
 }
 
 int tinynedo_vulkan_grow_broadphase(TinyNedoVulkanSolver* s) {
@@ -2431,14 +2442,14 @@ int tinynedo_vulkan_grow_broadphase(TinyNedoVulkanSolver* s) {
     bool grew = false;
     VkBufferUsageFlags SSBO = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     if (uint32_t vt = target(st.vt)) {
-        destroyBuf(s->dev, s->bVtPairs);
+        destroyStorageBuf(s, s->bVtPairs);
         s->maxVtPairs = vt;
         s->bVtPairs = createBuf(s, VkDeviceSize(vt) * 8u, SSBO);
         grew = true;
     }
     if (s->eeReady) {
         if (uint32_t ee = target(st.ee)) {
-            destroyBuf(s->dev, s->bEePairs);
+            destroyStorageBuf(s, s->bEePairs);
             s->maxEePairs = ee;
             s->bEePairs = createBuf(s, VkDeviceSize(ee) * 8u, SSBO);
             grew = true;

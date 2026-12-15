@@ -254,6 +254,104 @@ static bool testStorageTransfers(const TinyNedoVulkanMeshDesc& desc, const char*
     return ok;
 }
 
+static bool testBroadphaseStorage(const char* weights, const char* spv) {
+    // Disjoint, pinned triangles within query range force both pair buffers to overflow.
+    constexpr uint32_t f = 384, n = f * 3;
+    std::vector<float> positions(n * 4, 0.0f), rest(n * 4, 0.0f), pinned(n, 1.0f);
+    std::vector<float> dm(f * 4, 0.0f), area(f, 5e-9f);
+    std::vector<uint32_t> faces(f * 4, 0u), edges(f * 2), row(n + 1), neighbors(n), clusters(n, 0u);
+    for (uint32_t t = 0; t < f; ++t) {
+        for (uint32_t v = 0; v < 3; ++v) {
+            uint32_t i = t * 3 + v;
+            positions[i * 4] = float(t % 16) * 0.0003f + (v == 1 ? 0.0001f : 0.0f);
+            positions[i * 4 + 1] = 1.0f + float(t / 16) * 0.0003f;
+            positions[i * 4 + 2] = v == 2 ? 0.0001f : 0.0f;
+            positions[i * 4 + 3] = 1.0f;
+            faces[t * 4 + v] = i;
+            row[i] = neighbors[i] = i;
+        }
+        edges[t * 2] = t * 3;
+        edges[t * 2 + 1] = t * 3 + 1;
+        dm[t * 4] = dm[t * 4 + 3] = 10000.0f;
+    }
+    row[n] = n;
+    rest = positions;
+    for (uint32_t i = 0; i < n; ++i) rest[i * 4 + 3] = float(i / 3);
+    uint32_t coarseRow[2] = {0, 1}, coarseNeighbor = 0;
+    float clusterInv = 1.0f / float(n);
+    TinyNedoVulkanMeshDesc desc{};
+    desc.num_verts = n; desc.num_faces = f; desc.num_edges = f; desc.num_clusters = 1;
+    desc.positions = positions.data(); desc.rest_pos = rest.data(); desc.pinned = pinned.data();
+    desc.faces = faces.data(); desc.edges = edges.data(); desc.face_dm_inv = dm.data(); desc.face_area = area.data();
+    desc.csr_row_ptr = row.data(); desc.csr_neighbors = neighbors.data(); desc.csr_nnz = n;
+    desc.cluster_id = clusters.data(); desc.cluster_inv_size = &clusterInv;
+    desc.coarse_row_ptr = coarseRow; desc.coarse_neighbors = &coarseNeighbor; desc.coarse_nnz = 1;
+    auto* solver = tinynedo_vulkan_create(&desc, weights, spv);
+    if (!solver) return false;
+
+    TinyNedoVulkanMemoryInfo initialMemory{};
+    tinynedo_vulkan_memory_info(solver, &initialMemory);
+    TinyNedoVulkanBroadphaseStats initial{};
+    tinynedo_vulkan_read_broadphase_stats(solver, &initial);
+    bool ok = initial.vt.capacity > 0 && initial.vt.broadphases == 0 &&
+        initial.ee.capacity == 0 && initial.ee.broadphases == 0 &&
+        std::fabs(initial.vt.half_extent_limit - 0.0002f) < 1e-7f;
+    ok &= tinynedo_vulkan_grow_broadphase(solver) == 0;
+
+    TinyNedoVulkanStepParams p{};
+    p.substeps = p.iterations = 1;
+    p.dt = 1.0f / 60.0f;
+    p.floor_y = -100.0f;
+    p.query_radius = 0.02f;
+    p.pull_vertex = 0xffffffffu;
+    p.mode = TINYNEDO_VK_MODE_SCALAR_F16;
+    tinynedo_vulkan_step_async(solver, &p);
+    TinyNedoVulkanBroadphaseStats vt{};
+    tinynedo_vulkan_read_broadphase_stats(solver, &vt);
+    ok &= vt.vt.max_total == n * (f - 1) && vt.vt.overflows > 0 && vt.vt.broadphases > 0 &&
+        vt.ee.capacity == 0 && vt.vt.over_limit == 0;
+    ok &= tinynedo_vulkan_grow_broadphase(solver) == 1;
+    TinyNedoVulkanBroadphaseStats vtGrown{};
+    tinynedo_vulkan_read_broadphase_stats(solver, &vtGrown);
+    ok &= vtGrown.vt.capacity == 2 * vt.vt.max_total;
+
+    // Enable lazy EE allocation while a previous step is still pending.
+    tinynedo_vulkan_step_async(solver, &p);
+    p.ee_enabled = 1;
+    tinynedo_vulkan_step_async(solver, &p);
+    TinyNedoVulkanBroadphaseStats ee{};
+    tinynedo_vulkan_read_broadphase_stats(solver, &ee);
+    ok &= ee.ee.max_total == f * (f - 1) / 2 && ee.ee.overflows > 0 &&
+        ee.ee.broadphases > 0 && ee.ee.over_limit == 0 &&
+        std::fabs(ee.ee.half_extent_limit - 0.0002f) < 1e-7f;
+    ok &= ee.vt.overflows == vt.vt.overflows;
+    ok &= tinynedo_vulkan_grow_broadphase(solver) == 1;
+    TinyNedoVulkanBroadphaseStats grown{};
+    tinynedo_vulkan_read_broadphase_stats(solver, &grown);
+    ok &= grown.ee.capacity == 2 * ee.ee.max_total && grown.vt.capacity == vtGrown.vt.capacity;
+    tinynedo_vulkan_step_async(solver, &p);
+    TinyNedoVulkanProfile profile{};
+    tinynedo_vulkan_profile_step(solver, &p, &profile);
+    TinyNedoVulkanBroadphaseStats final{};
+    tinynedo_vulkan_read_broadphase_stats(solver, &final);
+    TinyNedoVulkanMemoryInfo finalMemory{};
+    tinynedo_vulkan_memory_info(solver, &finalMemory);
+    ok &= final.vt.overflows == vt.vt.overflows && final.ee.overflows == ee.ee.overflows &&
+        final.vt.broadphases > vt.vt.broadphases && final.ee.broadphases > ee.ee.broadphases &&
+        final.vt.half_extent_limit == initial.vt.half_extent_limit && final.ee.half_extent_limit == ee.ee.half_extent_limit &&
+        finalMemory.device_local_bytes - initialMemory.device_local_bytes == final.bytes - initial.bytes;
+    const char* policy = std::getenv("TINYNEDO_VK_MEMORY");
+    if (policy && std::strcmp(policy, "device") == 0) ok &= finalMemory.mapped_storage_bytes == 0;
+    if (initialMemory.mapped_storage_bytes == initialMemory.device_local_bytes)
+        ok &= finalMemory.mapped_storage_bytes == finalMemory.device_local_bytes;
+    ok &= tinynedo_vulkan_grow_broadphase(solver) == 0;
+    ok &= std::memcmp(tinynedo_vulkan_get_pos_ptr(solver), positions.data(), positions.size() * sizeof(float)) == 0;
+    std::printf("[%s] Broadphase storage/lazy EE/overflow/grow: VT %u -> %u, EE %u -> %u\n",
+        ok ? "PASS" : "FAIL", initial.vt.capacity, final.vt.capacity, ee.ee.capacity, final.ee.capacity);
+    tinynedo_vulkan_destroy(solver);
+    return ok;
+}
+
 static bool testMatrixTileTails(const char* weights, const char* spv, bool storageOnly) {
     bool ok = true;
     for (uint32_t n : {1u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 1023u, 1024u, 1025u}) {
@@ -449,6 +547,7 @@ int main(int argc, char** argv) {
     }
 
     bool allOk = true;
+    allOk &= testBroadphaseStorage(weights, spv);
     if (storageOnly) {
         allOk = testMatrixTileTails(weights, spv, true);
         std::printf("\n=== STORAGE SUITE: %s ===\n", allOk ? "ALL PASSED" : "FAILED");
