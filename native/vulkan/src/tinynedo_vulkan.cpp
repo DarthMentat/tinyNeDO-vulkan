@@ -1046,28 +1046,13 @@ static bool selectComputePhysicalDevice(VkInstance inst, VkPhysicalDevice& outPh
         }
         if (qf == UINT32_MAX) continue;
 
-        uint32_t extCnt = 0;
-        if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &extCnt, nullptr) != VK_SUCCESS) continue;
-        std::vector<VkExtensionProperties> exts(extCnt);
-        if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &extCnt, exts.data()) != VK_SUCCESS) continue;
-        bool hasAtomicFloat = false;
-        for (const auto& e : exts) {
-            if (std::strcmp(e.extensionName, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME) == 0) {
-                hasAtomicFloat = true;
-                break;
-            }
-        }
-        if (!hasAtomicFloat) continue;
-
-        VkPhysicalDeviceShaderAtomicFloatFeaturesEXT fAtomic{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
         VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-        f12.pNext = &fAtomic;
         VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
         f11.pNext = &f12;
         VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         f2.pNext = &f11;
         vkGetPhysicalDeviceFeatures2(pd, &f2);
-        if (!fAtomic.shaderBufferFloat32AtomicAdd || !f11.storageBuffer16BitAccess ||
+        if (!f11.storageBuffer16BitAccess ||
             !f12.shaderFloat16 || !f12.vulkanMemoryModel || !f12.vulkanMemoryModelDeviceScope) {
             continue;
         }
@@ -1089,7 +1074,7 @@ static bool selectComputePhysicalDevice(VkInstance inst, VkPhysicalDevice& outPh
     }
 
     if (bestPhys == VK_NULL_HANDLE) {
-        std::fprintf(stderr, "No Vulkan 1.3 device with FP16, memory model, and VK_EXT_shader_atomic_float found.\n");
+        std::fprintf(stderr, "No Vulkan 1.3 compute device with FP16 storage/arithmetic and device-scope memory model found.\n");
         return false;
     }
     outPhys = bestPhys;
@@ -1148,24 +1133,20 @@ TinyNedoVulkanSolver* tinynedo_vulkan_create(
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
 
-    std::vector<const char*> devExts = {VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME};
+    std::vector<const char*> devExts;
     if (s->hasCoopMat) devExts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     if (s->hasCoopMat2) devExts.push_back(VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME);
-
-    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT atomicFloatFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
-    atomicFloatFeat.shaderBufferFloat32AtomicAdd = VK_TRUE;
 
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
     VkPhysicalDeviceCooperativeMatrix2FeaturesNV cm2Feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV};
     cmFeat.cooperativeMatrix = VK_TRUE;
-    cmFeat.pNext = s->hasCoopMat2 ? (void*)&cm2Feat : (void*)&atomicFloatFeat;
+    cmFeat.pNext = s->hasCoopMat2 ? &cm2Feat : nullptr;
     cm2Feat.cooperativeMatrixFlexibleDimensions = s->hasCoopMat2 ? VK_TRUE : VK_FALSE;
-    cm2Feat.pNext = &atomicFloatFeat;
 
     VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     v13.subgroupSizeControl = s->hasCoopMat ? VK_TRUE : VK_FALSE;
     v13.computeFullSubgroups = s->hasCoopMat ? VK_TRUE : VK_FALSE;
-    v13.pNext = s->hasCoopMat ? (void*)&cmFeat : (void*)&atomicFloatFeat;
+    v13.pNext = s->hasCoopMat ? &cmFeat : nullptr;
 
     VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     v12.shaderFloat16 = VK_TRUE;

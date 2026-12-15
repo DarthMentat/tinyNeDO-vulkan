@@ -15,7 +15,7 @@ Install these once:
 - **Git for Windows**.
 - **Visual Studio 2022 or newer**, or **Visual Studio Build Tools**, with the **Desktop development with C++** workload. Include the MSVC x64 compiler, a Windows SDK, and **C++ CMake tools for Windows** (or install CMake 3.24+ separately and add it to `PATH`).
 - The [LunarG Vulkan SDK](https://vulkan.lunarg.com/sdk/home#windows), including `glslangValidator` and SPIR-V Tools (`spirv-val`). Open a new terminal after installation so `VULKAN_SDK` and `PATH` are updated.
-- An up-to-date GPU driver supporting Vulkan 1.3, FP16 shaders, and `VK_EXT_shader_atomic_float`. Cooperative matrices are optional; the solver falls back to Scalar FP16.
+- An up-to-date GPU driver supporting Vulkan 1.3, FP16 storage/arithmetic and the device-scope Vulkan memory model. Cooperative matrices are optional; the solver falls back to Scalar FP16.
 
 From a normal PowerShell terminal (no Developer Command Prompt, GNU Make, WSL, Python, or manually installed GLFW required):
 
@@ -74,7 +74,7 @@ Use the same generator/build directory across commands. If Vulkan tools cannot b
 ## Linux: Prerequisites
 
 - Vulkan 1.3 driver + loader (`libvulkan-dev`)
-- GPU support for FP16 storage/arithmetic, the Vulkan memory model, and `shaderBufferFloat32AtomicAdd` (`VK_EXT_shader_atomic_float`); matrix extensions are optional
+- GPU support for FP16 storage/arithmetic and the device-scope Vulkan memory model; matrix extensions are optional. Fixed-point gradient scatter uses integer atomics, not FP32 atomic add.
 - GLFW 3 (`libglfw3-dev`)
 - `glslangValidator` (`glslang-tools`) & `spirv-val` (`spirv-tools`)
 - `g++` with C++17 support

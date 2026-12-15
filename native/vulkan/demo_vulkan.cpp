@@ -573,16 +573,13 @@ int main(int argc, char** argv) {
         if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &extCnt, nullptr) != VK_SUCCESS) continue;
         std::vector<VkExtensionProperties> exts(extCnt);
         if (vkEnumerateDeviceExtensionProperties(pd, nullptr, &extCnt, exts.data()) != VK_SUCCESS) continue;
-        bool hasSwapchain = false, hasAtomicFloat = false;
+        bool hasSwapchain = false;
         for (const auto& e : exts) {
             if (std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) hasSwapchain = true;
-            if (std::strcmp(e.extensionName, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME) == 0) hasAtomicFloat = true;
         }
-        if (!hasSwapchain || !hasAtomicFloat) continue;
+        if (!hasSwapchain) continue;
 
-        VkPhysicalDeviceShaderAtomicFloatFeaturesEXT fAtomic{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
         VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-        f12.pNext = &fAtomic;
         VkPhysicalDevice16BitStorageFeatures f16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
         f16.pNext = &f12;
         VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
@@ -590,7 +587,7 @@ int main(int argc, char** argv) {
         VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         f2.pNext = &f13;
         vkGetPhysicalDeviceFeatures2(pd, &f2);
-        if (!fAtomic.shaderBufferFloat32AtomicAdd || !f16.storageBuffer16BitAccess ||
+        if (!f16.storageBuffer16BitAccess ||
             !f12.shaderFloat16 || !f12.vulkanMemoryModel || !f12.vulkanMemoryModelDeviceScope ||
             !f13.synchronization2) {
             continue;
@@ -611,7 +608,7 @@ int main(int argc, char** argv) {
         }
     }
     if (phys == VK_NULL_HANDLE) {
-        std::fprintf(stderr, "No suitable Vulkan 1.3 GPU found (requires FP16, memory model, swapchain, and VK_EXT_shader_atomic_float).\n");
+        std::fprintf(stderr, "No suitable Vulkan 1.3 GPU found (requires FP16, device-scope memory model, swapchain and synchronization2).\n");
         return 1;
     }
 
@@ -625,18 +622,14 @@ int main(int argc, char** argv) {
     bool canCoopMat = (matrixFeatures & TINYNEDO_VK_MATRIX_COOPMAT) != 0;
     bool canCoopMat2 = (matrixFeatures & TINYNEDO_VK_MATRIX_COOPMAT2) != 0;
 
-    std::vector<const char*> devExts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME};
+    std::vector<const char*> devExts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
     if (canCoopMat) devExts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     if (canCoopMat2) devExts.push_back(VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME);
-
-    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT featAtomicFloat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
-    featAtomicFloat.shaderBufferFloat32AtomicAdd = VK_TRUE;
 
     VkPhysicalDeviceVulkan12Features feat12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     feat12.shaderFloat16 = VK_TRUE;
     feat12.vulkanMemoryModel = VK_TRUE;
     feat12.vulkanMemoryModelDeviceScope = VK_TRUE;
-    feat12.pNext = &featAtomicFloat;
 
     VkPhysicalDevice16BitStorageFeatures feat16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
     feat16.storageBuffer16BitAccess = VK_TRUE;
