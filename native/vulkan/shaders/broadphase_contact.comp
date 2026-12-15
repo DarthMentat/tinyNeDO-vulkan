@@ -7,8 +7,8 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 //   BP_CLEAR    the bucket counts and the largest half-extent H (the VT clear also zeroes both
 //               pair counts)
 //   BP_EXTENT   each element's box (candidate positions) into *_elems, and H
-//   BP_COUNT    the element's cell (its box centre over the cell size 1.01 * (query radius +
-//               min(H, H limit))), the bucket's element count and the element's rank in it
+//   BP_COUNT    the element's cell (its box centre over the cell size 1.01 * (query radius + H)),
+//               the bucket's element count and the element's rank in it
 //   BP_SCAN, BP_SCAN_ADD   the counts into the buckets' starts
 //   BP_SCATTER  the element's box record to *_cells[start + rank], then reuse the VT box
 //               scratch for each face's rest centroid and group
@@ -104,13 +104,13 @@ layout(set = 0, binding = 21, std430) buffer BlockSumsBuf         { uint block_s
 // physics_grad.wgsl and broadphase.js.
 const uint S_H = 0u;           // largest element half-extent, f32 bits
 const uint S_KEPT = 1u;        // pairs the rebuild kept
-const uint S_HLIM = 2u;        // H used for the cell size is at most this (f32 bits, set by the host)
+const uint S_HLIM = 2u;        // diagnostic threshold only (f32 bits, set by the host)
 const uint S_RAN = 3u;         // 1 once this pair type's broadphase ran (BP_CHECK counts and resets it)
 const uint S_MAX_TOTAL = 4u;
 const uint S_OVERFLOWS = 5u;
 const uint S_BROADPHASES = 6u;
 const uint S_MAX_H = 7u;
-const uint S_H_CAPPED = 8u;
+const uint S_OVER_LIMIT = 8u;
 const uint BP_NONE = 0xffffffffu;
 const uint PAIR_BATCH = 8u;
 const uint VT_PREFETCH = 3u;
@@ -177,9 +177,9 @@ void scan_store(uint i, uint v) {
 uint bp_state(uint k) { return 2u * (sim.hash_table_mask + 1u) + k; }
 
 float bp_cell_size(uint t) {
-    // Both are non-negative f32 bits, so the unsigned minimum is the float minimum.
-    uint h = min(tbl_load(t, bp_state(S_H)), tbl_load(t, bp_state(S_HLIM)));
-    return max((sim.query_radius + uintBitsToFloat(h)) * 1.01, 1.0e-4);
+    // The centre of a stretched element can be its full half-extent away from a contact.
+    float h = uintBitsToFloat(tbl_load(t, bp_state(S_H)));
+    return max((sim.query_radius + h) * 1.01, 1.0e-4);
 }
 
 ivec3 bp_cell(vec3 x, float s) {
@@ -500,14 +500,14 @@ void op_check() {
         vt_table[s + S_MAX_TOTAL] = max(vt_table[s + S_MAX_TOTAL], pair_counts[0]);
         vt_table[s + S_BROADPHASES] += 1u;
         vt_table[s + S_MAX_H] = max(vt_table[s + S_MAX_H], vt_table[s + S_H]);
-        if (vt_table[s + S_H] > vt_table[s + S_HLIM]) vt_table[s + S_H_CAPPED] += 1u;
+        if (vt_table[s + S_H] > vt_table[s + S_HLIM]) vt_table[s + S_OVER_LIMIT] += 1u;
     }
     if (has_ee && ee_table[s + S_RAN] != 0u) {
         ee_table[s + S_RAN] = 0u;
         ee_table[s + S_MAX_TOTAL] = max(ee_table[s + S_MAX_TOTAL], pair_counts[1]);
         ee_table[s + S_BROADPHASES] += 1u;
         ee_table[s + S_MAX_H] = max(ee_table[s + S_MAX_H], ee_table[s + S_H]);
-        if (ee_table[s + S_H] > ee_table[s + S_HLIM]) ee_table[s + S_H_CAPPED] += 1u;
+        if (ee_table[s + S_H] > ee_table[s + S_HLIM]) ee_table[s + S_OVER_LIMIT] += 1u;
     }
     uint vb = 0u, vq = 0u;
     if (pair_counts[0] > sim.max_vt_pairs) {

@@ -235,8 +235,8 @@ typedef struct TinyNedoVulkanPairStats {
     uint32_t overflows;       // broadphases whose total exceeded the capacity (pairs were dropped)
     uint32_t broadphases;     // broadphases run
     float max_half_extent;    // the largest element half-extent seen
-    float half_extent_limit;  // the cell size uses at most this half-extent
-    uint32_t over_limit;      // broadphases with an element above the limit (pairs can be missed)
+    float half_extent_limit;  // diagnostic threshold only; cell sizing uses the full half-extent
+    uint32_t over_limit;      // broadphases with an element above the diagnostic threshold
 } TinyNedoVulkanPairStats;
 
 typedef struct TinyNedoVulkanBroadphaseStats {

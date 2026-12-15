@@ -589,7 +589,7 @@ enum : uint32_t {
     BP_INDIRECT = 11, BP_VT_GRAD = 12, BP_EE_GRAD = 13,
 };
 static constexpr uint32_t BP_STATE_WORDS = 16, BP_S_H = 0, BP_S_HLIM = 2, BP_S_MAX_TOTAL = 4,
-    BP_S_OVERFLOWS = 5, BP_S_BROADPHASES = 6, BP_S_MAX_H = 7, BP_S_H_CAPPED = 8;
+    BP_S_OVERFLOWS = 5, BP_S_BROADPHASES = 6, BP_S_MAX_H = 7, BP_S_OVER_LIMIT = 8;
 static constexpr uint32_t BP_SCAN_BLOCK = 1024, BP_MIN_PAIRS = 65536, BP_PAIRS_PER_ELEMENT = 16;
 static constexpr double BP_H_LIMIT_FACTOR = 4.0, BP_GROW_THRESHOLD = 0.75;
 // Byte offsets in bIndirect: the pair passes (BP_INDIRECT), then the rebuild's scan, scan add and
@@ -1214,9 +1214,8 @@ TinyNedoVulkanSolver* tinynedo_vulkan_create_with_device(
     return s;
 }
 
-// Largest per-axis half-extent of the elements' boxes in the rest pose, times BP_H_LIMIT_FACTOR
-// (infinity when there are none): the cell size uses at most this element half-extent. As
-// restHalfExtent in broadphase.js (in double, rounded to f32 once).
+// Diagnostic threshold only: BP_H_LIMIT_FACTOR times the largest rest-pose half-extent.
+// As in broadphase.js, compute in double and round to f32 once.
 static float bpHalfExtentLimit(const float* restPos, const uint32_t* idx, uint32_t stride, uint32_t corners, uint32_t count) {
     double h = 0.0;
     for (uint32_t e = 0; e < count; ++e) {
@@ -2403,7 +2402,7 @@ static void readPairStats(TinyNedoVulkanSolver* s, const VkBuf& table, uint32_t 
     out->broadphases = st[BP_S_BROADPHASES];
     std::memcpy(&out->max_half_extent, &st[BP_S_MAX_H], 4);
     std::memcpy(&out->half_extent_limit, &st[BP_S_HLIM], 4);
-    out->over_limit = st[BP_S_H_CAPPED];
+    out->over_limit = st[BP_S_OVER_LIMIT];
 }
 
 void tinynedo_vulkan_read_broadphase_stats(TinyNedoVulkanSolver* s, TinyNedoVulkanBroadphaseStats* out) {

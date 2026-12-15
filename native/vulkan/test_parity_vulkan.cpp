@@ -254,6 +254,47 @@ static bool testStorageTransfers(const TinyNedoVulkanMeshDesc& desc, const char*
     return ok;
 }
 
+static bool testStretchedBroadphase(const char* weights, const char* spv) {
+    // Stretch a 1 cm triangle to 1 m. A short edge crosses near its far tip,
+    // well outside a query window sized from the rest pose.
+    tn_scene::BuiltScene sc;
+    sc.N = 5; sc.F = 1; sc.E = 2; sc.C = 1;
+    sc.restPos = {0, 0, 0, 0,  0.01f, 0, 0, 0,  0, 0, 0.01f, 0,
+                  0.99f, 0.005f, -0.005f, 1,  0.99f, 0.005f, 0.005f, 1};
+    sc.positions = sc.restPos;
+    sc.positions[4] = 1.0f;
+    for (uint32_t i = 0; i < sc.N; ++i) sc.positions[4 * i + 3] = 1.0f;
+    sc.pinned.assign(sc.N, 1.0f);
+    sc.faces = {0, 1, 2, 0};
+    sc.faceDmInv = {100, 0, 0, 100};
+    sc.faceArea = {0.00005f};
+    sc.csrRowPtr = {0, 1, 2, 3, 4, 5};
+    sc.csrNeighbors = {0, 1, 2, 3, 4};
+    sc.clusterId.assign(sc.N, 0);
+    sc.clusterInvSize = {0.2f};
+    sc.coarseRowPtr = {0, 1};
+    sc.coarseNeighbors = {0};
+    auto p = makeStepParams(sc, TINYNEDO_VK_MODE_SCALAR_F16);
+    p.substeps = p.iterations = 1;
+    bool ok = true;
+    for (bool longFirst : {true, false}) {
+        sc.edges = longFirst ? std::vector<uint32_t>{0, 1, 3, 4} : std::vector<uint32_t>{3, 4, 0, 1};
+        auto desc = sc.toMeshDesc();
+        auto* solver = tinynedo_vulkan_create(&desc, weights, spv);
+        if (!solver) return false;
+        tinynedo_vulkan_step(solver, &p, nullptr);
+        TinyNedoVulkanBroadphaseStats stats{};
+        tinynedo_vulkan_read_broadphase_stats(solver, &stats);
+        tinynedo_vulkan_destroy(solver);
+        bool pass = stats.vt.max_total == 2 && stats.ee.max_total == 1 &&
+            stats.vt.over_limit == stats.vt.broadphases && stats.ee.over_limit == stats.ee.broadphases;
+        std::printf("[%s] Stretched broadphase (%s edge first): VT %u, EE %u\n",
+            pass ? "PASS" : "FAIL", longFirst ? "long" : "short", stats.vt.max_total, stats.ee.max_total);
+        ok &= pass;
+    }
+    return ok;
+}
+
 static bool testBroadphaseStorage(const char* weights, const char* spv) {
     // Disjoint, pinned triangles within query range force both pair buffers to overflow.
     constexpr uint32_t f = 385, n = f * 3;  // Partial final VT prefetch.
@@ -548,9 +589,10 @@ int main(int argc, char** argv) {
     }
 
     bool allOk = true;
+    allOk &= testStretchedBroadphase(weights, spv);
     allOk &= testBroadphaseStorage(weights, spv);
     if (storageOnly) {
-        allOk = testMatrixTileTails(weights, spv, true);
+        allOk &= testMatrixTileTails(weights, spv, true);
         std::printf("\n=== STORAGE SUITE: %s ===\n", allOk ? "ALL PASSED" : "FAILED");
         return allOk ? 0 : 1;
     }
