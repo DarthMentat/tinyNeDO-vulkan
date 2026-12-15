@@ -77,8 +77,8 @@ full; [`native/vulkan/shaders/broadphase_contact.comp`](../native/vulkan/shaders
 is its port. Per pair type (faces for VT, edges for EE), each broadphase:
 
 1. computes every element's box and the largest half-extent `H` (a GPU reduction);
-2. sizes the WebGPU cells `1.01 * (query radius + H)`. Vulkan caps `H` at four times the
-   largest rest-pose half-extent (`H_limit`), which WebGPU tracks for diagnostics;
+2. sizes the cells `max(1.01 * (query radius + H), 1e-4)` using the full `H` on both
+   WebGPU and Vulkan;
 3. counts the elements per bucket, scans the counts into bucket starts, and scatters each
    element's box record into its bucket's contiguous segment (a counting sort);
 4. for each query element, visits every cell its own box, widened by one cell, touches (at
@@ -87,9 +87,9 @@ is its port. Per pair type (faces for VT, edges for EE), each broadphase:
    bucket shared by two visited cells does not report its elements twice.
 
 An element whose box comes within the query radius of the query's box has its centre within
-`query radius + H` of that box, so it lies in a visited cell however stretched it is. Above
-`H_limit` the Vulkan backend may miss pairs; the statistics count the broadphases where an element
-exceeded it.
+`query radius + H` of that box, so it lies in a visited cell however stretched it is.
+Both backends count broadphases where `H` exceeds four times the largest rest-pose
+half-extent (`H_limit`). This threshold is diagnostic only.
 
 Pairs are appended in batches of 8 with one `atomicAdd` per batch. Their order in the buffer
 depends on the schedule; the set does not, and everything that reads them accumulates in an
@@ -112,7 +112,7 @@ of each dropped pair so DAT holds them until the next broadphase.
   step at which the larger buffer takes effect depend on readback timing, and with it the
   results. The interactive demo, which is not reproducible anyway, grows every 120 frames.
 - `readBroadphaseStats()` / `tinynedo_vulkan_read_broadphase_stats()` report the capacities,
-  the largest totals, the overflows, the largest half-extent and the limit.
+  the largest totals, the overflows, the largest half-extent and the diagnostic threshold.
 
 **Memory.** On a 256×256 sheet (no self-contact at all), the broadphase took 155.85 MiB with
 64 pairs per element and the EE structures made up front, 43.43 MiB with the EE structures
