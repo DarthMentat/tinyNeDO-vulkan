@@ -2488,8 +2488,7 @@ double tinynedo_vulkan_forward_only(
 }
 
 static void selectPreferredMode(TinyNedoVulkanSolver* s, const float* pinned) {
-    if (!s->hasCoopMat && !s->hasCoopMat2) return;
-    std::vector<int> modes{TINYNEDO_VK_MODE_SCALAR_F16};
+    std::vector<int> modes{TINYNEDO_VK_MODE_REPO_GLSL450, TINYNEDO_VK_MODE_SCALAR_F16};
     if (s->hasCoopMat) modes.push_back(TINYNEDO_VK_MODE_COOPMAT);
     if (s->hasCoopMat2) modes.push_back(TINYNEDO_VK_MODE_COOPMAT2);
     std::vector<float> savedGrad(s->N * 4), grad(s->N * 4, 0.0f);
