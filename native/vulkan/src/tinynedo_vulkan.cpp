@@ -719,7 +719,7 @@ static void recordNedoForward(TinyNedoVulkanSolver* s, VkCommandBuffer cmd, int 
     cmdBarrier(cmd);
 
     // 3. Restrict -> Coarse1 (+ parallel super clear) -> [Optional v3 Level-3 Super-Coarse] -> Coarse2 -> Prolong
-    uint32_t gVW = (s->N * 32u + 63u) / 64u;
+    uint32_t gVW = (s->N + 15u) / 16u;
     cmdDispatch(cmd, s->pRestrict, gVW, &pc, sizeof(pc));
     cmdBarrier(cmd);
     cmdDispatch(cmd, s->pCoarse1, s->C, &pc, sizeof(pc));
@@ -922,8 +922,9 @@ static void initSolverResources(
 static void selectPreferredMode(TinyNedoVulkanSolver* s, const float* pinned);
 
 static constexpr uint32_t updateSharedBytes(uint32_t vertices, uint32_t subgroupSize) {
-    // Each row has 64 FP16 inputs and 64 FP32 outputs. Only SIMD16 stages weights.
-    return vertices * 64u * (2u + 4u) + (subgroupSize == 16 ? 6436u * 2u : 0u);
+    // SIMD16 stages 64 FP16 inputs + 32 FP32 outputs per row (GELU fused in-register);
+    // SIMD32 stages 64 FP16 inputs + 64 FP32 outputs per row. Neither stages weights in SLM.
+    return vertices * (subgroupSize == 16 ? (64u * 2u + 32u * 4u) : (64u * 2u + 64u * 4u));
 }
 
 static int queryMatrixFeatures(VkInstance inst, VkPhysicalDevice phys, uint32_t& subgroupSize, uint32_t preferredSubgroup = 0) {
@@ -1406,25 +1407,29 @@ static void initSolverResources(
         std::fprintf(stderr, "Invalid TINYNEDO_VK_DAT_INIT=%s; expected fused or separate.\n", datInit);
         std::abort();
     }
-    const char* updateVerts = std::getenv("TINYNEDO_VK_UPDATE_VERTS");
-    if (updateVerts && std::strcmp(updateVerts, "64") == 0) s->updateVerts = 64;
-    else if (updateVerts && std::strcmp(updateVerts, "32") != 0) {
-        std::fprintf(stderr, "Invalid TINYNEDO_VK_UPDATE_VERTS=%s; expected 32 or 64.\n", updateVerts);
-        std::abort();
-    }
-    if (s->updateVerts == 64 && (s->hasCoopMat || s->hasCoopMat2)) {
+    auto supportsUpdate64 = [&]() -> bool {
         VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         p2.pNext = &p13;
         vkGetPhysicalDeviceProperties2(s->phys, &p2);
         uint32_t minSubgroup = s->hasCoopMat ? s->coopSubgroupSize : 32u;
-        if (p2.properties.limits.maxComputeSharedMemorySize < updateSharedBytes(64, minSubgroup) ||
-            p2.properties.limits.maxComputeWorkGroupInvocations < 128u ||
-            p2.properties.limits.maxComputeWorkGroupSize[0] < 128u ||
-            p13.maxComputeWorkgroupSubgroups < 128u / minSubgroup) {
-            std::fprintf(stderr, "64-vertex cooperative updates exceed this GPU's workgroup/shared-memory limits.\n");
-            std::abort();
-        }
+        return p2.properties.limits.maxComputeSharedMemorySize >= updateSharedBytes(64, minSubgroup) &&
+               p2.properties.limits.maxComputeWorkGroupInvocations >= 128u &&
+               p2.properties.limits.maxComputeWorkGroupSize[0] >= 128u &&
+               p13.maxComputeWorkgroupSubgroups >= 128u / minSubgroup;
+    };
+    const char* updateVerts = std::getenv("TINYNEDO_VK_UPDATE_VERTS");
+    if (updateVerts && std::strcmp(updateVerts, "64") == 0) s->updateVerts = 64;
+    else if (updateVerts && std::strcmp(updateVerts, "32") == 0) s->updateVerts = 32;
+    else if (updateVerts) {
+        std::fprintf(stderr, "Invalid TINYNEDO_VK_UPDATE_VERTS=%s; expected 32 or 64.\n", updateVerts);
+        std::abort();
+    } else if (s->hasCoopMat && s->coopSubgroupSize == 16u && supportsUpdate64()) {
+        s->updateVerts = 64;
+    }
+    if (s->updateVerts == 64 && (s->hasCoopMat || s->hasCoopMat2) && !supportsUpdate64()) {
+        std::fprintf(stderr, "64-vertex cooperative updates exceed this GPU's workgroup/shared-memory limits.\n");
+        std::abort();
     }
     const char* memoryMode = std::getenv("TINYNEDO_VK_MEMORY");
     if (!memoryMode || std::strcmp(memoryMode, "auto") == 0) {
@@ -2223,7 +2228,7 @@ void tinynedo_vulkan_profile_step(TinyNedoVulkanSolver* s, const TinyNedoVulkanS
     uint32_t gH  = (s->H + 63u) / 64u;
     uint32_t gFH = (std::max(s->F, s->H) + 63u) / 64u;
     uint32_t gT  = (s->T + 63u) / 64u;
-    uint32_t gVW = (s->N * 32u + 63u) / 64u;
+    uint32_t gVW = (s->N + 15u) / 16u;
     uint32_t gRod = (std::max(s->numRodSegs, s->numRodBends) + 63u) / 64u;
     NedoPC npc = nedoParams(s);
 
