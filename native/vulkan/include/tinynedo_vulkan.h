@@ -170,6 +170,8 @@ const char* tinynedo_vulkan_driver_info(const TinyNedoVulkanSolver* s);
 int tinynedo_vulkan_has_coopmat(const TinyNedoVulkanSolver* s);
 int tinynedo_vulkan_has_coopmat2(const TinyNedoVulkanSolver* s);
 int tinynedo_vulkan_preferred_mode(const TinyNedoVulkanSolver* s);
+// Resolved vertices per cooperative-matrix update workgroup. Non-matrix paths ignore this setting.
+uint32_t tinynedo_vulkan_update_vertices(const TinyNedoVulkanSolver* s);
 const char* tinynedo_vulkan_mode_name(int mode);
 
 // Returns the VkBuffer handle (as uint64_t) for pos_curr [N * vec4] for zero-readback rendering.

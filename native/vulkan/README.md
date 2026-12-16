@@ -2,8 +2,8 @@
 
 Full native Vulkan 1.3 + Dear ImGui port of **Tiny-NeDO v3** (12 interactive scenes: 3-Layer Sphere, Trampoline, Curtain+Wind, Hammock 2-Way Rigid, Torus Knot SDF, Cloth Table, Cape+Capsules, Live Tearing, Soft-Body Jelly, ABD Rigid Box, PPO RL Cloth Fold, Cosserat Hair Rods, plus 128×128 Stress Test) featuring Auto selection and four live-switchable Stage-2/Stage-3 execution paths:
 
-- **`TINYNEDO_VK_MODE_AUTO` (`-1`, demo default)**: On solver creation, checks update/log-scale parity against Scalar FP16, warms up Scalar FP16 and supported matrix paths, then compares median GPU forward-pass times in rotating order. Selects the fastest correct candidate for that mesh, including Scalar FP16 if matrices are slower.
-- **CoopMat (`TINYNEDO_VK_MODE_COOPMAT`, `2`)**: `VK_KHR_cooperative_matrix`, using `8×16×16` FP16→FP32 tiles with 16-lane subgroups or `16×16×16` tiles with 32-lane subgroups. The original 16-lane shaders are preserved. `TINYNEDO_VK_MODE_COOPMAT_XMX` remains a source-compatibility alias.
+- **`TINYNEDO_VK_MODE_AUTO` (`-1`, demo default)**: On solver creation, checks Repo GLSL, Scalar FP16 and supported matrix paths against Scalar FP16 for update/log-scale parity. It warms up the passing candidates and selects the fastest for that mesh by median GPU forward-pass time in rotating order.
+- **CoopMat (`TINYNEDO_VK_MODE_COOPMAT`, `2`)**: `VK_KHR_cooperative_matrix`, using `8×16×16` FP16→FP32 tiles with 16-lane subgroups or `16×16×16` tiles with 32-lane subgroups. `TINYNEDO_VK_MODE_COOPMAT_XMX` remains a source-compatibility alias.
 - **CoopMat2 (`TINYNEDO_VK_MODE_COOPMAT2`, `3`)**: `VK_NV_cooperative_matrix2` flexible dimensions with 32-lane subgroups and wider `16×32×16` / `16×32×32` tiles. Requires the extension, feature bit, supported dimensions/types/scope, and compiled shaders; an extension name alone does not enable it.
 - **`TINYNEDO_VK_MODE_SCALAR_F16` (`1`)**: Native FP16 weights + `subgroupAdd`/`subgroupMax` reductions (no CoopMat).
 - **`TINYNEDO_VK_MODE_REPO_GLSL450` (`0`)**: Packed FP16 weights with `unpackHalf2x16()` and barrier-based shared-memory pooling.
@@ -15,7 +15,7 @@ Install these once:
 - **Git for Windows**.
 - **Visual Studio 2022 or newer**, or **Visual Studio Build Tools**, with the **Desktop development with C++** workload. Include the MSVC x64 compiler, a Windows SDK, and **C++ CMake tools for Windows** (or install CMake 3.24+ separately and add it to `PATH`).
 - The [LunarG Vulkan SDK](https://vulkan.lunarg.com/sdk/home#windows), including `glslangValidator` and SPIR-V Tools (`spirv-val`). Open a new terminal after installation so `VULKAN_SDK` and `PATH` are updated.
-- An up-to-date GPU driver supporting Vulkan 1.3, FP16 storage/arithmetic and the device-scope Vulkan memory model. Cooperative matrices are optional; the solver falls back to Scalar FP16.
+- An up-to-date GPU driver supporting Vulkan 1.3, FP16 storage/arithmetic and the device-scope Vulkan memory model. Cooperative matrices are optional.
 
 From a normal PowerShell terminal (no Developer Command Prompt, GNU Make, WSL, Python, or manually installed GLFW required):
 
@@ -123,7 +123,7 @@ override `GLFW_CFLAGS` and `GLFW_LIBS` when invoking `make`.
 CoopMat2 shaders are built automatically when `glslangValidator` supports
 `GL_NV_cooperative_matrix2`. Older shader compilers still build the other paths;
 missing CoopMat2 shaders produce an explicit runtime diagnostic and are excluded
-from Auto. GPUs without compatible matrix support continue to use Scalar FP16.
+from Auto. Without matrix support, Auto compares Repo GLSL and Scalar FP16.
 
 To force a backend or run a short graphical check:
 
@@ -224,10 +224,10 @@ profiled steps share this scheduling. The reduction/FMA orders and FP16/FP32
 precision are preserved; Auto still selects among the supported MLP backends.
 
 Both non-matrix paths process four independent output channels at a time,
-without changing the order of each FP32 dot product. The 32-lane matrix
-update uses two lanes per vertex to gather all 16 CSR rows concurrently.
-These updates read weights directly instead of staging 12,872 bytes per
-workgroup. Rebuild shaders and binaries together when updating.
+without changing the order of each FP32 dot product. Both matrix updates
+use two lanes per vertex to gather 8 (SIMD16) or 16 (SIMD32) CSR rows
+concurrently. They read weights directly, and SIMD16 applies biases and
+activations in registers. Rebuild shaders and binaries together when updating.
 
 ### Asynchronous submission and CUDA-inspired experiments
 
@@ -243,17 +243,26 @@ submission. Hair ribbon generation still has a separate synchronous submission.
 This overlaps CPU work with physics, not dependent solver iterations with each
 other. `--sync-step` restores blocking simulation for comparisons.
 
-Two experiments are available before solver creation, but are **not defaults**:
+Set these overrides before solver creation:
 
 | Environment variable | Values | Purpose |
 | --- | --- | --- |
 | `TINYNEDO_VK_DAT_INIT` | `separate` (default), `fused` | Initialize truncation fractions in predictor/neural-finish producers instead of separate dispatches. Full VT/EE truncation and acceptance remain intact. |
-| `TINYNEDO_VK_UPDATE_VERTS` | `32` (default), `64` | Cooperative-matrix update vertices per workgroup, including SIMD16, SIMD32 and optional CoopMat2 variants. |
+| `TINYNEDO_VK_UPDATE_VERTS` | `32`, `64` | Override the number of vertices per cooperative-matrix update workgroup. |
 
-The 64-vertex variant uses 128 threads and 24 KiB of shared memory on SIMD32
-or about 36.6 KiB on SIMD16 (12 and 24.6 KiB respectively for 32 vertices); unsupported
-workgroup limits fail explicitly. Auto still selects the MLP backend, not these
-experimental settings. Neither experiment changes precision or removes physics.
+With no override, SIMD16 CoopMat defaults to **64 vertices** when the device
+meets the workgroup, subgroup and shared-memory limits. Otherwise the default
+is **32**, including SIMD32 CoopMat and CoopMat2. Forcing 64 on an unsupported
+matrix device fails explicitly. Auto selects the backend, not the workgroup size.
+
+| Vertices per update workgroup | Threads | SIMD16 shared memory | SIMD32 shared memory |
+| ---: | ---: | ---: | ---: |
+| 32 | 64 | 8 KiB | 12 KiB |
+| 64 | 128 | 16 KiB | 24 KiB |
+
+`bench_vulkan` (per grid), `bench_scenes_vulkan` and `demo_vulkan` report
+the solver's resolved matrix setting as `update_vertices` in JSON. Repo GLSL
+and Scalar FP16 do not use this setting.
 
 `bench_scenes_vulkan` benchmarks preset solver workloads without rendering or
 CPU animation, using fixed colliders and pins. Each sample resets the complete
@@ -296,7 +305,8 @@ order, run serially, and disable validation layers for timings.
 
 ### CUDA-inspired scheduling experiments (Intel Arc 140V, Windows)
 
-CoopMat, mapped UMA storage, separate DAT initialization and 32-vertex workgroups.
+These measurements predate the SIMD16 update changes and used CoopMat,
+mapped UMA storage, separate DAT initialization and 32-vertex workgroups.
 Four alternating sync/async runs per scene plus a final sphere confirmation
 (five sphere runs per mode), each 72 frames with the first 12 excluded and a
 60 FPS thermal cap. Values below are medians of the per-run median
@@ -318,7 +328,7 @@ changed early-scene GPU time by approximately -0.3% for sphere, +2.4% for Cape,
 -0.9% for Trampoline and +0.2% for Hair/Rods (negative is faster). The 64-vertex
 variant versus fused 32-vertex workgroups ranged from about 1.4% faster to 1.9%
 slower. A settled-sphere run favored fusion, but that did not generalize across
-workloads. Both experiments therefore remain opt-in for discrete-GPU testing.
+workloads. DAT fusion remains opt-in.
 SIMD32/CoopMat2 shaders compile and pass SPIR-V validation, but their performance
 was not measured on this SIMD16 Intel host.
 

@@ -2144,7 +2144,6 @@ int main(int argc, char** argv) {
             TinyNedoVulkanMemoryInfo memory{};
             tinynedo_vulkan_memory_info(solver, &memory);
             const char* datInit = std::getenv("TINYNEDO_VK_DAT_INIT");
-            const char* updateVerts = std::getenv("TINYNEDO_VK_UPDATE_VERTS");
             std::ofstream json(benchmarkJson);
             json << "{\n  \"scene\": \"" << kScenes[st.sceneIdx].id << "\", \"async\": " << (syncStep ? "false" : "true")
                  << ",\n  \"device\": \"" << tinynedo_vulkan_device_name(solver)
@@ -2153,7 +2152,7 @@ int main(int argc, char** argv) {
                  << ", \"max_fps\": " << maxFps << ", \"vsync\": " << (st.vsync ? "true" : "false")
                  << ",\n  \"mapped_storage_bytes\": " << memory.mapped_storage_bytes
                  << ", \"dat_init\": \"" << (datInit ? datInit : "separate")
-                 << "\", \"update_vertices\": " << (updateVerts ? updateVerts : "32")
+                 << "\", \"update_vertices\": " << tinynedo_vulkan_update_vertices(solver)
                  << ", \"samples\": " << benchmarkFrames.size()
                  << ",\n  \"frame_wall_ms\": " << frameMs << ", \"step_call_ms\": " << callMs
                  << ", \"sim_gpu_ms\": " << gpuMs << "\n}\n";
