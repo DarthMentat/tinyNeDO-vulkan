@@ -104,7 +104,7 @@ Numerical parity vs PyTorch FP32 reference (`weights/tiny_nedo_v2_w32.f32.bin`):
 
 ### Native Vulkan 1.3 (`Intel Lunar Lake Xe2`, `NVIDIA RTX 4090` & `AMD Radeon` iGPU)
 
-Measured on **Intel Graphics (LNL / Xe2, `8×16×16` XMX)** at full boost clocks (`2050 MHz`), comparing the live-switchable Vulkan compute paths (`native/vulkan/`, Linux & Windows MSVC builds, adaptive CoopMat / CoopMat2 / Scalar FP16 auto-selection):
+Measured on **Intel Graphics (LNL / Xe2, `8×16×16` XMX)** at full boost clocks (`2050 MHz`), comparing the live-switchable Vulkan compute paths (`native/vulkan/`, Linux & Windows MSVC builds, adaptive Repo GLSL / Scalar FP16 / CoopMat / CoopMat2 auto-selection):
 
 | Workload (16 solver iters) | Repo GLSL 450 | Scalar FP16 | **CoopMat XMX (`8×16×16`)** | Speedup vs Scalar / Repo |
 | :--- | ---: | ---: | ---: | :---: |

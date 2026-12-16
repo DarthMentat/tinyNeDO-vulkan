@@ -1897,6 +1897,10 @@ int tinynedo_vulkan_preferred_mode(const TinyNedoVulkanSolver* s) {
     return s ? s->preferredMode : TINYNEDO_VK_MODE_SCALAR_F16;
 }
 
+uint32_t tinynedo_vulkan_update_vertices(const TinyNedoVulkanSolver* s) {
+    return s ? s->updateVerts : 0u;
+}
+
 const char* tinynedo_vulkan_mode_name(int mode) {
     switch (mode) {
     case TINYNEDO_VK_MODE_AUTO: return "Auto";

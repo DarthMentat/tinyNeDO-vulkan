@@ -313,6 +313,7 @@ int main(int argc, char** argv) {
         first = false;
         jf << "    {\"grid\": \"" << side << "x" << side << "\", \"verts\": " << g.desc.num_verts
            << ", \"faces\": " << g.desc.num_faces
+           << ", \"update_vertices\": " << tinynedo_vulkan_update_vertices(s)
            << ", \"auto_mode\": \"" << tinynedo_vulkan_mode_name(tinynedo_vulkan_preferred_mode(s)) << "\"";
         TinyNedoVulkanMemoryInfo memory{};
         tinynedo_vulkan_memory_info(s, &memory);

@@ -159,6 +159,7 @@ int main(int argc, char** argv) {
     std::string device = tinynedo_vulkan_device_name(solver);
     std::string backend = tinynedo_vulkan_mode_name(mode == TINYNEDO_VK_MODE_AUTO ?
         tinynedo_vulkan_preferred_mode(solver) : mode);
+    const uint32_t updateVerts = tinynedo_vulkan_update_vertices(solver);
     tinynedo_vulkan_destroy(solver);
     if (snapshot.is_open()) snapshot.flush();
     if (!finite || (snapshot.is_open() && !snapshot.good())) {
@@ -170,7 +171,6 @@ int main(int argc, char** argv) {
     if (!jsonPath.empty()) {
         std::ofstream json(jsonPath);
         const char* datInit = std::getenv("TINYNEDO_VK_DAT_INIT");
-        const char* updateVerts = std::getenv("TINYNEDO_VK_UPDATE_VERTS");
         json << "{\n  \"scene\": \"" << sceneId << "\", \"device\": \"" << device
              << "\", \"backend\": \"" << backend << "\",\n  \"vertices\": " << scene.N
              << ", \"substeps\": " << p.substeps << ", \"iterations\": " << p.iterations
@@ -179,7 +179,7 @@ int main(int argc, char** argv) {
              << ", \"mapped_storage_bytes\": " << memory.mapped_storage_bytes
              << ",\n  \"async\": " << (async ? "true" : "false")
              << ", \"dat_init\": \"" << (datInit ? datInit : "separate")
-             << "\", \"update_vertices\": " << (updateVerts ? updateVerts : "32")
+             << "\", \"update_vertices\": " << updateVerts
              << ", \"gpu_ms\": " << median(gpuBatches) << ", \"wall_ms\": " << median(wallBatches)
              << ", \"step_call_ms\": " << median(callBatches)
              << ",\n  \"gpu_samples_ms\": [";
