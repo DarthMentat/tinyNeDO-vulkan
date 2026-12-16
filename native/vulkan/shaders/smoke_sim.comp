@@ -1,0 +1,174 @@
+#version 450
+// Eulerian smoke, matching shaders/smoke_sim.wgsl. Cell-centered coordinates,
+// x fastest; masks are 0 = solid, 1 = fluid, 2 = open top.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Smoke {
+    uvec3 size;
+    uint op;
+    float time, wind;
+    vec4 obstacle;
+    vec4 brush;
+    vec4 impulse;
+} p;
+
+layout(binding=0, std430) buffer Flags { uint flag[]; };
+layout(binding=1, std430) buffer VelocityA { vec4 va[]; };
+layout(binding=2, std430) buffer VelocityB { vec4 vb[]; };
+layout(binding=3, std430) buffer FieldA { vec4 fa[]; };
+layout(binding=4, std430) buffer FieldB { vec4 fb[]; };
+layout(binding=5, std430) buffer Curl { vec4 vort[]; };
+layout(binding=6, std430) buffer Pressure { float pressure[]; };
+layout(binding=7, std430) buffer Rhs { float rhs[]; };
+layout(binding=8, std430) writeonly buffer Grad { vec4 grad[]; };
+layout(binding=9, std430) readonly buffer RawGrad { vec4 rawGrad[]; };
+layout(binding=10, std430) writeonly buffer LastGrad { vec4 lastGrad[]; };
+layout(binding=11, std430) writeonly buffer LastUpdate { vec4 lastUpdate[]; };
+layout(binding=12, std430) readonly buffer Update { vec4 delta[]; };
+layout(binding=13, std430) buffer Scale { vec4 logScale[]; };
+
+vec4 fetchCell(uint i, bool field) {
+    return field ? fa[i] : va[i];
+}
+
+vec4 slice(uint i, vec2 t, bool field) {
+    uint j = i + p.size.x;
+    return mix(mix(fetchCell(i, field), fetchCell(i+1, field), t.x),
+               mix(fetchCell(j, field), fetchCell(j+1, field), t.x), t.y);
+}
+
+vec4 interpolate(vec3 q, bool field) {
+    q = clamp(q, vec3(0.5), max(vec3(0.5), vec3(p.size) - 1.5));
+    uvec3 c = uvec3(q);
+    uint i = (c.z * p.size.y + c.y) * p.size.x + c.x;
+    vec3 t = fract(q);
+    vec4 a = slice(i, t.xy, field);
+    if (p.size.z == 1) return a;
+    return mix(a, slice(i + p.size.x * p.size.y, t.xy, field), t.z);
+}
+
+float gaussian(vec3 d, float r) {
+    return exp(-dot(d,d) / (2.0 * r * r));
+}
+
+void advect(uint i, vec3 pos, vec3 uvw, bool volume, float dt) {
+    if (flag[i] != 1) {
+        vb[i] = fb[i] = vec4(0);
+        return;
+    }
+    vec3 mid = pos - 0.5 * dt * va[i].xyz;
+    vec3 src = pos - dt * interpolate(mid, false).xyz;
+    vec3 v = interpolate(src, false).xyz;
+    vec2 f = interpolate(src, true).xy * ((volume ? 0.976 : 0.994) * vec2(1, 0.985));
+    vec3 center = vec3(0.5 + 0.055 * sin(p.time*1.45) + 0.025 * cos(p.time*3.1),
+                       volume ? 0.10 : 0.11, volume ? 0.5 + 0.05 * cos(p.time*1.25) : 0.5);
+    float g = gaussian(uvw - center, volume ? 0.064 : 0.052);
+    if (g > 0.01) {
+        f = min(volume ? vec2(1.55, 1.65) : vec2(2.2, 2.0),
+                f + g * (volume ? vec2(0.28, 0.38) : vec2(0.42, 0.52)));
+        v.y += g * (volume ? 0.92 : 1.45);
+        v.x += g * (volume ? 0.24 : 0.16) * cos(p.time*2.7 + uvw.y*8.0);
+        if (volume) v.z += g * 0.22 * sin(p.time*2.3 + uvw.x*8.0);
+    }
+    if (p.brush.w > 0.5) {
+        float b = gaussian(uvw - p.brush.xyz, max(p.impulse.w, 0.025));
+        if (b > 0.005) {
+            f = min(vec2(2.4, 2.2), f + b * vec2(0.65, 0.75));
+            v += b * p.impulse.xyz;
+        }
+    }
+    v.y += dt * ((volume ? 0.72 : 0.85) * f.y - 0.08 * f.x);
+    v.x += dt * p.wind * 0.18;
+    if (!volume) v.z = 0.0;
+    float limit = volume ? 2.2 : 3.5;
+    float speed = length(v);
+    if (speed > limit) v *= limit / speed;
+    vb[i] = vec4(v, 0);
+    fb[i] = vec4(f, 0, 0);
+}
+
+// Solid neighbors mirror this cell's pressure; the open boundary is pinned to zero.
+float neighbor(uint j, float center) {
+    return flag[j] == 0 ? center : pressure[j];
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint y = p.size.x, z = y * p.size.y;
+    if (i >= z * p.size.z) return;
+    bool volume = p.size.z > 1;
+    float dt = volume ? 0.52 : 0.72;
+    uvec3 c = uvec3(i % y, (i / y) % p.size.y, i / z);
+    vec3 uvw = (vec3(c) + 0.5) / vec3(p.size);
+    switch (p.op) {
+    case 0: {
+        bool wall = c.x == 0 || c.x+1 == p.size.x || c.y == 0 ||
+                    (volume && (c.z == 0 || c.z+1 == p.size.z));
+        bool solid = p.obstacle.w > 0.001 && distance(uvw, p.obstacle.xyz) < p.obstacle.w;
+        flag[i] = wall ? 0 : c.y+1 == p.size.y ? 2 : solid ? 0 : 1;
+        break;
+    }
+    case 1:
+        advect(i, vec3(c), uvw, volume, dt);
+        break;
+    case 2: {
+        if (flag[i] != 1) { vort[i] = vec4(0); return; }
+        vec3 dx = vb[i+1].xyz - vb[i-1].xyz;
+        vec3 dy = vb[i+y].xyz - vb[i-y].xyz;
+        vec3 dz = volume ? vb[i+z].xyz - vb[i-z].xyz : vec3(0);
+        vec3 w = 0.5 * vec3(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x);
+        vort[i] = vec4(w, length(w));
+        break;
+    }
+    case 3: {
+        if (flag[i] != 1) { va[i] = vec4(0); return; }
+        vec3 g = 0.5 * vec3(vort[i+1].w - vort[i-1].w, vort[i+y].w - vort[i-y].w,
+                            volume ? vort[i+z].w - vort[i-z].w : 0.0);
+        vec3 v = vb[i].xyz;
+        if (length(g) > 1e-5) v += dt * (volume ? 0.92 : 0.55) * cross(normalize(g), vort[i].xyz);
+        va[i] = vec4(v, 0);
+        break;
+    }
+    case 4: {
+        pressure[i] = 0.0;
+        lastGrad[i] = lastUpdate[i] = vec4(0);
+        if (i == 0) logScale[0] = logScale[1] = vec4(vec3(log(0.1)), 0);
+        if (flag[i] != 1) { rhs[i] = 0.0; return; }
+        float div = 0.5 * ((va[i+1].x - va[i-1].x) + (va[i+y].y - va[i-y].y));
+        if (volume) div += 0.5 * (va[i+z].z - va[i-z].z);
+        rhs[i] = -div;
+        break;
+    }
+    case 5: {
+        if (flag[i] != 1) { grad[i] = vec4(0,0,0,1); return; }
+        uint neighbors[6] = uint[](i-1, i+1, i-y, i+y, i-z, i+z);
+        float diag = 0, sum = 0;
+        for (int k = 0; k < (volume ? 6 : 4); ++k) {
+            uint j = neighbors[k];
+            if (flag[j] != 0) diag += 1;
+            if (flag[j] == 1) sum += pressure[j];
+        }
+        grad[i] = vec4(vec3(diag * pressure[i] - sum - rhs[i]), 0);
+        break;
+    }
+    case 6: {
+        if (i == 0) logScale[0] = logScale[1];
+        float dp = (delta[i].x + delta[i].y + delta[i].z) * (1.0/3.0);
+        pressure[i] = flag[i] == 1 ? clamp(pressure[i] + dp, -200.0, 200.0) : 0.0;
+        lastGrad[i] = rawGrad[i];
+        lastUpdate[i] = vec4(vec3(dp), 0);
+        break;
+    }
+    case 7: {
+        if (flag[i] != 1) { vb[i] = vec4(0); return; }
+        float pc = pressure[i];
+        vec3 d = vec3(neighbor(i+1,pc) - neighbor(i-1,pc), neighbor(i+y,pc) - neighbor(i-y,pc),
+                      volume ? neighbor(i+z,pc) - neighbor(i-z,pc) : 0.0);
+        vb[i] = vec4(va[i].xyz - 0.5*d, 0);
+        break;
+    }
+    case 8:
+        va[i] = vb[i];
+        fa[i] = fb[i];
+        break;
+    }
+}

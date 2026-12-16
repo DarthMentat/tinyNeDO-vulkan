@@ -1,6 +1,6 @@
 # Tiny-NeDO Native Vulkan 1.3 Compute Backend (CoopMat / CoopMat2)
 
-Full native Vulkan 1.3 + Dear ImGui port of **Tiny-NeDO v3** (12 interactive scenes: 3-Layer Sphere, Trampoline, Curtain+Wind, Hammock 2-Way Rigid, Torus Knot SDF, Cloth Table, Cape+Capsules, Live Tearing, Soft-Body Jelly, ABD Rigid Box, PPO RL Cloth Fold, Cosserat Hair Rods, plus 128×128 Stress Test) featuring Auto selection and four live-switchable Stage-2/Stage-3 execution paths:
+Native Vulkan 1.3 + Dear ImGui port of **Tiny-NeDO v3** with 17 presets, including 2D and 3D smoke, PPO cloth folding, an animated cape and the 128×128 stress test. Auto selection and four live-switchable Stage-2/Stage-3 execution paths are available:
 
 - **`TINYNEDO_VK_MODE_AUTO` (`-1`, demo default)**: On solver creation, checks Repo GLSL, Scalar FP16 and supported matrix paths against Scalar FP16 for update/log-scale parity. It warms up the passing candidates and selects the fastest for that mesh by median GPU forward-pass time in rotating order.
 - **CoopMat (`TINYNEDO_VK_MODE_COOPMAT`, `2`)**: `VK_KHR_cooperative_matrix`, using `8×16×16` FP16→FP32 tiles with 16-lane subgroups or `16×16×16` tiles with 32-lane subgroups. `TINYNEDO_VK_MODE_COOPMAT_XMX` remains a source-compatibility alias.
@@ -139,6 +139,28 @@ To force a backend or run a short graphical check:
 ./build/demo_vulkan --backend auto --smoke-frames 3
 # Backend names: auto, repo, scalar, coopmat, coopmat2.
 ```
+
+### Sandbox demos
+
+Choose a preset in the HUD or launch it directly from `native/vulkan`:
+
+```bash
+./build/demo_vulkan --scene smoke2d --max-fps 60
+./build/demo_vulkan --scene smoke3d --max-fps 60
+./build/demo_vulkan --scene rl_fold --max-fps 60
+./build/demo_vulkan --scene cape_walk --max-fps 60
+```
+
+On Windows use `.\build\windows\bin\Release\demo_vulkan.exe` with the same arguments.
+`--smoke-frames N` just exits after N frames **in any scene**; it does not select smoke.
+
+- `smoke2d` (128×128) and `smoke3d` (32³) use the joint smoke weights and the same three-level neural pressure solve as the WebGPU sandbox. Drag to inject in 2D or orbit in 3D. **Shift+drag** injects in either mode. Drag the obstacle to move it. Wind, pressure iterations, wireframe, pause, step and reset work in both. The mesh-only backend benchmark is hidden for smoke.
+- `rl_fold` runs the trained PPO policy for 48 actions, holds the cloth, then restarts the episode. `cape_walk` attaches the shoulder pins to a walking seven-capsule rig. `cape` retains the original static rig.
+- Other scene IDs: `sphere3`, `trampoline`, `jelly`, `abd_box`, `curtain`, `pull`, `hammock`, `hammock2way`, `torusknot`, `tear`, `hair_rods`, `stress`.
+
+Keep `tiny_nedo_v3_smoke_joint_w32.f16.bin` and `ppo_fold_policy.json` beside the standard weights file in `weights/`. If you pass `--weights`, its directory is used to find those two assets.
+
+### Standalone benchmark
 
 The standalone benchmark checks parity before timing. Each full-step sample
 starts from the same reset state; backend order rotates, and results use medians
@@ -387,7 +409,7 @@ matrix tile is not universal.
 *Parity*: CoopMat vs Repo GLSL max abs diff = `1.317e-06` (FP16 tolerance).
 
 ## Interactive Controls
-- **HUD Panel**: Full v3 parity controls (12 scenes + 128×128 stress test, Fabric presets, Iterations, Wind, Gravity, Tear/Plasticity, RL Fold, VSync toggle, live GPU MHz readout, and backend benchmark)
+- **HUD Panel**: Scene picker, backend selection, scene-specific settings, VSync, pause, step and reset. Press **`H`** to hide or show it.
 - **Left-Drag / Scroll**: Orbit / Zoom · **`Shift` + Left-Drag**: Soft Pinch-Pull cloth
 - **`B`**: Cycle **Auto** / **Repo GLSL** / **Scalar FP16** / **CoopMat** / **CoopMat2**, skipping unavailable paths. The HUD badge and window title show the active backend.
 - **`Space` / `R` / `Esc`**: Pause / Reset / Quit

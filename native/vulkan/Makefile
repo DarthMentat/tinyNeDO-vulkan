@@ -28,6 +28,9 @@ IMGUI_OBJS := build/imgui_imgui.o \
 
 all: build/bench_vulkan build/bench_scenes_vulkan build/demo_vulkan build/test_parity_vulkan build/conformance_vulkan
 
+build/bench_vulkan build/bench_scenes_vulkan build/demo_vulkan build/test_parity_vulkan build/conformance_vulkan: include/tinynedo_smoke.h
+build/demo_vulkan build/test_parity_vulkan: include/tinynedo_fold.h
+
 build:
 	mkdir -p build
 

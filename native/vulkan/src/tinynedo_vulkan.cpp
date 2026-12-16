@@ -1,4 +1,5 @@
 #include "tinynedo_vulkan.h"
+#include "tinynedo_smoke.h"
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
@@ -193,6 +194,8 @@ struct TinyNedoVulkanSolver {
     ComputePipe pReduce, pEncode, pEncodeCoopMat, pEncodeCoopMat2, pRestrict, pCoarse1, pSuper, pCoarse2;
     ComputePipe pUpdateRepo, pUpdateScalar, pUpdateCoopMat, pUpdateCoopMat2, pFinish;
     ComputePipe pGlobalStats, pControl;
+    ComputePipe pSmoke;
+    VkBuf bFlags, bVelocityA, bVelocityB, bFieldA, bFieldB, bCurl, bPressure, bRhs;
 
     // Reusable command buffers
     VkCommandBuffer cmdFwd[TINYNEDO_VK_MODE_COUNT] = {};
@@ -1758,9 +1761,80 @@ static void initSolverResources(
     submitCommands(s);
 }
 
+tn_smoke::Buffers tn_smoke::init(TinyNedoVulkanSolver* s, const char* spvDir) {
+    if (!s->hasSuper || s->pSmoke.pipe) {
+        std::fprintf(stderr, "Smoke requires a fresh three-level v3 solver.\n");
+        std::abort();
+    }
+    auto cells = [&](uint32_t bytes) { return createBuf(s, s->N * bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT); };
+    s->bFlags = cells(4);
+    s->bVelocityA = cells(16);
+    s->bVelocityB = cells(16);
+    s->bFieldA = cells(16);
+    s->bFieldB = cells(16);
+    s->bCurl = cells(16);
+    s->bPressure = cells(4);
+    s->bRhs = cells(4);
+    std::vector<BindingSpec> bindings;
+    for (const VkBuf* b : {&s->bFlags, &s->bVelocityA, &s->bVelocityB, &s->bFieldA, &s->bFieldB,
+                           &s->bCurl, &s->bPressure, &s->bRhs, &s->bGrad, &s->bRawGrad,
+                           &s->bLastGrad, &s->bLastUpd, &s->bUpdOut, &s->bLogScale}) {
+        bindings.push_back({uint32_t(bindings.size()), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, b->buf, b->size});
+    }
+    s->pSmoke = createComputePipe(s, std::string(spvDir) + "/smoke_sim.spv", bindings, sizeof(Params));
+    submitCommands(s);
+    return {s->bFieldA.buf, s->bVelocityA.buf};
+}
+
+void tn_smoke::stepAsync(TinyNedoVulkanSolver* s, Params p, int iterations, int mode) {
+    if (!s->pSmoke.pipe || p.nx * p.ny * p.nz != s->N) {
+        std::fprintf(stderr, "Smoke grid does not match the initialized solver.\n");
+        std::abort();
+    }
+    waitPending(s);
+    mode = resolveMode(s, mode);
+    VkCommandBuffer cmd = s->cmdStep[mode];
+    s->cachedSubsteps[mode] = 0;
+    VK_CHECK(vkResetCommandBuffer(cmd, 0));
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
+    vkCmdResetQueryPool(cmd, s->queryPool, 0, 2);
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->queryPool, 0);
+    enum : uint32_t { Masks, Advect, Curl, Confine, Divergence, Residual, Update, Project, Commit };
+    auto run = [&](uint32_t op) {
+        p.op = op;
+        cmdDispatch(cmd, s->pSmoke, groups64(s->N), &p, sizeof(p));
+        cmdBarrier(cmd);
+    };
+    run(Masks);
+    run(Advect);
+    run(Curl);
+    run(Confine);
+    run(Divergence);
+    for (int i = 0; i < std::clamp(iterations, 4, 20); ++i) {
+        run(Residual);
+        recordNedoForward(s, cmd, mode);
+        run(Update);
+    }
+    run(Project);
+    run(Commit);
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->queryPool, 1);
+    VK_CHECK(vkEndCommandBuffer(cmd));
+    submitCommands(s, cmd, false, true);
+}
+
+void tn_smoke::readback(TinyNedoVulkanSolver* s, float* field, float* velocity, float* pressure) {
+    readBuf(s, s->bFieldA, field, s->N * 16);
+    readBuf(s, s->bVelocityA, velocity, s->N * 16);
+    readBuf(s, s->bPressure, pressure, s->N * 4);
+}
+
 void tinynedo_vulkan_destroy(TinyNedoVulkanSolver* s) {
     if (!s) return;
     vkDeviceWaitIdle(s->dev);
+    destroyPipe(s->dev, s->pSmoke);
+    for (VkBuf* b : {&s->bFlags, &s->bVelocityA, &s->bVelocityB, &s->bFieldA, &s->bFieldB,
+                     &s->bCurl, &s->bPressure, &s->bRhs}) destroyBuf(s->dev, *b);
     destroyPipe(s->dev, s->pPrepare);
     destroyPipe(s->dev, s->pVertexGrad);
     destroyPipe(s->dev, s->pClothGrad);

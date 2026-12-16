@@ -1,6 +1,7 @@
 #include "tinynedo_vulkan.h"
 #include "tinynedo_scenes.h"
 #include "tinynedo_app_paths.h"
+#include "tinynedo_fold.h"
 
 #include <cmath>
 #include <cstdio>
@@ -62,7 +63,7 @@ static TinyNedoVulkanStepParams makeStepParams(const tn_scene::BuiltScene& sc, i
     p.yield_rate = sc.yieldRate;
     p.tear_thresh = sc.tearThresh;
     p.min_dm_scale = sc.minDmScale;
-    p.use_pin_targets = (sc.isRlFold || sc.hasRods) ? 1 : 0;
+    p.use_pin_targets = (sc.isRlFold || sc.hasRods || sc.id == "cape_walk") ? 1 : 0;
     p.use_voxel_sdf = (sc.voxelSdfRes > 0) ? 1 : 0;
     p.use_rigid_bodies = sc.hasGpuRigid ? 1 : 0;
     p.use_rods = sc.hasRods ? 1 : 0;
@@ -443,6 +444,8 @@ static bool testMatrixTileTails(const char* weights, const char* spv, bool stora
 
 static bool testTrajectory(const std::string& preset, const char* weights, const char* spv, int frames, int mode) {
     auto sc = tn_scene::buildPresetScene(preset);
+    tn_scene::FoldPolicy fold;
+    if (sc.isRlFold && !fold.load(weights)) return false;
     auto desc = sc.toMeshDesc();
     auto* solver = tinynedo_vulkan_create(&desc, weights, spv);
     if (!solver) return false;
@@ -467,21 +470,13 @@ static bool testTrajectory(const std::string& preset, const char* weights, const
             p.sphere_vel[1] = (cyc < 1.8f) ? (-dropDist * 6.0f * frac * (1.0f - frac) / 1.8f) : 0.0f;
         }
         if (sc.isRlFold) {
-            float cyc = std::fmod(simTime, 5.0f);
-            float u = std::min(std::max((cyc - 0.3f) / 2.2f, 0.0f), 1.0f);
-            float s = u * u * (3.0f - 2.0f * u);
-            float zA = -0.35f + 0.70f * s;
-            float yA = 0.016f + 0.19f * std::sin(3.14159265f * s);
-            std::fill(pinTargets.begin(), pinTargets.end(), 0.0f);
-            uint32_t v0 = sc.rlGripV0, v1 = sc.rlGripV1;
-            pinTargets[v0 * 4 + 0] = sc.positions[v0 * 4 + 0];
-            pinTargets[v0 * 4 + 1] = yA;
-            pinTargets[v0 * 4 + 2] = zA;
-            pinTargets[v0 * 4 + 3] = 1.0f;
-            pinTargets[v1 * 4 + 0] = sc.positions[v1 * 4 + 0];
-            pinTargets[v1 * 4 + 1] = yA;
-            pinTargets[v1 * 4 + 2] = zA;
-            pinTargets[v1 * 4 + 3] = 1.0f;
+            fold.advance();
+            fold.setTargets(pinTargets, sc.rlGripV0, sc.rlGripV1);
+            tinynedo_vulkan_set_pin_targets(solver, pinTargets.data(), sc.N);
+        }
+        if (preset == "cape_walk") {
+            tn_scene::poseCape(sc, float(f+1) / 60, &pinTargets);
+            tinynedo_vulkan_set_capsules(solver, sc.capsules.data(), uint32_t(sc.capsules.size()));
             tinynedo_vulkan_set_pin_targets(solver, pinTargets.data(), sc.N);
         }
         if (sc.hasRods) {
@@ -564,9 +559,21 @@ static bool testTrajectory(const std::string& preset, const char* weights, const
     } else {
         if (preset == "torusknot") ok = ok && (maxY > 0.25f);
         if (preset == "rl_fold") {
-            float y0 = pos[sc.rlGripV0 * 4 + 1];
-            float y1 = pos[sc.rlGripV1 * 4 + 1];
-            ok = ok && (y0 > 0.12f) && (y1 > 0.12f) && (std::fabs(y0 - y1) < 0.02f);
+            // Grippers after 48 PPO actions in demo.js, including the hold period.
+            const float expected[] = {-0.29447405f, 0.045f, 0.28819401f, 0.29712351f, 0.045f, 0.29288162f};
+            for (int g = 0; g < 2; ++g) {
+                uint32_t v = g ? sc.rlGripV1 : sc.rlGripV0;
+                for (int k = 0; k < 3; ++k)
+                    ok &= std::abs(pos[4*v+k] - expected[3*g+k]) < 1e-4f;
+            }
+        }
+        if (preset == "cape_walk") {
+            ok &= std::abs(pos[2] - sc.positions[2]) > 0.01f;
+            for (uint32_t i = 0; i < sc.N; ++i) {
+                if (!sc.pinned[i]) continue;
+                for (int k = 0; k < 3; ++k)
+                    ok &= std::abs(pos[i*4+k] - pinTargets[i*4+k]) < 1e-4f;
+            }
         }
         if (preset == "jelly") {
             uint32_t sharpCount = 0;
@@ -579,6 +586,48 @@ static bool testTrajectory(const std::string& preset, const char* weights, const
                     ok ? "PASS" : "FAIL", frames, preset.c_str(), totalGpuMs / frames, minY, maxY, maxR, meanJ, minJ, negTets, sc.T);
     }
 
+    tinynedo_vulkan_destroy(solver);
+    return ok;
+}
+
+static bool testSmoke(const char* preset, const char* weights, const char* spv, int mode) {
+    auto sc = tn_scene::buildPresetScene(preset);
+    auto desc = sc.toMeshDesc();
+    auto* solver = tinynedo_vulkan_create(&desc, smokeWeightsPath(weights).c_str(), spv);
+    if (!solver) return false;
+    tn_smoke::init(solver, spv);
+    auto& p = sc.smoke;
+    std::vector<float> field(sc.N * 4), velocity(sc.N * 4), pressure(sc.N);
+    auto cell = [&](float x, float y) {
+        return ((p.nz / 2) * p.ny + uint32_t(y * p.ny)) * p.nx + uint32_t(x * p.nx);
+    };
+    auto advance = [&]() {
+        p.time += 1.0f / 60;
+        tn_smoke::stepAsync(solver, p, 4, mode);
+        tn_smoke::readback(solver, field.data(), velocity.data(), pressure.data());
+    };
+    advance();
+    uint32_t source = cell(0.52f, 0.11f), brush = cell(0.25f, 0.7f);
+    bool ok = field[4 * source] > 0.1f && velocity[4 * source + 1] > 0 && field[4 * brush] == 0;
+    p.brush[0] = 0.25f;
+    p.brush[1] = 0.7f;
+    p.brush[3] = 1;
+    p.impulse[1] = 1;
+    advance();
+    ok &= field[4 * brush] > 0.5f;
+    p.obstacle[0] = p.brush[0];
+    p.obstacle[1] = p.brush[1];
+    advance();
+    ok &= field[4 * brush] == 0 && velocity[4 * brush + 1] == 0 && pressure[brush] == 0;
+    float peak = 0;
+    for (uint32_t i = 0; i < sc.N; ++i) {
+        ok &= std::isfinite(pressure[i]) && std::isfinite(field[i*4]) && std::isfinite(field[i*4+1]);
+        for (int k = 0; k < 3; ++k) ok &= std::isfinite(velocity[i*4+k]);
+        if (p.nz == 1) ok &= velocity[i*4+2] == 0;
+        peak = std::max(peak, std::abs(pressure[i]));
+    }
+    ok &= peak > 1e-4f && peak < 200;
+    std::printf("[%s] %s: emitter, brush, moving obstacle, peak pressure %.4f\n", ok ? "PASS" : "FAIL", preset, peak);
     tinynedo_vulkan_destroy(solver);
     return ok;
 }
@@ -623,8 +672,11 @@ int main(int argc, char** argv) {
     allOk &= testTrajectory("hammock2way", weights, spv, 90, mode);
     allOk &= testTrajectory("torusknot",   weights, spv, 90, mode);
     allOk &= testTrajectory("tear",        weights, spv, 90, mode);
-    allOk &= testTrajectory("rl_fold",     weights, spv, 90, mode);
+    allOk &= testTrajectory("rl_fold",     weights, spv, 110, mode);
+    allOk &= testTrajectory("cape_walk",   weights, spv, 45, mode);
     allOk &= testTrajectory("hair_rods",   weights, spv, 90, mode);
+    allOk &= testSmoke("smoke2d", weights, spv, mode);
+    allOk &= testSmoke("smoke3d", weights, spv, mode);
 
     std::printf("\n=== PARITY SUITE: %s ===\n", allOk ? "ALL PASSED" : "FAILED");
     return allOk ? 0 : 1;

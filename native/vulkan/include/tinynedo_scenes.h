@@ -1,5 +1,6 @@
 #pragma once
 #include "tinynedo_vulkan.h"
+#include "tinynedo_smoke.h"
 
 #include <algorithm>
 #include <array>
@@ -230,6 +231,9 @@ struct BuiltScene {
     bool enablePlastic = false;
     float yieldThresh = 1.18f, yieldRate = 0.22f, tearThresh = 1.55f, minDmScale = 0.25f;
 
+    bool isSmoke = false;
+    tn_smoke::Params smoke{};
+
     // RL Cloth Fold (rl_fold)
     bool isRlFold = false;
     uint32_t rlGripV0 = 0, rlGripV1 = 0;
@@ -361,7 +365,93 @@ inline void buildCoarseGraph(
     outRowPtr[outC] = uint32_t(outNbrs.size());
 }
 
+// examples/three: shoulder pins and collision capsules share the same walking rig.
+inline void poseCape(BuiltScene& sc, float time, std::vector<float>* pins) {
+    float phase = time * 3.2f, stride = std::sin(phase);
+    float yaw = std::sin(time * 0.65f) * 0.55f;
+    float roll = stride * 0.05f, pitch = 0.08f + std::cos(phase * 2) * 0.025f;
+    auto root = [&](Vec3 v) -> Vec3 {
+        return {v.x*std::cos(yaw) + v.z*std::sin(yaw), v.y + std::abs(stride)*0.045f,
+                v.z*std::cos(yaw) - v.x*std::sin(yaw)};
+    };
+    auto torso = [&](float x, float y, float z) {
+        float h = x*std::sin(roll) + y*std::cos(roll);
+        return root({x*std::cos(roll) - y*std::sin(roll),
+                     1.05f + h*std::cos(pitch) - z*std::sin(pitch),
+                     h*std::sin(pitch) + z*std::cos(pitch)});
+    };
+    auto capsule = [&](int index, Vec3 a, Vec3 b, float radius) {
+        auto& cap = sc.capsules[index];
+        Vec3 prev{cap.p0[0]+cap.p1[0], cap.p0[1]+cap.p1[1], cap.p0[2]+cap.p1[2]};
+        Vec3 velocity = time > 0 ? (a + b - prev) * 30.0f : Vec3{};
+        cap = {{a.x,a.y,a.z}, radius, {b.x,b.y,b.z}, 0, {velocity.x,velocity.y,velocity.z}, 0};
+    };
+    capsule(0, torso(0,0.02f,0), torso(0,0.36f,0), 0.162f);
+    capsule(1, torso(-0.18f,0.36f,0), torso(0.18f,0.36f,0), 0.085f);
+    Vec3 head = torso(0,0.56f,0.02f);
+    capsule(2, head, head, 0.125f);
+    for (int side = 0; side < 2; ++side) {
+        float angle = (side ? -0.48f : 0.48f) * stride;
+        auto leg = [&](float y) {
+            return root({side ? 0.095f : -0.095f, 0.96f + y*std::cos(angle), y*std::sin(angle)});
+        };
+        capsule(3+2*side, leg(-0.05f), leg(-0.39f), 0.088f);
+        capsule(4+2*side, leg(-0.45f), leg(-0.79f), 0.075f);
+    }
+    if (!pins) return;
+    pins->assign(sc.N * 4, 0);
+    for (uint32_t i = 0; i < sc.N; ++i) {
+        if (!sc.pinned[i]) continue;
+        const float* rest = sc.positions.data() + i * 4;
+        Vec3 q = torso(rest[0], rest[1]-1.05f, rest[2]);
+        float* target = pins->data() + i * 4;
+        target[0] = q.x; target[1] = q.y; target[2] = q.z; target[3] = 1;
+    }
+}
+
+// Match smoke.js: self first, then -/+ neighbors in axis order at every level.
+inline BuiltScene buildSmokeGrid(bool volume) {
+    BuiltScene sc{};
+    sc.id = volume ? "smoke3d" : "smoke2d";
+    sc.isSmoke = true;
+    sc.smoke = tn_smoke::Params(volume);
+    sc.defaultSubsteps = 1;
+    sc.defaultIters = 6;
+    sc.defaultEE = false;
+    const uint32_t step = volume ? 2 : 4;
+    auto count = [=](uint32_t n) { return n * n * (volume ? n : 1u); };
+    auto level = [&](uint32_t n, std::vector<uint32_t>& rows, std::vector<uint32_t>& neighbors,
+                     std::vector<uint32_t>* parent, std::vector<float>* inv) {
+        const uint32_t m = n / step;
+        if (inv) inv->assign(count(m), 1.0f / count(step));
+        for (uint32_t i = 0; i < count(n); ++i) {
+            uint32_t x = i % n, y = (i / n) % n, z = i / (n * n);
+            rows.push_back(uint32_t(neighbors.size()));
+            neighbors.push_back(i);
+            if (x) neighbors.push_back(i - 1);
+            if (x + 1 < n) neighbors.push_back(i + 1);
+            if (y) neighbors.push_back(i - n);
+            if (y + 1 < n) neighbors.push_back(i + n);
+            if (z) neighbors.push_back(i - n * n);
+            if (volume && z + 1 < n) neighbors.push_back(i + n * n);
+            if (parent) parent->push_back(((z / step) * m + y / step) * m + x / step);
+        }
+        rows.push_back(uint32_t(neighbors.size()));
+    };
+    const uint32_t n = sc.smoke.nx;
+    level(n, sc.csrRowPtr, sc.csrNeighbors, &sc.clusterId, &sc.clusterInvSize);
+    level(n / step, sc.coarseRowPtr, sc.coarseNeighbors, &sc.superId, &sc.superInvSize);
+    level(n / step / step, sc.superRowPtr, sc.superNeighbors, nullptr, nullptr);
+    sc.N = count(n);
+    sc.C = count(n / step);
+    sc.S = count(n / step / step);
+    sc.positions.resize(sc.N * 4);
+    sc.pinned.resize(sc.N);
+    return sc;
+}
+
 inline BuiltScene buildPresetScene(const std::string& preset) {
+    if (preset == "smoke2d" || preset == "smoke3d") return buildSmokeGrid(preset == "smoke3d");
     BuiltScene sc;
     sc.id = preset;
 
@@ -407,6 +497,11 @@ inline BuiltScene buildPresetScene(const std::string& preset) {
                     px = cosY * rx - sinY * rz;
                     py = y0;
                     pz = sinY * rx + cosY * rz;
+                } else if (preset == "cape_walk") {
+                    float t = w + 0.5f;
+                    px = u * sizeX * (0.56f + 0.58f*t);
+                    py = y0 - t*sizeY;
+                    pz = -0.175f - 0.03f*std::sin(t*3.14159265f);
                 } else {
                     px = u * sizeX * scale;
                     py = y0 - (float(iz) / float(ny - 1)) * sizeY * scale;
@@ -653,14 +748,14 @@ inline BuiltScene buildPresetScene(const std::string& preset) {
         sc.title = "RL Cloth Fold";
         sc.isRlFold = true;
         sc.rlGripV0 = 0u;
-        sc.rlGripV1 = 15u;
-        sc.mu = 24.0f; sc.ka = 38.0f; sc.kb = 1.5e-3f; sc.friction = 0.65f; sc.damping = 0.55f;
-        sc.contactK = 3600.0f; sc.sdfK = 6000.0f; sc.contactR = 0.0085f; sc.queryRadius = 0.020f;
-        float col[3] = {0.28f, 0.68f, 0.58f};
-        addClothGrid(16, 16, 0.62f, 0.62f, 0.025f, false, col,
-            [](uint32_t ix, uint32_t iz, uint32_t, uint32_t ny) {
-                return ix == 0 && (iz == 0 || iz == ny - 1);
-            }, 0.24f);
+        sc.rlGripV1 = 15u * 16u;
+        sc.mu = 30.0f; sc.ka = 36.0f; sc.kb = 1.2e-3f; sc.friction = 0.52f; sc.damping = 0.46f;
+        sc.contactK = 4200.0f; sc.sdfK = 6000.0f; sc.contactR = 0.009f; sc.queryRadius = 0.020f;
+        float col[3] = {0.22f, 0.76f, 0.62f};
+        addClothGrid(16, 16, 0.60f, 0.60f, 0.03f, false, col,
+            [](uint32_t ix, uint32_t iz, uint32_t nx, uint32_t) {
+                return iz == 0 && (ix == 0 || ix == nx - 1);
+            }, 0.28f);
     } else if (preset == "hair_rods") {
         sc.title = "Hair / Rods";
         sc.hasRods = true;
@@ -727,6 +822,16 @@ inline BuiltScene buildPresetScene(const std::string& preset) {
                 return (ix == 0 || ix == nx - 1) &&
                        (iz <= 3 || iz >= ny - 4 || std::abs(int(iz) - int((ny - 1) / 2)) <= 2);
             }, 0.28f);
+    } else if (preset == "cape_walk") {
+        sc.title = "Walking Cape";
+        sc.mu = 24.0f; sc.ka = 40.0f; sc.kb = 1.3e-4f;
+        sc.defaultWind[2] = -3.4f;
+        sc.defaultWindDrag = 0.22f;
+        sc.hasCapsules = true;
+        sc.capsules.resize(7);
+        poseCape(sc, 0, nullptr);
+        addClothGrid(29, 35, 0.76f, 1.12f, 1.43f, true, LAYER_PALETTE[0],
+            [](uint32_t, uint32_t iz, uint32_t, uint32_t) { return iz == 0; }, 0.24f);
     } else if (preset == "cape") {
         sc.title = "Cape + Capsules";
         sc.mu = 24.0f; sc.ka = 40.0f; sc.kb = 1.4e-3f; sc.friction = 0.48f; sc.damping = 0.45f;

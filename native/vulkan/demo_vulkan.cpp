@@ -1,8 +1,5 @@
 // Tiny-NeDO v3 — Native Vulkan 1.3 + CoopMat / CoopMat2 Interactive Sandbox
-// Replicates the WebGPU sandbox (index.html / demo.js) with Dear ImGui HUD, all 12 scenes
-// (3-Layer Sphere, Cloth + Jelly, Soft Jelly, ABD Box, Curtain, Cloth Table, Cape + Capsules,
-// 2-Way Rigid, Torus-Knot SDF, Tearable Silk, RL Cloth Fold, Hair / Rods) + 128x128 Stress,
-// GPU smooth normals, and live backend switching.
+// WebGPU sandbox presets, Eulerian smoke, and native extras with live backend switching.
 
 #define GLFW_INCLUDE_VULKAN
 #include <GLFW/glfw3.h>
@@ -14,6 +11,7 @@
 #include "tinynedo_vulkan.h"
 #include "tinynedo_scenes.h"
 #include "tinynedo_app_paths.h"
+#include "tinynedo_fold.h"
 
 #include <algorithm>
 #include <array>
@@ -274,8 +272,7 @@ struct SceneEntry {
     const char* label;
 };
 
-static const int kNumScenes = 13;
-static const SceneEntry kScenes[kNumScenes] = {
+static const SceneEntry kScenes[] = {
     {"sphere3",     "3-Layer Sphere"},
     {"trampoline",  "Cloth + Jelly"},
     {"jelly",       "Soft Jelly"},
@@ -289,7 +286,23 @@ static const SceneEntry kScenes[kNumScenes] = {
     {"rl_fold",     "RL Cloth Fold"},
     {"hair_rods",   "Hair / Rods"},
     {"stress",      "128x128 Stress"},
+    {"smoke2d",     "2D Smoke"},
+    {"smoke3d",     "3D Smoke"},
+    {"hammock",     "Hammock"},
+    {"cape_walk",   "Walking Cape"},
 };
+static constexpr int kNumScenes = int(std::size(kScenes));
+
+struct SmokeCamera {
+    Vec3 eye; float aspect;
+    Vec3 right; float tanHalf;
+    Vec3 up; float time;
+    Vec3 forward; float wire;
+    float obstacle[4];
+    uint32_t nx, ny, nz, pad;
+};
+static_assert(sizeof(SmokeCamera) == 96);
+static constexpr float kSmokeTanHalf = 0.38386404f; // tan(21 degrees)
 
 struct RenderPC {
     Mat4 viewProj;
@@ -374,8 +387,7 @@ struct DemoState {
     tn_scene::ColliderBox curBox{};
     float boxVel[3] = {0, 0, 0};
     float sphereVel[3] = {0, 0, 0};
-    float rlGrip0[3] = {0, 0, 0};
-    float rlGrip1[3] = {0, 0, 0};
+    tn_scene::FoldPolicy fold;
 
     // Stats
     double fpsSmooth = 60.0;
@@ -396,17 +408,58 @@ static Vec3 computeCamPos(const DemoState& st) {
 }
 
 static void screenRay(const DemoState& st, double mx, double my, int winW, int winH,
-                      Vec3& outOrig, Vec3& outDir) {
+                      Vec3& outOrig, Vec3& outDir, float tanHalf = 0.41421356f) {
     Vec3 eye = computeCamPos(st);
     Vec3 f = vnorm(vsub(st.target, eye));
     Vec3 r = vnorm(vcross(f, {0, 1, 0}));
     Vec3 u = vcross(r, f);
     float aspect = float(std::max(winW, 1)) / float(std::max(winH, 1));
-    float tanHalf = std::tan(0.5f * (45.0f * 3.14159265f / 180.0f));
     float ndcX = float(2.0 * mx / std::max(winW, 1) - 1.0);
     float ndcY = float(1.0 - 2.0 * my / std::max(winH, 1));
     outOrig = eye;
     outDir = vnorm(vadd(f, vadd(vmul(r, ndcX * aspect * tanHalf), vmul(u, ndcY * tanHalf))));
+}
+
+static void smokePointer(GLFWwindow* window, DemoState& st, tn_smoke::Params& p, bool begin, int mode) {
+    int w, h;
+    glfwGetWindowSize(window, &w, &h);
+    if (w <= 0 || h <= 0) return;
+    bool volume = p.nz > 1;
+    Vec3 q;
+    bool hit = false;
+    if (!volume) {
+        q = {0.5f + float(st.lastX - 0.5*w) / (0.88f*h), 0.5f + float(0.5*h - st.lastY) / (0.88f*h), 0.5f};
+        if (q.x < 0 || q.x > 1 || q.y < 0 || q.y > 1) return;
+        hit = std::hypot(q.x-p.obstacle[0], q.y-p.obstacle[1]) < p.obstacle[3]*1.25f;
+    } else {
+        Vec3 ro, rd;
+        screenRay(st, st.lastX, st.lastY, w, h, ro, rd, kSmokeTanHalf);
+        Vec3 toCenter = vsub({0,0.5f,0}, ro);
+        float denom = vdot(rd, toCenter);
+        if (denom <= 1e-5f) return;
+        q = vadd(vadd(ro, vmul(rd, vdot(toCenter,toCenter) / denom)), {0.5f,0,0.5f});
+        Vec3 toObs = vsub({p.obstacle[0]-0.5f,p.obstacle[1],p.obstacle[2]-0.5f}, ro);
+        Vec3 d = vsub(toObs, vmul(rd, vdot(toObs,rd)));
+        hit = vdot(toObs,rd) > 0 && vdot(d,d) < p.obstacle[3]*p.obstacle[3]*2.56f;
+    }
+    if (begin) {
+        st.draggingCollider = mode == 2 || (mode == 0 && hit);
+        st.draggingOrbit = volume && mode == 0 && !hit;
+        st.draggingPull = !st.draggingCollider && !st.draggingOrbit;
+        p.brush[3] = st.draggingPull ? 1.0f : 0.0f;
+    }
+    float coords[] = {q.x, q.y, q.z};
+    for (int k = 0; k < 3; ++k) {
+        if (st.draggingCollider) {
+            float margin = p.obstacle[3] + 0.04f;
+            p.obstacle[k] = std::clamp(coords[k], margin, 1.0f-margin);
+        } else if (st.draggingPull) {
+            float pos = volume ? std::clamp(coords[k], 0.06f, 0.94f) : coords[k];
+            float impulse = (pos - p.brush[k]) * (volume ? 28.0f : 55.0f) + (k == 1 ? 0.25f : 0.0f);
+            p.impulse[k] = begin ? (k == 1 ? (volume ? 0.6f : 0.8f) : 0.0f) : std::clamp(impulse, -3.0f, 3.0f);
+            p.brush[k] = pos;
+        }
+    }
 }
 
 static void applyImGuiStyle() {
@@ -482,9 +535,16 @@ int main(int argc, char** argv) {
             }
         } else if (a == "--weights" && i + 1 < argc) weightsPath = argv[++i];
         else if (a == "--spv" && i + 1 < argc) spvDir = argv[++i];
-        else if (a == "--scene" && i + 1 < argc) {
-            std::string s = argv[++i];
+        else if (a == "--scene") {
+            std::string s = i + 1 < argc ? argv[++i] : "";
+            initialScene = -1;
             for (int k = 0; k < kNumScenes; ++k) if (s == kScenes[k].id) initialScene = k;
+            if (initialScene < 0) {
+                std::fprintf(stderr, "Unknown scene '%s'. Available scenes:", s.c_str());
+                for (const auto& entry : kScenes) std::fprintf(stderr, " %s", entry.id);
+                std::fprintf(stderr, "\n");
+                return 1;
+            }
         } else if (a == "--smoke-frames" && i + 1 < argc) {
             smokeFrames = std::atoi(argv[++i]);
         } else if (a == "--backend") {
@@ -1024,6 +1084,24 @@ int main(int argc, char** argv) {
     VkPipelineLayout clothPL = VK_NULL_HANDLE;
     VK_CHECK(vkCreatePipelineLayout(device, &cplCI, nullptr, &clothPL));
 
+    VkDescriptorSetLayoutBinding smokeBinds[2] = {
+        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo smokeDCI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    smokeDCI.bindingCount = 2;
+    smokeDCI.pBindings = smokeBinds;
+    VkDescriptorSetLayout smokeDSL = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorSetLayout(device, &smokeDCI, nullptr, &smokeDSL));
+    VkPushConstantRange smokePCR{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(SmokeCamera)};
+    VkPipelineLayoutCreateInfo smokePCI{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    smokePCI.setLayoutCount = 1;
+    smokePCI.pSetLayouts = &smokeDSL;
+    smokePCI.pushConstantRangeCount = 1;
+    smokePCI.pPushConstantRanges = &smokePCR;
+    VkPipelineLayout smokePL = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(device, &smokePCI, nullptr, &smokePL));
+
     // Solid Collider / Floor Graphics Pipeline (1 UBO + 1 SSBO RigidBodyBuf + SolidPC)
     VkDescriptorSetLayoutBinding solidBinds[2]{
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -1119,6 +1197,7 @@ int main(int argc, char** argv) {
     VkPipeline clothPipeFill = makeGraphicsPipeline(spvDir + "/cloth.vert.spv", spvDir + "/cloth.frag.spv", clothPL, false, false, false);
     VkPipeline clothPipeWire = makeGraphicsPipeline(spvDir + "/cloth.vert.spv", spvDir + "/cloth.frag.spv", clothPL, false, false, true);
     VkPipeline solidPipe     = makeGraphicsPipeline(spvDir + "/solid.vert.spv", spvDir + "/solid.frag.spv", solidPL, true,  true,  false);
+    VkPipeline smokePipe = VK_NULL_HANDLE;
 
     // Allocate descriptor sets
     auto allocDS = [&](VkDescriptorSetLayout dsl) {
@@ -1137,6 +1216,7 @@ int main(int argc, char** argv) {
     VkDescriptorSet clothFineDS = allocDS(clothDSL);
     VkDescriptorSet clothHairDS = allocDS(clothDSL);
     VkDescriptorSet solidDS     = allocDS(solidDSL);
+    VkDescriptorSet smokeDS     = allocDS(smokeDSL);
 
     {
         VkDescriptorBufferInfo uboInfo{solidCamUBO.buf, 0, sizeof(SolidCameraUBO)};
@@ -1214,6 +1294,8 @@ int main(int argc, char** argv) {
         st.simTime = 0.0f;
         st.sphereYaw = 0.0f;
         st.pullVertex = 0xFFFFFFFFu;
+        st.draggingOrbit = st.draggingPull = st.draggingCollider = false;
+        st.benchRequested = false;
         st.curSphere = scene.sphere;
         st.curBox = scene.box;
         st.boxVel[0] = st.boxVel[1] = st.boxVel[2] = 0.0f;
@@ -1226,14 +1308,19 @@ int main(int argc, char** argv) {
 
         // Camera framing tailored per scene
         std::string sid(kScenes[idx].id);
-        if (sid == "stress") {
+        if (scene.isSmoke) {
+            st.dist = 1.92f; st.target = {0.0f, 0.48f, 0.0f}; st.yaw = 0.52f; st.pitch = 0.26f;
+        } else if (sid == "stress") {
             st.dist = 1.95f; st.target = {0.0f, 0.34f, 0.0f}; st.yaw = 0.65f; st.pitch = 0.44f;
         } else if (sid == "jelly") {
             st.dist = 1.75f; st.target = {0.08f, 0.30f, 0.0f}; st.yaw = 0.55f; st.pitch = 0.38f;
         } else if (sid == "trampoline" || sid == "hammock2way") {
             st.dist = 1.85f; st.target = {0.0f, 0.38f, 0.0f}; st.yaw = 0.62f; st.pitch = 0.42f;
         } else if (sid == "rl_fold") {
-            st.dist = 1.35f; st.target = {0.0f, 0.08f, 0.0f}; st.yaw = 0.55f; st.pitch = 0.55f;
+            if (!st.fold.load(weightsPath)) std::exit(1);
+            st.dist = 1.44f; st.target = {0.0f, 0.10f, 0.04f}; st.yaw = 0.58f; st.pitch = 0.54f;
+        } else if (sid == "cape_walk") {
+            st.dist = 2.55f; st.target = {0.0f, 0.86f, 0.0f}; st.yaw = 2.52f; st.pitch = 0.16f;
         } else if (sid == "hair_rods") {
             st.dist = 1.15f; st.target = {0.0f, 0.30f, 0.0f}; st.yaw = 0.50f; st.pitch = 0.25f;
         } else {
@@ -1241,9 +1328,10 @@ int main(int argc, char** argv) {
         }
 
         auto desc = scene.toMeshDesc();
+        const auto model = scene.isSmoke ? smokeWeightsPath(weightsPath) : weightsPath;
         solver = tinynedo_vulkan_create_with_device(
             phys, device, queue, qFamily, matrixFeatures,
-            &desc, weightsPath.c_str(), spvDir.c_str());
+            &desc, model.c_str(), spvDir.c_str());
         if (!solver) { std::fprintf(stderr, "Failed to create Tiny-NeDO Vulkan solver\n"); std::exit(1); }
         hasCoopMatSolver = (tinynedo_vulkan_has_coopmat(solver) != 0);
         hasCoopMat2Solver = (tinynedo_vulkan_has_coopmat2(solver) != 0);
@@ -1251,6 +1339,22 @@ int main(int argc, char** argv) {
             (!hasCoopMat2Solver && st.backendMode == TINYNEDO_VK_MODE_COOPMAT2)) {
             std::fprintf(stderr, "%s unavailable; using Auto.\n", tinynedo_vulkan_mode_name(st.backendMode));
             st.backendMode = TINYNEDO_VK_MODE_AUTO;
+        }
+        if (scene.isSmoke) {
+            if (!smokePipe)
+                smokePipe = makeGraphicsPipeline(spvDir + "/smoke.vert.spv", spvDir + "/smoke.frag.spv", smokePL, false, false, false);
+            auto buffers = tn_smoke::init(solver, spvDir.c_str());
+            VkDescriptorBufferInfo info[] = {{buffers.field, 0, VK_WHOLE_SIZE}, {buffers.velocity, 0, VK_WHOLE_SIZE}};
+            for (uint32_t i = 0; i < 2; ++i) {
+                VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                write.dstSet = smokeDS;
+                write.dstBinding = i;
+                write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                write.descriptorCount = 1;
+                write.pBufferInfo = &info[i];
+                vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+            }
+            return;
         }
         tinynedo_vulkan_set_capsules(solver, scene.capsules.empty() ? nullptr : scene.capsules.data(), (uint32_t)scene.capsules.size());
 
@@ -1377,7 +1481,7 @@ int main(int argc, char** argv) {
 
     glfwSetMouseButtonCallback(window, [](GLFWwindow* w, int button, int action, int mods) {
         ImGui_ImplGlfw_MouseButtonCallback(w, button, action, mods);
-        if (ImGui::GetIO().WantCaptureMouse) return;
+        if (action == GLFW_PRESS && ImGui::GetIO().WantCaptureMouse) return;
         auto* ctx = (CallbackCtx*)glfwGetWindowUserPointer(w);
         auto& s = *ctx->st;
         if (button != GLFW_MOUSE_BUTTON_LEFT) return;
@@ -1386,7 +1490,9 @@ int main(int argc, char** argv) {
             glfwGetCursorPos(w, &s.lastX, &s.lastY);
             bool shiftHeld = (mods & GLFW_MOD_SHIFT) != 0;
             int mode = shiftHeld ? 1 : s.interactMode;
-            if (mode == 1 && *ctx->solver) {
+            if (ctx->scene->isSmoke) {
+                smokePointer(w, s, ctx->scene->smoke, true, mode);
+            } else if (mode == 1 && *ctx->solver) {
                 int ww, wh; glfwGetWindowSize(w, &ww, &wh);
                 Vec3 ro, rd; screenRay(s, s.lastX, s.lastY, ww, wh, ro, rd);
                 const float* pos = tinynedo_vulkan_get_pos_ptr(*ctx->solver);
@@ -1415,6 +1521,7 @@ int main(int argc, char** argv) {
                 s.draggingOrbit = true;
             }
         } else {
+            ctx->scene->smoke.brush[3] = 0;
             s.draggingOrbit = false;
             s.draggingPull = false;
             s.draggingCollider = false;
@@ -1433,6 +1540,8 @@ int main(int argc, char** argv) {
         if (s.draggingOrbit) {
             s.yaw   -= (float)dx * 0.006f;
             s.pitch  = std::clamp(s.pitch + (float)dy * 0.006f, -0.35f, 1.48f);
+        } else if (ctx->scene->isSmoke && (s.draggingPull || s.draggingCollider)) {
+            smokePointer(w, s, ctx->scene->smoke, false, s.interactMode);
         } else if (s.draggingPull) {
             int ww, wh; glfwGetWindowSize(w, &ww, &wh);
             Vec3 ro, rd; screenRay(s, x, y, ww, wh, ro, rd);
@@ -1537,7 +1646,15 @@ int main(int argc, char** argv) {
         p.yield_rate       = scene.yieldRate;
         p.tear_thresh      = scene.tearThresh;
         p.min_dm_scale     = scene.minDmScale;
-        p.use_pin_targets  = (scene.isRlFold || scene.hasRods) ? 1 : 0;
+        p.use_pin_targets  = (scene.isRlFold || scene.hasRods || scene.id == "cape_walk") ? 1 : 0;
+        if (scene.id == "cape_walk") {
+            float gust = 0.85f + 0.35f*std::sin(st.simTime*2.2f) + 0.2f*std::cos(st.simTime*3.9f);
+            p.wind[0] = 0.45f * st.windSpeed * std::sin(st.simTime*1.7f);
+            p.wind[1] = 0.02f * st.windSpeed;
+            p.wind[2] = -st.windSpeed * gust;
+            p.wind_drag = scene.defaultWindDrag;
+            p.wind_lift = 0.11f;
+        }
         p.use_voxel_sdf    = (scene.voxelSdfRes > 0) ? 1 : 0;
         p.use_rigid_bodies = scene.hasGpuRigid ? 1 : 0;
         p.use_rods         = scene.hasRods ? 1 : 0;
@@ -1663,20 +1780,21 @@ int main(int argc, char** argv) {
                 st.sphereVel[0] = st.sphereVel[1] = st.sphereVel[2] = 0.0f;
             }
 
-            // Kinematic moving pin targets for RL Cloth Fold & Hair / Rods
+            // Kinematic pin targets
             if (scene.isRlFold) {
-                float phase = std::fmod(st.simTime, 5.5f);
-                float u = std::clamp(phase / 3.8f, 0.0f, 1.0f);
-                float s = 0.5f - 0.5f * std::cos(u * 3.14159265f);
-                float gx = -0.31f + 0.58f * s;
-                float gy = 0.032f + 0.17f * std::sin(3.14159265f * s);
-                st.rlGrip0[0] = gx; st.rlGrip0[1] = gy; st.rlGrip0[2] = -0.31f;
-                st.rlGrip1[0] = gx; st.rlGrip1[1] = gy; st.rlGrip1[2] =  0.31f;
-                std::vector<float> pt(scene.N * 4, 0.0f);
-                pt[scene.rlGripV0 * 4 + 0] = st.rlGrip0[0]; pt[scene.rlGripV0 * 4 + 1] = st.rlGrip0[1];
-                pt[scene.rlGripV0 * 4 + 2] = st.rlGrip0[2]; pt[scene.rlGripV0 * 4 + 3] = 1.0f;
-                pt[scene.rlGripV1 * 4 + 0] = st.rlGrip1[0]; pt[scene.rlGripV1 * 4 + 1] = st.rlGrip1[1];
-                pt[scene.rlGripV1 * 4 + 2] = st.rlGrip1[2]; pt[scene.rlGripV1 * 4 + 3] = 1.0f;
+                if (st.fold.finished()) {
+                    tinynedo_vulkan_reset(solver, scene.positions.data(), scene.pinned.data());
+                    st.fold.reset();
+                    st.simTime = 1.0f / 60;
+                }
+                st.fold.advance();
+                std::vector<float> pt(scene.N * 4);
+                st.fold.setTargets(pt, scene.rlGripV0, scene.rlGripV1);
+                tinynedo_vulkan_set_pin_targets(solver, pt.data(), scene.N);
+            } else if (scene.id == "cape_walk") {
+                std::vector<float> pt;
+                tn_scene::poseCape(scene, st.simTime, &pt);
+                tinynedo_vulkan_set_capsules(solver, scene.capsules.data(), uint32_t(scene.capsules.size()));
                 tinynedo_vulkan_set_pin_targets(solver, pt.data(), scene.N);
             } else if (scene.hasRods && !scene.hairRoots.empty()) {
                 st.sphereYaw += 0.85f * (1.0f / 60.0f);
@@ -1691,9 +1809,16 @@ int main(int argc, char** argv) {
                 tinynedo_vulkan_set_pin_targets(solver, pt.data(), scene.N);
             }
 
-            auto sp = buildStepParams(st.backendMode);
+            auto sp = scene.isSmoke ? TinyNedoVulkanStepParams{} : buildStepParams(st.backendMode);
             auto stepStart = std::chrono::steady_clock::now();
-            if (syncStep) {
+            if (scene.isSmoke) {
+                scene.smoke.time = st.simTime;
+                scene.smoke.wind = st.windSpeed;
+                tn_smoke::stepAsync(solver, scene.smoke, st.iterations, activeMode);
+                for (int k = 0; k < 3; ++k) scene.smoke.impulse[k] *= 0.5f;
+                if (syncStep) updateSimTiming(tinynedo_vulkan_wait_step(solver));
+                else simTimingPending = true;
+            } else if (syncStep) {
                 updateSimTiming(tinynedo_vulkan_step(solver, &sp, nullptr));
             } else {
                 tinynedo_vulkan_step_async(solver, &sp);
@@ -1752,7 +1877,8 @@ int main(int argc, char** argv) {
                 tinynedo_vulkan_mode_name(activeMode));
             ImGui::SameLine();
             ImGui::TextColored(ImVec4(0.408f, 0.643f, 1.0f, 1.0f), "%.0f FPS", st.fpsSmooth);
-            ImGui::TextDisabled("13.4K params | 3-Level V-Cycle | VT+EE + Planar-DAT");
+            ImGui::TextDisabled(scene.isSmoke ? "3-Level V-Cycle | Smoke pressure projection" :
+                                               "13.4K params | 3-Level V-Cycle | VT+EE + Planar-DAT");
 
             // Stats card
             ImGui::Separator();
@@ -1766,13 +1892,17 @@ int main(int argc, char** argv) {
             ImGui::TextDisabled("SIM CLOCK");
             ImGui::Text("t = %.2f s", st.simTime);
             ImGui::Columns(1);
-            ImGui::TextDisabled("MESH: N=%u  F=%u  T=%u  C=%u  S=%u",
-                                scene.N, scene.F, scene.T, scene.C, scene.S);
+            if (scene.isSmoke)
+                ImGui::TextDisabled("GRID: %u x %u x %u  C=%u  S=%u",
+                                    scene.smoke.nx, scene.smoke.ny, scene.smoke.nz, scene.C, scene.S);
+            else
+                ImGui::TextDisabled("MESH: N=%u  F=%u  T=%u  C=%u  S=%u",
+                                    scene.N, scene.F, scene.T, scene.C, scene.S);
             ImGui::TextDisabled("GPU: %s", devProps.deviceName);
 
-            // Scene Grid (12 Interactive Scenes + 128x128 Stress)
+            // Scene Grid
             ImGui::Separator();
-            ImGui::TextDisabled("SCENE (12 SCENES + STRESS)");
+            ImGui::TextDisabled("SCENE (%d)", kNumScenes);
             float bw = (ImGui::GetContentRegionAvail().x - 12.0f) / 3.0f;
             for (int i = 0; i < kNumScenes; ++i) {
                 if (i % 3 != 0) ImGui::SameLine();
@@ -1782,11 +1912,13 @@ int main(int argc, char** argv) {
             }
 
             // Tune / Fabric PBR & Physics
-            if (ImGui::Button(st.showTune ? "Tune / Fabric PBR ^" : "Tune / Fabric PBR v",
+            if (scene.isSmoke) {
+                ImGui::SliderFloat("Wind", &st.windSpeed, -8.0f, 8.0f, "%.1f");
+            } else if (ImGui::Button(st.showTune ? "Tune / Fabric PBR ^" : "Tune / Fabric PBR v",
                               ImVec2(ImGui::GetContentRegionAvail().x, 0))) {
                 st.showTune = !st.showTune;
             }
-            if (st.showTune) {
+            if (!scene.isSmoke && st.showTune) {
                 float fw = (ImGui::GetContentRegionAvail().x - 12.0f) / 3.0f;
                 const char* fabNames[3] = {"Silk", "Linen", "Denim"};
                 for (int f = 0; f < 3; ++f) {
@@ -1799,14 +1931,16 @@ int main(int argc, char** argv) {
 
             // Substeps & Iterations
             ImGui::Separator();
-            ImGui::TextDisabled("SUBSTEPS & TINY-NEDO ITERATIONS");
-            {
+            ImGui::TextDisabled(scene.isSmoke ? "PRESSURE ITERATIONS" : "SUBSTEPS & TINY-NEDO ITERATIONS");
+            if (!scene.isSmoke) {
                 float sw = (ImGui::GetContentRegionAvail().x - 12.0f) / 3.0f;
                 const char* subLbl[3] = {"1x60Hz", "2x120Hz", "3x180Hz"};
                 for (int s = 1; s <= 3; ++s) {
                     if (s > 1) ImGui::SameLine();
                     if (activeButton(subLbl[s - 1], st.substeps == s, ImVec2(sw, 0))) st.substeps = s;
                 }
+            }
+            {
                 float iw = (ImGui::GetContentRegionAvail().x - 18.0f) / 4.0f;
                 const int itVals[4] = {4, 6, 10, 16};
                 const char* itLbl[4] = {"4 it", "6 it", "10 it", "16 it"};
@@ -1818,7 +1952,7 @@ int main(int argc, char** argv) {
 
             // Vulkan Compute Backend & A/B Benchmark
             ImGui::Separator();
-            ImGui::TextDisabled("VULKAN BACKEND & BENCHMARK");
+            ImGui::TextDisabled(scene.isSmoke ? "VULKAN BACKEND" : "VULKAN BACKEND & BENCHMARK");
             {
                 float mw = (ImGui::GetContentRegionAvail().x - 6.0f) / 2.0f;
                 std::string autoLabel = std::string("Auto: ") +
@@ -1841,9 +1975,11 @@ int main(int argc, char** argv) {
                 ImGui::EndDisabled();
 
                 if (ImGui::Checkbox("VSync (FIFO)", &st.vsync)) st.pendingVsyncToggle = true;
-                ImGui::SameLine();
-                if (ImGui::Button("Run Backend Benchmark", ImVec2(ImGui::GetContentRegionAvail().x, 0)))
-                    st.benchRequested = true;
+                if (!scene.isSmoke) {
+                    ImGui::SameLine();
+                    if (ImGui::Button("Run Backend Benchmark", ImVec2(ImGui::GetContentRegionAvail().x, 0)))
+                        st.benchRequested = true;
+                }
 
                 if (st.bench.valid) {
                     ImGui::Text("A/B (%s): Repo %.2f | Scalar %.2f ms",
@@ -1858,18 +1994,20 @@ int main(int argc, char** argv) {
             ImGui::TextDisabled("INTERACTION & SOLVER");
             {
                 float mw = (ImGui::GetContentRegionAvail().x - 12.0f) / 3.0f;
-                if (activeButton("Orbit", st.interactMode == 0, ImVec2(mw, 0))) st.interactMode = 0;
+                if (activeButton(scene.isSmoke && scene.smoke.nz == 1 ? "Auto Drag" : "Orbit", st.interactMode == 0, ImVec2(mw, 0))) st.interactMode = 0;
                 ImGui::SameLine();
-                if (activeButton("Pinch Soft", st.interactMode == 1, ImVec2(mw, 0))) st.interactMode = 1;
+                if (activeButton(scene.isSmoke ? "Inject" : "Pinch Soft", st.interactMode == 1, ImVec2(mw, 0))) st.interactMode = 1;
                 ImGui::SameLine();
                 if (activeButton("Drag Collider", st.interactMode == 2, ImVec2(mw, 0))) st.interactMode = 2;
 
-                if (activeButton(st.eeEnabled ? "EE: ON" : "EE: OFF", st.eeEnabled, ImVec2(mw, 0)))
-                    st.eeEnabled = !st.eeEnabled;
-                ImGui::SameLine();
-                if (activeButton(st.subdivEnabled ? "4x Subdiv: ON" : "4x Subdiv: OFF", st.subdivEnabled, ImVec2(mw, 0)))
-                    st.subdivEnabled = !st.subdivEnabled;
-                ImGui::SameLine();
+                if (!scene.isSmoke) {
+                    if (activeButton(st.eeEnabled ? "EE: ON" : "EE: OFF", st.eeEnabled, ImVec2(mw, 0)))
+                        st.eeEnabled = !st.eeEnabled;
+                    ImGui::SameLine();
+                    if (activeButton(st.subdivEnabled ? "4x Subdiv: ON" : "4x Subdiv: OFF", st.subdivEnabled, ImVec2(mw, 0)))
+                        st.subdivEnabled = !st.subdivEnabled;
+                    ImGui::SameLine();
+                }
                 if (activeButton("Wireframe", st.wireframe, ImVec2(mw, 0)))
                     st.wireframe = !st.wireframe;
 
@@ -1881,7 +2019,8 @@ int main(int argc, char** argv) {
             }
 
             ImGui::Separator();
-            ImGui::TextDisabled("Drag: Orbit | Shift+Drag: Pinch | 1-9: Scene | B: Backend | H: HUD");
+            if (scene.isSmoke) ImGui::TextDisabled("Shift+Drag: Inject | Drag obstacle to move");
+            else ImGui::TextDisabled("Drag: Orbit | Shift+Drag: Pinch | B: Backend | H: HUD");
             ImGui::End();
         }
 
@@ -1914,7 +2053,8 @@ int main(int argc, char** argv) {
             mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
             mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                                     (scene.isSmoke ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : 0),
                                  0, 1, &mb, 0, nullptr, 0, nullptr);
         };
         // Ensure prior compute solver / ribbon writes are visible to vertex & compute stages
@@ -1980,91 +2120,104 @@ int main(int argc, char** argv) {
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &sc);
 
-        // 2a. Draw Solids (Floor + Sphere + Oriented ABD Box + Capsules)
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, solidPipe);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, solidPL, 0, 1, &solidDS, 0, nullptr);
-        VkDeviceSize zeroOff = 0;
+        if (scene.isSmoke) {
+            const auto& p = scene.smoke;
+            Vec3 f = vnorm(vsub(st.target, camPos));
+            Vec3 r = vnorm(vcross(f, {0,1,0}));
+            SmokeCamera camera{camPos, aspect, r, kSmokeTanHalf, vcross(r,f), st.simTime,
+                               f, float(st.wireframe), {}, p.nx, p.ny, p.nz, 0};
+            std::copy_n(p.obstacle, 4, camera.obstacle);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, smokePipe);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, smokePL, 0, 1, &smokeDS, 0, nullptr);
+            vkCmdPushConstants(cmd, smokePL, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(camera), &camera);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+        } else {
+            // 2a. Draw Solids (Floor + Sphere + Oriented ABD Box + Capsules)
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, solidPipe);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, solidPL, 0, 1, &solidDS, 0, nullptr);
+            VkDeviceSize zeroOff = 0;
 
-        auto drawSolid = [&](const GpuBuf& vb, const GpuBuf& ib, uint32_t count,
-                             const Mat4& model, float r, float g, float b, float met, float isSolid) {
-            SolidPC spc{model, {r, g, b, met}, {isSolid, 0, 0, 0}};
-            vkCmdPushConstants(cmd, solidPL, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(spc), &spc);
-            vkCmdBindVertexBuffers(cmd, 0, 1, &vb.buf, &zeroOff);
-            vkCmdBindIndexBuffer(cmd, ib.buf, 0, VK_INDEX_TYPE_UINT32);
-            vkCmdDrawIndexed(cmd, count, 1, 0, 0, 0);
-        };
+            auto drawSolid = [&](const GpuBuf& vb, const GpuBuf& ib, uint32_t count,
+                                 const Mat4& model, float r, float g, float b, float met, float isSolid) {
+                SolidPC spc{model, {r, g, b, met}, {isSolid, 0, 0, 0}};
+                vkCmdPushConstants(cmd, solidPL, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(spc), &spc);
+                vkCmdBindVertexBuffers(cmd, 0, 1, &vb.buf, &zeroOff);
+                vkCmdBindIndexBuffer(cmd, ib.buf, 0, VK_INDEX_TYPE_UINT32);
+                vkCmdDrawIndexed(cmd, count, 1, 0, 0, 0);
+            };
 
-        // Floor
-        drawSolid(floorVB, floorIB, (uint32_t)floorI.size(), mat4Identity(), 0.2f, 0.2f, 0.24f, 0.1f, 0.0f);
+            // Floor
+            drawSolid(floorVB, floorIB, (uint32_t)floorI.size(), mat4Identity(), 0.2f, 0.2f, 0.24f, 0.1f, 0.0f);
 
-        // Sphere collider
-        if (st.curSphere.r > 0.0f) {
-            float vr = std::max(st.curSphere.r - 0.004f, 0.01f);
-            drawSolid(sphereVB, sphereIB, (uint32_t)sphereI.size(),
-                      mat4TranslateScale({st.curSphere.x, st.curSphere.y, st.curSphere.z}, {vr, vr, vr}),
-                      0.55f, 0.62f, 0.72f, 0.75f, 1.0f);
+            // Sphere collider
+            if (st.curSphere.r > 0.0f) {
+                float vr = std::max(st.curSphere.r - 0.004f, 0.01f);
+                drawSolid(sphereVB, sphereIB, (uint32_t)sphereI.size(),
+                          mat4TranslateScale({st.curSphere.x, st.curSphere.y, st.curSphere.z}, {vr, vr, vr}),
+                          0.55f, 0.62f, 0.72f, 0.75f, 1.0f);
+            }
+
+            // Oriented ABD Box collider
+            if (st.curBox.active) {
+                tn_scene::Vec3 r0, r1, r2;
+                tn_scene::eulerBasis(st.curBox.pitch, st.curBox.yaw, st.curBox.roll, r0, r1, r2);
+                Mat4 boxM = mat4OrientedBox({st.curBox.x, st.curBox.y, st.curBox.z}, r0, r1, r2,
+                                            {st.curBox.hx, st.curBox.hy, st.curBox.hz});
+                drawSolid(boxVB, boxIB, (uint32_t)boxI.size(), boxM, 0.45f, 0.56f, 0.70f, 0.55f, 1.0f);
+            }
+
+            // Capsule colliders (e.g. Cape + Capsules)
+            for (const auto& c : scene.capsules) {
+                Vec3 a{c.p0[0], c.p0[1], c.p0[2]}, b{c.p1[0], c.p1[1], c.p1[2]};
+                float vr = std::max(c.r - 0.003f, 0.01f);
+                drawSolid(cylVB, cylIB, (uint32_t)cylI.size(), mat4CylinderBetween(a, b, vr), 0.52f, 0.58f, 0.68f, 0.7f, 1.0f);
+                drawSolid(sphereVB, sphereIB, (uint32_t)sphereI.size(), mat4TranslateScale(a, {vr, vr, vr}), 0.52f, 0.58f, 0.68f, 0.7f, 1.0f);
+                drawSolid(sphereVB, sphereIB, (uint32_t)sphereI.size(), mat4TranslateScale(b, {vr, vr, vr}), 0.52f, 0.58f, 0.68f, 0.7f, 1.0f);
+            }
+
+            // Zero-readback GPU 2-Way Rigid Body box (hammock2way)
+            if (scene.hasGpuRigid) {
+                SolidPC spc{mat4Identity(), {0.84f, 0.58f, 0.30f, 0.45f}, {1.0f, 1.0f, 0.0f, 0.0f}};
+                vkCmdPushConstants(cmd, solidPL, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(spc), &spc);
+                vkCmdBindVertexBuffers(cmd, 0, 1, &boxVB.buf, &zeroOff);
+                vkCmdBindIndexBuffer(cmd, boxIB.buf, 0, VK_INDEX_TYPE_UINT32);
+                vkCmdDrawIndexed(cmd, (uint32_t)boxI.size(), 1, 0, 0, 0);
+            }
+
+            // Sculpted 3D Voxel SDF Torus-Knot mesh (torusknot)
+            if (torusVertCount > 0) {
+                SolidPC spc{mat4Identity(), {0.72f, 0.66f, 0.62f, 0.82f}, {1.0f, 0.0f, 0.0f, 0.0f}};
+                vkCmdPushConstants(cmd, solidPL, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(spc), &spc);
+                vkCmdBindVertexBuffers(cmd, 0, 1, &torusVB.buf, &zeroOff);
+                vkCmdDraw(cmd, torusVertCount, 1, 0, 0);
+            }
+
+            // RL Cloth Fold dual gripper spheres
+            if (scene.isRlFold) {
+                for (int g = 0; g < 2; ++g) {
+                    auto grip = st.fold.gripper(g);
+                    drawSolid(sphereVB, sphereIB, (uint32_t)sphereI.size(),
+                              mat4TranslateScale({float(grip[0]), float(grip[1]), float(grip[2])}, {0.028f, 0.028f, 0.028f}),
+                              0.25f, 0.88f, 0.78f, 0.5f, 1.0f);
+                }
+            }
+
+            // 2b. Draw Cloth / Jelly / Hair Ribbons (non-indexed via tri_idx SSBO for torn-face culling)
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st.wireframe ? clothPipeWire : clothPipeFill);
+            VkDescriptorSet activeClothDS = scene.hasRods ? clothHairDS : (useSubdiv ? clothFineDS : clothDS);
+            uint32_t drawVertCount = scene.hasRods ? ribbonIdxCount : (useSubdiv ? fineIdxCount : meshIdxCount);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, clothPL, 0, 1, &activeClothDS, 0, nullptr);
+            RenderPC rpc{};
+            rpc.viewProj = viewProj;
+            rpc.camPos[0] = camPos.x; rpc.camPos[1] = camPos.y; rpc.camPos[2] = camPos.z; rpc.camPos[3] = 1.0f;
+            rpc.spherePos[0] = st.curSphere.x; rpc.spherePos[1] = st.curSphere.y;
+            rpc.spherePos[2] = st.curSphere.z; rpc.spherePos[3] = st.curSphere.r;
+            rpc.fabricType = (uint32_t)st.fabricType;
+            rpc.wireframe = st.wireframe ? 1u : 0u;
+            rpc.cullTorn = (!useSubdiv && scene.enableTear) ? 1u : 0u;
+            vkCmdPushConstants(cmd, clothPL, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(rpc), &rpc);
+            if (drawVertCount > 0) vkCmdDraw(cmd, drawVertCount, 1, 0, 0);
         }
-
-        // Oriented ABD Box collider
-        if (st.curBox.active) {
-            tn_scene::Vec3 r0, r1, r2;
-            tn_scene::eulerBasis(st.curBox.pitch, st.curBox.yaw, st.curBox.roll, r0, r1, r2);
-            Mat4 boxM = mat4OrientedBox({st.curBox.x, st.curBox.y, st.curBox.z}, r0, r1, r2,
-                                        {st.curBox.hx, st.curBox.hy, st.curBox.hz});
-            drawSolid(boxVB, boxIB, (uint32_t)boxI.size(), boxM, 0.45f, 0.56f, 0.70f, 0.55f, 1.0f);
-        }
-
-        // Capsule colliders (e.g. Cape + Capsules)
-        for (const auto& c : scene.capsules) {
-            Vec3 a{c.p0[0], c.p0[1], c.p0[2]}, b{c.p1[0], c.p1[1], c.p1[2]};
-            float vr = std::max(c.r - 0.003f, 0.01f);
-            drawSolid(cylVB, cylIB, (uint32_t)cylI.size(), mat4CylinderBetween(a, b, vr), 0.52f, 0.58f, 0.68f, 0.7f, 1.0f);
-            drawSolid(sphereVB, sphereIB, (uint32_t)sphereI.size(), mat4TranslateScale(a, {vr, vr, vr}), 0.52f, 0.58f, 0.68f, 0.7f, 1.0f);
-            drawSolid(sphereVB, sphereIB, (uint32_t)sphereI.size(), mat4TranslateScale(b, {vr, vr, vr}), 0.52f, 0.58f, 0.68f, 0.7f, 1.0f);
-        }
-
-        // Zero-readback GPU 2-Way Rigid Body box (hammock2way)
-        if (scene.hasGpuRigid) {
-            SolidPC spc{mat4Identity(), {0.84f, 0.58f, 0.30f, 0.45f}, {1.0f, 1.0f, 0.0f, 0.0f}};
-            vkCmdPushConstants(cmd, solidPL, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(spc), &spc);
-            vkCmdBindVertexBuffers(cmd, 0, 1, &boxVB.buf, &zeroOff);
-            vkCmdBindIndexBuffer(cmd, boxIB.buf, 0, VK_INDEX_TYPE_UINT32);
-            vkCmdDrawIndexed(cmd, (uint32_t)boxI.size(), 1, 0, 0, 0);
-        }
-
-        // Sculpted 3D Voxel SDF Torus-Knot mesh (torusknot)
-        if (torusVertCount > 0) {
-            SolidPC spc{mat4Identity(), {0.72f, 0.66f, 0.62f, 0.82f}, {1.0f, 0.0f, 0.0f, 0.0f}};
-            vkCmdPushConstants(cmd, solidPL, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(spc), &spc);
-            vkCmdBindVertexBuffers(cmd, 0, 1, &torusVB.buf, &zeroOff);
-            vkCmdDraw(cmd, torusVertCount, 1, 0, 0);
-        }
-
-        // RL Cloth Fold dual gripper spheres
-        if (scene.isRlFold) {
-            drawSolid(sphereVB, sphereIB, (uint32_t)sphereI.size(),
-                      mat4TranslateScale({st.rlGrip0[0], st.rlGrip0[1], st.rlGrip0[2]}, {0.022f, 0.022f, 0.022f}),
-                      0.25f, 0.88f, 0.78f, 0.5f, 1.0f);
-            drawSolid(sphereVB, sphereIB, (uint32_t)sphereI.size(),
-                      mat4TranslateScale({st.rlGrip1[0], st.rlGrip1[1], st.rlGrip1[2]}, {0.022f, 0.022f, 0.022f}),
-                      0.25f, 0.88f, 0.78f, 0.5f, 1.0f);
-        }
-
-        // 2b. Draw Cloth / Jelly / Hair Ribbons (non-indexed via tri_idx SSBO for torn-face culling)
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, st.wireframe ? clothPipeWire : clothPipeFill);
-        VkDescriptorSet activeClothDS = scene.hasRods ? clothHairDS : (useSubdiv ? clothFineDS : clothDS);
-        uint32_t drawVertCount = scene.hasRods ? ribbonIdxCount : (useSubdiv ? fineIdxCount : meshIdxCount);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, clothPL, 0, 1, &activeClothDS, 0, nullptr);
-        RenderPC rpc{};
-        rpc.viewProj = viewProj;
-        rpc.camPos[0] = camPos.x; rpc.camPos[1] = camPos.y; rpc.camPos[2] = camPos.z; rpc.camPos[3] = 1.0f;
-        rpc.spherePos[0] = st.curSphere.x; rpc.spherePos[1] = st.curSphere.y;
-        rpc.spherePos[2] = st.curSphere.z; rpc.spherePos[3] = st.curSphere.r;
-        rpc.fabricType = (uint32_t)st.fabricType;
-        rpc.wireframe = st.wireframe ? 1u : 0u;
-        rpc.cullTorn = (!useSubdiv && scene.enableTear) ? 1u : 0u;
-        vkCmdPushConstants(cmd, clothPL, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(rpc), &rpc);
-        if (drawVertCount > 0) vkCmdDraw(cmd, drawVertCount, 1, 0, 0);
 
         // 2c. Render Dear ImGui HUD
         ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
@@ -2202,6 +2355,9 @@ int main(int argc, char** argv) {
     vkDestroyPipeline(device, clothPipeFill, nullptr);
     vkDestroyPipeline(device, clothPipeWire, nullptr);
     vkDestroyPipeline(device, solidPipe, nullptr);
+    vkDestroyPipeline(device, smokePipe, nullptr);
+    vkDestroyPipelineLayout(device, smokePL, nullptr);
+    vkDestroyDescriptorSetLayout(device, smokeDSL, nullptr);
     vkDestroyPipelineLayout(device, normPL, nullptr);
     vkDestroyPipelineLayout(device, clothPL, nullptr);
     vkDestroyPipelineLayout(device, solidPL, nullptr);

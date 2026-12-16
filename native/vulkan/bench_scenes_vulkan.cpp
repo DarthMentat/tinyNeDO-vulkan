@@ -70,6 +70,10 @@ int main(int argc, char** argv) {
     }
 
     auto scene = tn_scene::buildPresetScene(sceneId);
+    if (scene.isSmoke) {
+        std::fprintf(stderr, "Smoke uses a grid solver. Use demo_vulkan --scene %s instead.\n", sceneId.c_str());
+        return 1;
+    }
     if (!scene.N || scene.id != sceneId) {
         std::fprintf(stderr, "Unknown or empty scene: %s\n", sceneId.c_str());
         return 1;
