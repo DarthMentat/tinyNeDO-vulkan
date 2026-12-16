@@ -27,6 +27,7 @@ static TinyNedoVulkanStepParams makeStepParams(const tn_scene::BuiltScene& sc, i
     p.wind_drag = sc.defaultWindDrag;
     p.wind_lift = 0.0f;
     p.floor_y = sc.floorY;
+    p.inactive_tail = sc.inactiveTail;
     p.contact_r = sc.contactR;
     p.contact_k = sc.contactK;
     p.sdf_k = sc.sdfK;
@@ -590,6 +591,75 @@ static bool testTrajectory(const std::string& preset, const char* weights, const
     return ok;
 }
 
+static bool testPlayground(const char* weights, const char* spv, int mode, bool storageOnly) {
+    bool ok = true;
+    for (int terrain = 0; terrain < (storageOnly ? 1 : 4); ++terrain) {
+        tn_scene::Playground play{3, terrain != 0, terrain};
+        auto sc = tn_scene::buildPresetScene("playground", play);
+        auto desc = sc.toMeshDesc();
+        auto* solver = tinynedo_vulkan_create(&desc, weights, spv);
+        if (!solver) return false;
+        const auto& ball = sc.shots[0];
+        const auto& cube = sc.shots[1];
+        if (play.groundOnly) {
+            ok &= ball.first == 0;
+            tn_scene::launchShot(solver, sc, 0, {-0.25f, 0.42f, 0.4f}, {0, -2, 0}, 0.5f);
+            auto flight = makeStepParams(sc, mode);
+            for (int f = 0; f < 3; ++f) tinynedo_vulkan_step(solver, &flight, nullptr);
+            const float* xyz = tinynedo_vulkan_get_pos_ptr(solver);
+            float height = 0.42f - 2 * 0.05f - 0.5f * flight.gravity * 0.05f * 0.05f;
+            for (uint32_t i = 0; i < ball.count; ++i)
+                ok &= std::abs(xyz[i*4+1] - sc.restPos[i*4+1] - height) < 0.01f;
+            tn_scene::launchShot(solver, sc, 1, { 0.25f, 0.42f, -0.4f}, {0, -2, 0}, 1.5f);
+        } else {
+            ok &= sc.restPos[(ball.first - 1) * 4 + 3] == 8;
+            tn_scene::launchShot(solver, sc, 0, {0, 0.16f, 0.78f}, {0, 0, -5}, 2);
+        }
+        auto p = makeStepParams(sc, mode);
+        std::array<float, 2> gap{100, 100};
+        for (int f = 0; f < 18; ++f) {
+            tinynedo_vulkan_step(solver, &p, nullptr);
+            if (!play.groundOnly || f < 3) continue;
+            const float* xyz = tinynedo_vulkan_get_pos_ptr(solver);
+            for (size_t k = 0; k < gap.size(); ++k) {
+                const auto& shot = sc.shots[k];
+                for (uint32_t i = shot.first; i < shot.first + shot.count; ++i)
+                    gap[k] = std::min(gap[k], xyz[i*4+1] - play.profile(xyz[i*4+2]).first);
+            }
+        }
+        const float* pos = tinynedo_vulkan_get_pos_ptr(solver);
+        for (uint32_t i = 0; i < sc.N * 4; ++i) ok &= std::isfinite(pos[i]);
+        if (play.groundOnly) {
+            for (size_t k = 0; k < gap.size(); ++k) {
+                const auto& shot = sc.shots[k];
+                float mass = 0;
+                for (uint32_t i = shot.first; i < shot.first + shot.count; ++i) mass += pos[i*4+3];
+                ok &= gap[k] > -0.005f && gap[k] < 0.012f;
+                ok &= std::abs(mass - (k == 0 ? 0.5f : 1.5f)) < 1e-4f;
+                std::printf("Playground terrain %d: closest gap %.4f, mass %.3f\n", terrain, gap[k], mass);
+            }
+        } else {
+            float displacement = 0;
+            for (uint32_t i = 0; i < ball.first; ++i)
+                displacement = std::max(displacement, sc.positions[i*4+2] - pos[i*4+2]);
+            ok &= displacement > 0.04f && displacement < 1.0f;
+            std::printf("Playground grid impact: displacement %.4f\n", displacement);
+            float before = pos[0];
+            auto bindings = sc.fineBindings;
+            for (size_t i = 1; i <= sc.shots.size(); ++i)
+                tn_scene::launchShot(solver, sc, 2, {0, 0.8f, float(i)}, {0, -1, 0}, 0.5f, bindings.data());
+            pos = tinynedo_vulkan_get_pos_ptr(solver);
+            ok &= before == pos[0] && sc.inactiveTail == 0 && pos[cube.first*4+1] > 0.7f;
+            ok &= std::abs(pos[ball.first*4+2] - float(sc.shots.size())) < 0.07f;
+            for (uint32_t i = ball.firstMid; i < ball.firstMid + ball.midCount; ++i)
+                for (auto index : bindings[i].idx) ok &= index >= ball.first && index < ball.first + ball.count;
+        }
+        tinynedo_vulkan_destroy(solver);
+    }
+    std::printf("[%s] Jelly playground impacts and terrain\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool testSmoke(const char* preset, const char* weights, const char* spv, int mode) {
     auto sc = tn_scene::buildPresetScene(preset);
     auto desc = sc.toMeshDesc();
@@ -651,6 +721,7 @@ int main(int argc, char** argv) {
     }
 
     bool allOk = true;
+    allOk &= testPlayground(weights, spv, mode, storageOnly);
     allOk &= testStretchedBroadphase(weights, spv);
     allOk &= testBroadphaseStorage(weights, spv);
     if (storageOnly) {

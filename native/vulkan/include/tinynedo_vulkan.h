@@ -142,6 +142,7 @@ typedef struct TinyNedoVulkanStepParams {
     int use_rigid_bodies;           // 1 => dispatch 2-way GPU rigid body coupling
     int use_rods;                   // 1 => dispatch elastic rod stretch/bend/drag
     float rod_wind_drag;            // strand cross-wind drag coeff
+    uint32_t inactive_tail;         // trailing pinned, disconnected vertices excluded from neural pooling
 } TinyNedoVulkanStepParams;
 
 TinyNedoVulkanSolver* tinynedo_vulkan_create(
@@ -195,6 +196,10 @@ void tinynedo_vulkan_memory_info(const TinyNedoVulkanSolver* s, TinyNedoVulkanMe
 
 // Reset simulation state back to initial positions and zero velocities.
 void tinynedo_vulkan_reset(TinyNedoVulkanSolver* s, const float* positions, const float* pinned);
+// Replace one fixed-topology solid, preserving other bodies and their solver history.
+void tinynedo_vulkan_reset_tet_body(TinyNedoVulkanSolver* s, uint32_t first, uint32_t count,
+    const float* positions, const float* velocities, const float* rest_pos,
+    uint32_t first_tet, uint32_t num_tets, const float* tet_dm_inv, const float* tet_mat);
 void tinynedo_vulkan_reset_rigid_bodies(TinyNedoVulkanSolver* s, const float* rigid_bodies, uint32_t count);
 void tinynedo_vulkan_reset_faces_and_hinges(
     TinyNedoVulkanSolver* s,

@@ -205,6 +205,7 @@ struct TinyNedoVulkanSolver {
     uint32_t cachedSubsteps[TINYNEDO_VK_MODE_COUNT] = {};
     uint32_t cachedIters[TINYNEDO_VK_MODE_COUNT] = {};
     uint32_t cachedFlags[TINYNEDO_VK_MODE_COUNT] = {};
+    uint32_t cachedInactive[TINYNEDO_VK_MODE_COUNT] = {};
     bool mappedStorage = false;
     VkDeviceSize storageBytes = 0, mappedStorageBytes = 0;
     VkBuf uploadBuffer, readbackBuffer;
@@ -695,9 +696,13 @@ static void recordUpdate(TinyNedoVulkanSolver* s, VkCommandBuffer cmd, int mode,
             (s->N + 63u) / 64u, &pc, sizeof(pc));
 }
 
-static NedoPC nedoParams(const TinyNedoVulkanSolver* s) {
+static NedoPC nedoParams(const TinyNedoVulkanSolver* s, uint32_t inactive = 0) {
+    if (inactive > s->N) {
+        std::fprintf(stderr, "Inactive vertex count exceeds the mesh size.\n");
+        std::abort();
+    }
     // Avoid two extra dispatches on meshes too small to amortize them.
-    return {s->N, s->reduceParts, s->C, s->N >= 1024u ? 1u : 0u};
+    return {s->N - inactive, s->reduceParts, s->C, s->N >= 1024u ? 1u : 0u};
 }
 
 static void recordFinish(TinyNedoVulkanSolver* s, VkCommandBuffer cmd, const NedoPC& pc) {
@@ -709,8 +714,8 @@ static void recordFinish(TinyNedoVulkanSolver* s, VkCommandBuffer cmd, const Ned
     cmdBarrier(cmd);
 }
 
-static void recordNedoForward(TinyNedoVulkanSolver* s, VkCommandBuffer cmd, int mode) {
-    NedoPC pc = nedoParams(s);
+static void recordNedoForward(TinyNedoVulkanSolver* s, VkCommandBuffer cmd, int mode, uint32_t inactive = 0) {
+    NedoPC pc = nedoParams(s, inactive);
     uint32_t gV = (s->N + 63u) / 64u;
 
     // 1. Reduce
@@ -788,7 +793,7 @@ static void recordGradOnlyCmd(TinyNedoVulkanSolver* s) {
     VK_CHECK(vkEndCommandBuffer(cmd));
 }
 
-static void recordStepCmd(TinyNedoVulkanSolver* s, int mode, uint32_t substeps, uint32_t iters, uint32_t flags) {
+static void recordStepCmd(TinyNedoVulkanSolver* s, int mode, uint32_t substeps, uint32_t iters, uint32_t flags, uint32_t inactive) {
     VkCommandBuffer cmd = s->cmdStep[mode];
     VK_CHECK(vkResetCommandBuffer(cmd, 0));
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -863,7 +868,7 @@ static void recordStepCmd(TinyNedoVulkanSolver* s, int mode, uint32_t substeps, 
             recordGradResolve(s, cmd);
             cmdBarrier(cmd);
 
-            recordNedoForward(s, cmd, mode);
+            recordNedoForward(s, cmd, mode, inactive);
 
             // Planar-DAT truncation for neural update
             if (!s->fusedDatInit) {
@@ -900,6 +905,7 @@ static void recordStepCmd(TinyNedoVulkanSolver* s, int mode, uint32_t substeps, 
     s->cachedSubsteps[mode] = substeps;
     s->cachedIters[mode] = iters;
     s->cachedFlags[mode] = flags;
+    s->cachedInactive[mode] = inactive;
 }
 
 static double submitAndTime(TinyNedoVulkanSolver* s, VkCommandBuffer cmd, double* out_wall_ms) {
@@ -2034,6 +2040,27 @@ void tinynedo_vulkan_reset(TinyNedoVulkanSolver* s, const float* positions, cons
     submitCommands(s);
 }
 
+void tinynedo_vulkan_reset_tet_body(TinyNedoVulkanSolver* s, uint32_t first, uint32_t count,
+    const float* positions, const float* velocities, const float* rest_pos,
+    uint32_t first_tet, uint32_t num_tets, const float* tet_dm_inv, const float* tet_mat) {
+    if (!s || !positions || !velocities || !rest_pos || !tet_dm_inv || !tet_mat ||
+        first > s->N || count > s->N - first || first_tet > s->T || num_tets > s->T - first_tet) {
+        std::fprintf(stderr, "Invalid solid reset range or data.\n");
+        return;
+    }
+    if (!count) return;
+    const VkDeviceSize offset = VkDeviceSize(first) * 16, bytes = VkDeviceSize(count) * 16;
+    std::vector<float> zero(size_t(count) * 4, 0.0f);
+    writeBuf(s, s->bPosCurr, positions, bytes, offset);
+    writeBuf(s, s->bVelCurr, velocities, bytes, offset);
+    writeBuf(s, s->bRestPos, rest_pos, bytes, offset);
+    writeBuf(s, s->bTetDmInv, tet_dm_inv, VkDeviceSize(num_tets) * 48, VkDeviceSize(first_tet) * 48);
+    writeBuf(s, s->bTetMat, tet_mat, VkDeviceSize(num_tets) * 16, VkDeviceSize(first_tet) * 16);
+    writeBuf(s, s->bLastGrad, zero.data(), bytes, offset);
+    writeBuf(s, s->bLastUpd, zero.data(), bytes, offset);
+    submitCommands(s);
+}
+
 void tinynedo_vulkan_reset_rigid_bodies(TinyNedoVulkanSolver* s, const float* rigid_bodies, uint32_t count) {
     if (!s || !rigid_bodies || count == 0 || s->numRigidBodies == 0) return;
     VK_CHECK(vkQueueWaitIdle(s->queue));
@@ -2232,8 +2259,9 @@ static VkCommandBuffer prepareStep(TinyNedoVulkanSolver* s, const TinyNedoVulkan
 
     fillStepUniforms(s, p, sub_dt);
 
-    if (s->cachedSubsteps[mode] != substeps || s->cachedIters[mode] != iters || s->cachedFlags[mode] != flags) {
-        recordStepCmd(s, mode, substeps, iters, flags);
+    if (s->cachedSubsteps[mode] != substeps || s->cachedIters[mode] != iters || s->cachedFlags[mode] != flags ||
+        s->cachedInactive[mode] != p->inactive_tail) {
+        recordStepCmd(s, mode, substeps, iters, flags, p->inactive_tail);
     }
     return s->cmdStep[mode];
 }
@@ -2308,7 +2336,7 @@ void tinynedo_vulkan_profile_step(TinyNedoVulkanSolver* s, const TinyNedoVulkanS
     uint32_t gT  = (s->T + 63u) / 64u;
     uint32_t gVW = (s->N + 15u) / 16u;
     uint32_t gRod = (std::max(s->numRodSegs, s->numRodBends) + 63u) / 64u;
-    NedoPC npc = nedoParams(s);
+    NedoPC npc = nedoParams(s, p->inactive_tail);
 
     uint32_t opPred = 0u, opAccept = 1u;
     uint32_t dtInit = 0u, dtVtPred = 1u, dtEePred = 2u, dtVtUpd = 3u, dtEeUpd = 4u;

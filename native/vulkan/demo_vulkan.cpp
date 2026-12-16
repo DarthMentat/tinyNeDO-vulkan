@@ -290,6 +290,7 @@ static const SceneEntry kScenes[] = {
     {"smoke3d",     "3D Smoke"},
     {"hammock",     "Hammock"},
     {"cape_walk",   "Walking Cape"},
+    {"playground",  "Jelly Playground"},
 };
 static constexpr int kNumScenes = int(std::size(kScenes));
 
@@ -346,6 +347,7 @@ struct DemoState {
     float yaw = 0.62f;
     float pitch = 0.42f;
     float dist = 1.65f;
+    float viewShift = 0;
     Vec3 target = {0.0f, 0.34f, 0.0f};
 
     // Mouse / Interaction
@@ -388,6 +390,11 @@ struct DemoState {
     float boxVel[3] = {0, 0, 0};
     float sphereVel[3] = {0, 0, 0};
     tn_scene::FoldPolicy fold;
+    tn_scene::Playground play;
+    int shotShape = 0;
+    float shotMass = 1.0f, shotSpeed = 6.0f;
+    bool fire = false;
+    double aimX = 0, aimY = 0;
 
     // Stats
     double fpsSmooth = 60.0;
@@ -414,10 +421,31 @@ static void screenRay(const DemoState& st, double mx, double my, int winW, int w
     Vec3 r = vnorm(vcross(f, {0, 1, 0}));
     Vec3 u = vcross(r, f);
     float aspect = float(std::max(winW, 1)) / float(std::max(winH, 1));
-    float ndcX = float(2.0 * mx / std::max(winW, 1) - 1.0);
+    float ndcX = float(2.0 * mx / std::max(winW, 1) - 1.0) - st.viewShift;
     float ndcY = float(1.0 - 2.0 * my / std::max(winH, 1));
     outOrig = eye;
     outDir = vnorm(vadd(f, vadd(vmul(r, ndcX * aspect * tanHalf), vmul(u, ndcY * tanHalf))));
+}
+
+static void fireShot(GLFWwindow* window, DemoState& st, tn_scene::BuiltScene& scene,
+                     TinyNedoVulkanSolver* solver, tn_scene::CageBinding* bindings) {
+    int w, h;
+    glfwGetWindowSize(window, &w, &h);
+    Vec3 eye, dir;
+    screenRay(st, st.aimX, st.aimY, w, h, eye, dir);
+    // Estimate range at cube center height and compensate for gravity on the way there.
+    float range = 0.4f;
+    while (range < st.dist + 2.0f) {
+        Vec3 p = vadd(eye, vmul(dir, range));
+        if (p.y <= st.play.profile(p.z).first + 0.09f) break;
+        range += 0.02f;
+    }
+    bool hit = range < st.dist + 2.0f;
+    float travel = hit ? std::min(range - 0.4f, 2.0f) : 0;
+    Vec3 start = vadd(eye, vmul(dir, hit ? range - travel : 0.4f));
+    Vec3 v = vmul(dir, st.shotSpeed);
+    v.y += 4.905f * travel / st.shotSpeed;
+    tn_scene::launchShot(solver, scene, st.shotShape, {start.x, start.y, start.z}, {v.x, v.y, v.z}, st.shotMass, bindings);
 }
 
 static void smokePointer(GLFWwindow* window, DemoState& st, tn_smoke::Params& p, bool begin, int mode) {
@@ -1266,8 +1294,8 @@ int main(int argc, char** argv) {
     TinyNedoVulkanSolver* solver = nullptr;
     GpuBuf meshIB{}, normAccumBuf{}, normalsBuf{}, vertMetaBuf{};
     GpuBuf fineBindBuf{}, finePosBuf{}, fineIB{}, fineMetaBuf{}, fineNormAccumBuf{}, fineNormalsBuf{};
-    GpuBuf ribbonIB{}, ribbonMetaBuf{}, torusVB{};
-    uint32_t meshIdxCount = 0, fineIdxCount = 0, ribbonIdxCount = 0, torusVertCount = 0;
+    GpuBuf ribbonIB{}, ribbonMetaBuf{}, sdfVB{};
+    uint32_t meshIdxCount = 0, fineIdxCount = 0, ribbonIdxCount = 0, sdfVertCount = 0;
     bool hasCoopMatSolver = false;
     bool hasCoopMat2Solver = false;
 
@@ -1286,11 +1314,12 @@ int main(int argc, char** argv) {
         destroyGpuBuf(device, fineNormalsBuf);
         destroyGpuBuf(device, ribbonIB);
         destroyGpuBuf(device, ribbonMetaBuf);
-        destroyGpuBuf(device, torusVB);
-        meshIdxCount = fineIdxCount = ribbonIdxCount = torusVertCount = 0;
+        destroyGpuBuf(device, sdfVB);
+        meshIdxCount = fineIdxCount = ribbonIdxCount = sdfVertCount = 0;
 
         st.sceneIdx = idx;
-        scene = tn_scene::buildPresetScene(kScenes[idx].id);
+        scene = tn_scene::buildPresetScene(kScenes[idx].id, st.play);
+        st.fire = false;
         st.simTime = 0.0f;
         st.sphereYaw = 0.0f;
         st.pullVertex = 0xFFFFFFFFu;
@@ -1312,6 +1341,10 @@ int main(int argc, char** argv) {
             st.dist = 1.92f; st.target = {0.0f, 0.48f, 0.0f}; st.yaw = 0.52f; st.pitch = 0.26f;
         } else if (sid == "stress") {
             st.dist = 1.95f; st.target = {0.0f, 0.34f, 0.0f}; st.yaw = 0.65f; st.pitch = 0.44f;
+        } else if (sid == "playground") {
+            st.dist = st.play.groundOnly ? 2.55f : std::max(1.5f, 0.425f * st.play.grid);
+            st.target = {0, 0.09f, 0}; st.yaw = 0.12f; st.pitch = 0.64f;
+            st.interactMode = 0;
         } else if (sid == "jelly") {
             st.dist = 1.75f; st.target = {0.08f, 0.30f, 0.0f}; st.yaw = 0.55f; st.pitch = 0.38f;
         } else if (sid == "trampoline" || sid == "hammock2way") {
@@ -1451,10 +1484,9 @@ int main(int argc, char** argv) {
             writeClothDS(clothHairDS, rPos, rNrm, ribbonMetaBuf.buf, ribbonIB.buf, areaBuf);
         }
 
-        // Sculpted Torus-Knot SDF render mesh (when !torusMeshVerts.empty())
-        if (!scene.torusMeshVerts.empty()) {
-            torusVertCount = uint32_t(scene.torusMeshVerts.size() / 6);
-            torusVB = uploadStatic(scene.torusMeshVerts.data(), scene.torusMeshVerts.size() * sizeof(float), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        if (!scene.sdfMeshVerts.empty()) {
+            sdfVertCount = uint32_t(scene.sdfMeshVerts.size() / 6);
+            sdfVB = uploadStatic(scene.sdfMeshVerts.data(), scene.sdfMeshVerts.size() * sizeof(float), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
         }
     };
 
@@ -1484,6 +1516,11 @@ int main(int argc, char** argv) {
         if (action == GLFW_PRESS && ImGui::GetIO().WantCaptureMouse) return;
         auto* ctx = (CallbackCtx*)glfwGetWindowUserPointer(w);
         auto& s = *ctx->st;
+        if (ctx->scene->id == "playground" && button == GLFW_MOUSE_BUTTON_RIGHT && action == GLFW_PRESS) {
+            glfwGetCursorPos(w, &s.aimX, &s.aimY);
+            s.fire = true;
+            return;
+        }
         if (button != GLFW_MOUSE_BUTTON_LEFT) return;
 
         if (action == GLFW_PRESS) {
@@ -1539,7 +1576,8 @@ int main(int argc, char** argv) {
 
         if (s.draggingOrbit) {
             s.yaw   -= (float)dx * 0.006f;
-            s.pitch  = std::clamp(s.pitch + (float)dy * 0.006f, -0.35f, 1.48f);
+            float minPitch = ctx->scene->id == "playground" ? 0.28f : -0.35f;
+            s.pitch  = std::clamp(s.pitch + (float)dy * 0.006f, minPitch, 1.48f);
         } else if (ctx->scene->isSmoke && (s.draggingPull || s.draggingCollider)) {
             smokePointer(w, s, ctx->scene->smoke, false, s.interactMode);
         } else if (s.draggingPull) {
@@ -1596,7 +1634,8 @@ int main(int argc, char** argv) {
         p.ka = scene.ka * st.stiffness;
         p.warp_scale = (st.fabricType == 2) ? 1.35f : 1.0f;
         p.weft_scale = (st.fabricType == 1) ? 1.15f : 1.0f;
-        p.floor_y = 0.0f;
+        p.floor_y = scene.floorY;
+        p.inactive_tail = scene.inactiveTail;
         p.wind[0] = st.windSpeed * 0.85f;
         p.wind[1] = st.windSpeed * 0.12f * std::sin(st.simTime * 2.3f);
         p.wind[2] = st.windSpeed * 0.45f * std::cos(st.simTime * 1.4f);
@@ -1713,6 +1752,11 @@ int main(int argc, char** argv) {
             simTimingPending = false;
         }
 
+        if (st.fire) {
+            fireShot(window, st, scene, solver, static_cast<tn_scene::CageBinding*>(fineBindBuf.mapped));
+            st.fire = false;
+        }
+
         // Identical fresh state per backend.
         if (st.benchRequested) {
             st.benchRequested = false;
@@ -1740,7 +1784,7 @@ int main(int argc, char** argv) {
         }
 
         // Step physics simulation
-        if (!st.paused || st.stepOnce) {
+        if ((!st.paused || st.stepOnce) && scene.inactiveTail < scene.N) {
             st.stepOnce = false;
             st.simTime += 1.0f / 60.0f;
 
@@ -1863,8 +1907,10 @@ int main(int argc, char** argv) {
         ImGui::NewFrame();
 
         if (st.showHud) {
+            bool playground = scene.id == "playground";
             ImGui::SetNextWindowPos(ImVec2(16, 16), ImGuiCond_Always);
             ImGui::SetNextWindowSize(ImVec2(396, 0), ImGuiCond_Always);
+            if (playground) ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(396, ImGui::GetIO().DisplaySize.y - 32));
             ImGuiWindowFlags wflags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                                       ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar;
             ImGui::Begin("##HUD", nullptr, wflags);
@@ -1895,6 +1941,10 @@ int main(int argc, char** argv) {
             if (scene.isSmoke)
                 ImGui::TextDisabled("GRID: %u x %u x %u  C=%u  S=%u",
                                     scene.smoke.nx, scene.smoke.ny, scene.smoke.nz, scene.C, scene.S);
+            else if (playground)
+                ImGui::TextDisabled("ACTIVE VERTICES: %u  |  SHOTS: %u / %d", scene.N - scene.inactiveTail,
+                                    unsigned(scene.shots.size() - scene.inactiveTail / scene.shots.front().count),
+                                    tn_scene::Playground::maxShots);
             else
                 ImGui::TextDisabled("MESH: N=%u  F=%u  T=%u  C=%u  S=%u",
                                     scene.N, scene.F, scene.T, scene.C, scene.S);
@@ -1912,13 +1962,25 @@ int main(int argc, char** argv) {
             }
 
             // Tune / Fabric PBR & Physics
-            if (scene.isSmoke) {
+            if (playground) {
+                ImGui::Separator();
+                ImGui::TextColored(ImVec4(1, 0.76f, 0.3f, 1), "Right-click to launch | Left-drag to orbit");
+                if (ImGui::Checkbox("Ground only (soft shots)", &st.play.groundOnly)) st.resetRequested = true;
+                if (!st.play.groundOnly) {
+                    ImGui::SliderInt("Grid N x N", &st.play.grid, 1, tn_scene::Playground::maxGrid, "%d", ImGuiSliderFlags_AlwaysClamp);
+                    if (ImGui::IsItemDeactivatedAfterEdit()) st.resetRequested = true;
+                }
+                if (ImGui::Combo("Terrain", &st.play.terrain, "Flat\0Uphill\0Downhill\0Rolling hills\0")) st.resetRequested = true;
+                ImGui::Combo("Shape", &st.shotShape, "Sphere\0Cube\0Brick\0");
+                ImGui::SliderFloat("Mass (kg)", &st.shotMass, 0.25f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SliderFloat("Speed (m/s)", &st.shotSpeed, 3.0f, 7.5f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+            } else if (scene.isSmoke) {
                 ImGui::SliderFloat("Wind", &st.windSpeed, -8.0f, 8.0f, "%.1f");
             } else if (ImGui::Button(st.showTune ? "Tune / Fabric PBR ^" : "Tune / Fabric PBR v",
                               ImVec2(ImGui::GetContentRegionAvail().x, 0))) {
                 st.showTune = !st.showTune;
             }
-            if (!scene.isSmoke && st.showTune) {
+            if (!scene.isSmoke && !playground && st.showTune) {
                 float fw = (ImGui::GetContentRegionAvail().x - 12.0f) / 3.0f;
                 const char* fabNames[3] = {"Silk", "Linen", "Denim"};
                 for (int f = 0; f < 3; ++f) {
@@ -1931,8 +1993,8 @@ int main(int argc, char** argv) {
 
             // Substeps & Iterations
             ImGui::Separator();
-            ImGui::TextDisabled(scene.isSmoke ? "PRESSURE ITERATIONS" : "SUBSTEPS & TINY-NEDO ITERATIONS");
-            if (!scene.isSmoke) {
+            ImGui::TextDisabled(scene.isSmoke ? "PRESSURE ITERATIONS" : playground ? "180 Hz | TINY-NEDO ITERATIONS" : "SUBSTEPS & TINY-NEDO ITERATIONS");
+            if (!scene.isSmoke && !playground) {
                 float sw = (ImGui::GetContentRegionAvail().x - 12.0f) / 3.0f;
                 const char* subLbl[3] = {"1x60Hz", "2x120Hz", "3x180Hz"};
                 for (int s = 1; s <= 3; ++s) {
@@ -1952,7 +2014,7 @@ int main(int argc, char** argv) {
 
             // Vulkan Compute Backend & A/B Benchmark
             ImGui::Separator();
-            ImGui::TextDisabled(scene.isSmoke ? "VULKAN BACKEND" : "VULKAN BACKEND & BENCHMARK");
+            ImGui::TextDisabled(scene.isSmoke || playground ? "VULKAN BACKEND" : "VULKAN BACKEND & BENCHMARK");
             {
                 float mw = (ImGui::GetContentRegionAvail().x - 6.0f) / 2.0f;
                 std::string autoLabel = std::string("Auto: ") +
@@ -1975,7 +2037,7 @@ int main(int argc, char** argv) {
                 ImGui::EndDisabled();
 
                 if (ImGui::Checkbox("VSync (FIFO)", &st.vsync)) st.pendingVsyncToggle = true;
-                if (!scene.isSmoke) {
+                if (!scene.isSmoke && !playground) {
                     ImGui::SameLine();
                     if (ImGui::Button("Run Backend Benchmark", ImVec2(ImGui::GetContentRegionAvail().x, 0)))
                         st.benchRequested = true;
@@ -1997,8 +2059,10 @@ int main(int argc, char** argv) {
                 if (activeButton(scene.isSmoke && scene.smoke.nz == 1 ? "Auto Drag" : "Orbit", st.interactMode == 0, ImVec2(mw, 0))) st.interactMode = 0;
                 ImGui::SameLine();
                 if (activeButton(scene.isSmoke ? "Inject" : "Pinch Soft", st.interactMode == 1, ImVec2(mw, 0))) st.interactMode = 1;
-                ImGui::SameLine();
-                if (activeButton("Drag Collider", st.interactMode == 2, ImVec2(mw, 0))) st.interactMode = 2;
+                if (!playground) {
+                    ImGui::SameLine();
+                    if (activeButton("Drag Collider", st.interactMode == 2, ImVec2(mw, 0))) st.interactMode = 2;
+                }
 
                 if (!scene.isSmoke) {
                     if (activeButton(st.eeEnabled ? "EE: ON" : "EE: OFF", st.eeEnabled, ImVec2(mw, 0)))
@@ -2029,8 +2093,12 @@ int main(int argc, char** argv) {
         // Update camera matrices
         Vec3 camPos = computeCamPos(st);
         float aspect = float(swapExtent.width) / float(std::max(swapExtent.height, 1u));
-        Mat4 viewProj = mat4Mul(mat4PerspectiveVk(45.0f * 3.14159265f / 180.0f, aspect, 0.05f, 40.0f),
-                                mat4LookAt(camPos, st.target, {0, 1, 0}));
+        Mat4 projection = mat4PerspectiveVk(45.0f * 3.14159265f / 180.0f, aspect, 0.05f, 40.0f);
+        // Center the grid in the area beside the HUD; picking uses this same offset.
+        st.viewShift = scene.id == "playground" && st.showHud
+            ? std::min(0.3f, 412.0f / std::max(1.0f, ImGui::GetIO().DisplaySize.x)) : 0.0f;
+        projection.m[8] = -st.viewShift;
+        Mat4 viewProj = mat4Mul(projection, mat4LookAt(camPos, st.target, {0, 1, 0}));
 
         SolidCameraUBO camUBO{};
         camUBO.viewProj = viewProj;
@@ -2147,7 +2215,9 @@ int main(int argc, char** argv) {
             };
 
             // Floor
-            drawSolid(floorVB, floorIB, (uint32_t)floorI.size(), mat4Identity(), 0.2f, 0.2f, 0.24f, 0.1f, 0.0f);
+            bool terrain = scene.id == "playground" && sdfVertCount > 0;
+            if (!terrain)
+                drawSolid(floorVB, floorIB, (uint32_t)floorI.size(), mat4Identity(), 0.2f, 0.2f, 0.24f, 0.1f, 0.0f);
 
             // Sphere collider
             if (st.curSphere.r > 0.0f) {
@@ -2184,12 +2254,11 @@ int main(int argc, char** argv) {
                 vkCmdDrawIndexed(cmd, (uint32_t)boxI.size(), 1, 0, 0, 0);
             }
 
-            // Sculpted 3D Voxel SDF Torus-Knot mesh (torusknot)
-            if (torusVertCount > 0) {
-                SolidPC spc{mat4Identity(), {0.72f, 0.66f, 0.62f, 0.82f}, {1.0f, 0.0f, 0.0f, 0.0f}};
+            if (sdfVertCount > 0) {
+                SolidPC spc{mat4Identity(), {0.72f, 0.66f, 0.62f, 0.82f}, {terrain ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0f}};
                 vkCmdPushConstants(cmd, solidPL, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(spc), &spc);
-                vkCmdBindVertexBuffers(cmd, 0, 1, &torusVB.buf, &zeroOff);
-                vkCmdDraw(cmd, torusVertCount, 1, 0, 0);
+                vkCmdBindVertexBuffers(cmd, 0, 1, &sdfVB.buf, &zeroOff);
+                vkCmdDraw(cmd, sdfVertCount, 1, 0, 0);
             }
 
             // RL Cloth Fold dual gripper spheres
@@ -2341,7 +2410,7 @@ int main(int argc, char** argv) {
     destroyGpuBuf(device, fineNormalsBuf);
     destroyGpuBuf(device, ribbonIB);
     destroyGpuBuf(device, ribbonMetaBuf);
-    destroyGpuBuf(device, torusVB);
+    destroyGpuBuf(device, sdfVB);
     destroyGpuBuf(device, floorVB); destroyGpuBuf(device, floorIB);
     destroyGpuBuf(device, sphereVB); destroyGpuBuf(device, sphereIB);
     destroyGpuBuf(device, boxVB); destroyGpuBuf(device, boxIB);

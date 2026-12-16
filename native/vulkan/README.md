@@ -149,6 +149,7 @@ Choose a preset in the HUD or launch it directly from `native/vulkan`:
 ./build/demo_vulkan --scene smoke3d --max-fps 60
 ./build/demo_vulkan --scene rl_fold --max-fps 60
 ./build/demo_vulkan --scene cape_walk --max-fps 60
+./build/demo_vulkan --scene playground --max-fps 60
 ```
 
 On Windows use `.\build\windows\bin\Release\demo_vulkan.exe` with the same arguments.
@@ -159,6 +160,12 @@ On Windows use `.\build\windows\bin\Release\demo_vulkan.exe` with the same argum
 - Other scene IDs: `sphere3`, `trampoline`, `jelly`, `abd_box`, `curtain`, `pull`, `hammock`, `hammock2way`, `torusknot`, `tear`, `hair_rods`, `stress`.
 
 Keep `tiny_nedo_v3_smoke_joint_w32.f16.bin` and `ppo_fold_policy.json` beside the standard weights file in `weights/`. If you pass `--weights`, its directory is used to find those two assets.
+
+#### Jelly Playground
+
+**Right-click** where you want to launch a sphere, cube or brick. Left-drag to orbit, scroll to zoom, and Shift+drag to pinch a soft body. Change **Mass** (0.25–3 kg), **Speed** (3–7.5 m/s) or **Shape** between shots without disturbing the scene. The thirteenth shot replaces the oldest one.
+
+The default 7×7 grid holds independent jelly cubes. Set **Grid N x N** from 1 to 12, or select **Ground only** to remove the grid and launch softer jelly shapes instead of the firmer projectiles. Both modes have flat, uphill, downhill and sinusoidal rolling terrain. Changing the grid, mode or terrain resets the scene. **Space** pauses, **R** resets and **H** hides the HUD.
 
 ### Standalone benchmark
 

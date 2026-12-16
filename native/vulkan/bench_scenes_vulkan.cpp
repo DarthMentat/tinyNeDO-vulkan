@@ -94,6 +94,7 @@ int main(int argc, char** argv) {
     p.damping = scene.damping; p.mu = scene.mu; p.ka = scene.ka;
     p.warp_scale = p.weft_scale = 1.0f;
     p.floor_y = scene.floorY;
+    p.inactive_tail = scene.inactiveTail;
     p.contact_r = scene.contactR; p.contact_k = scene.contactK; p.sdf_k = scene.sdfK;
     p.friction = scene.friction; p.friction_eps = 0.01f; p.query_radius = scene.queryRadius;
     p.sphere_pos[0] = scene.sphere.x; p.sphere_pos[1] = scene.sphere.y;

@@ -174,6 +174,26 @@ struct ColliderBox {
     bool dynamic = false;
 };
 
+struct Playground {
+    static constexpr int maxGrid = 12, maxShots = 12;
+    int grid = 7;
+    bool groundOnly = false;
+    int terrain = 0;
+
+    // Height and tangent along Z. The initial camera looks towards -Z.
+    std::pair<float, float> profile(float z) const {
+        if (terrain == 1) return {-0.22f * z, -0.22f};
+        if (terrain == 2) return { 0.22f * z,  0.22f};
+        if (terrain == 3) return {0.09f * std::sin(4 * z), 0.36f * std::cos(4 * z)};
+        return {0, 0};
+    }
+};
+
+struct ShotSlot {
+    uint32_t first, count, firstTet, tetCount;
+    uint32_t firstMid = 0, midCount = 0;
+};
+
 struct BuiltScene {
     std::string id;
     std::string title;
@@ -220,11 +240,13 @@ struct BuiltScene {
     bool hasGpuRigid = false;
     std::vector<float> rigidBodies; // [numBodies * 20]
 
-    // 64^3 3D Voxel SDF (torusknot)
+    // 3D voxel SDF and corresponding render mesh
     uint32_t voxelSdfRes = 0;
     std::vector<uint16_t> voxelSdfF16;
     float voxelBmin[3] = {0, 0, 0}, voxelBmax[3] = {1, 1, 1};
-    std::vector<float> torusMeshVerts; // interleaved pos3, norm3
+    std::vector<float> sdfMeshVerts; // interleaved pos3, norm3
+    std::vector<ShotSlot> shots;
+    uint32_t nextShot = 0, inactiveTail = 0;
 
     // Live Plasticity & Tearing (tear)
     bool enableTear = false;
@@ -450,7 +472,76 @@ inline BuiltScene buildSmokeGrid(bool volume) {
     return sc;
 }
 
-inline BuiltScene buildPresetScene(const std::string& preset) {
+inline void buildPlaygroundGround(BuiltScene& sc, const Playground& play) {
+    if (play.terrain == 0) return;
+    sc.floorY = -2.0f;
+    constexpr uint32_t res = 96;
+    sc.voxelSdfRes = res;
+    sc.voxelBmin[0] = sc.voxelBmin[2] = -5;
+    sc.voxelBmax[0] = sc.voxelBmax[2] = 5;
+    sc.voxelBmin[1] = -1.5f;
+    sc.voxelBmax[1] = 1.5f;
+    sc.voxelSdfF16.resize(res * res * res * 4);
+    size_t out = 0;
+    // Use the same cross-sections for the ground mesh and the filtered SDF.
+    auto section = [&](uint32_t i, float x) {
+        float z = -5 + (i + 0.5f) * (10.0f / res);
+        auto [h, slope] = play.profile(z);
+        Vec3 n = vnorm({0, 1, -slope});
+        return std::array<float, 6>{x, h, z, n.x, n.y, n.z};
+    };
+    for (uint32_t i = 0; i < res; ++i) {
+        auto row = section(i, 0);
+        for (uint32_t j = 0; j < res; ++j) {
+            float y = -1.5f + (j + 0.5f) * (3.0f / res);
+            uint16_t d = float32ToFloat16((y - row[1]) * row[4]);
+            for (uint32_t k = 0; k < res; ++k) {
+                sc.voxelSdfF16[out++] = 0;
+                sc.voxelSdfF16[out++] = float32ToFloat16(row[4]);
+                sc.voxelSdfF16[out++] = float32ToFloat16(row[5]);
+                sc.voxelSdfF16[out++] = d;
+            }
+        }
+        if (i == 0) continue;
+        auto a = section(i - 1, -4.9f), b = section(i - 1, 4.9f);
+        auto c = section(i, -4.9f), d = section(i, 4.9f);
+        for (auto v : {a, c, b, b, c, d})
+            sc.sdfMeshVerts.insert(sc.sdfMeshVerts.end(), v.begin(), v.end());
+    }
+}
+
+inline void launchShot(TinyNedoVulkanSolver* solver, BuiltScene& sc, int shape, Vec3 origin, Vec3 velocity,
+                       float mass, CageBinding* renderBindings = nullptr) {
+    // The first three rest meshes are templates with identical lattice connectivity.
+    // Allocate in order so dormant slots never contribute to the learned global scale.
+    const auto& src = sc.shots.at(shape);
+    const auto& slot = sc.shots.at(sc.nextShot);
+    std::vector<float> pos(slot.count * 4), vel(slot.count * 4), rest(slot.count * 4);
+    float total = 0;
+    for (uint32_t i = src.first; i < src.first + src.count; ++i) total += sc.positions[i * 4 + 3];
+    for (uint32_t i = 0; i < slot.count; ++i) {
+        const float* p = &sc.restPos[(src.first + i) * 4];
+        rest[4*i] = p[0]; rest[4*i+1] = p[1]; rest[4*i+2] = p[2];
+        rest[4*i+3] = sc.restPos[slot.first * 4 + 3];
+        pos[4*i] = origin.x + p[0]; pos[4*i+1] = origin.y + p[1]; pos[4*i+2] = origin.z + p[2];
+        pos[4*i+3] = mass * sc.positions[(src.first + i) * 4 + 3] / total;
+        vel[4*i] = velocity.x; vel[4*i+1] = velocity.y; vel[4*i+2] = velocity.z;
+    }
+    tinynedo_vulkan_reset_tet_body(solver, slot.first, slot.count, pos.data(), vel.data(), rest.data(),
+        slot.firstTet, slot.tetCount, sc.tetDmInv.data() + src.firstTet * 12, sc.tetMat.data() + src.firstTet * 4);
+    // Spheres smooth across lattice edges that are sharp creases on the box shapes.
+    if (renderBindings) {
+        for (uint32_t i = 0; i < src.midCount; ++i) {
+            auto binding = sc.fineBindings[src.firstMid + i];
+            for (auto& index : binding.idx) index = slot.first + (index - src.first);
+            renderBindings[slot.firstMid + i] = binding;
+        }
+    }
+    sc.nextShot = (sc.nextShot + 1) % sc.shots.size();
+    if (sc.inactiveTail) sc.inactiveTail -= slot.count;
+}
+
+inline BuiltScene buildPresetScene(const std::string& preset, const Playground& play = {}) {
     if (preset == "smoke2d" || preset == "smoke3d") return buildSmokeGrid(preset == "smoke3d");
     BuiltScene sc;
     sc.id = preset;
@@ -549,7 +640,7 @@ inline BuiltScene buildPresetScene(const std::string& preset) {
         uint32_t nx, uint32_t ny, uint32_t nz,
         float sizeX, float sizeY, float sizeZ,
         Vec3 center, float density, float E_outer, float E_core, float nu,
-        const float outerCol[3], const float coreCol[3], Vec3 tilt
+        const float outerCol[3], const float coreCol[3], Vec3 tilt, bool sphere = false
     ) {
         uint32_t vOff = uint32_t(sc.positions.size() / 4);
         uint32_t layerId = layerCounter++;
@@ -570,6 +661,11 @@ inline BuiltScene buildPresetScene(const std::string& preset) {
                     float ly = (float(j) / float(ny - 1) - 0.5f) * sizeY;
                     float lz = (float(k) / float(nz - 1) - 0.5f) * sizeZ;
                     Vec3 p = center + ax * lx + ay * ly + az * lz;
+                    if (sphere) {
+                        // Map concentric cube shells onto spheres before computing rest volumes.
+                        Vec3 local{lx, ly, lz};
+                        p = center + vnorm(local) * std::max({std::abs(lx), std::abs(ly), std::abs(lz)});
+                    }
                     sc.positions.insert(sc.positions.end(), {p.x, p.y, p.z, 0.0f});
                     sc.restPos.insert(sc.restPos.end(), {p.x, p.y, p.z, float(layerId)});
                     sc.pinned.push_back(0.0f);
@@ -690,6 +786,44 @@ inline BuiltScene buildPresetScene(const std::string& preset) {
         float jOut[3] = {0.20f, 0.80f, 0.64f}, jCore[3] = {0.95f, 0.68f, 0.25f};
         addTetCube(8, 8, 8, 0.34f, 0.34f, 0.34f, {-0.04f, 0.72f, 0.0f},
                    520.0f, 4800.0f, 48000.0f, 0.37f, jOut, jCore, {0.24f, 0.55f, -0.18f});
+    } else if (preset == "playground") {
+        sc.title = "Jelly Playground";
+        sc.defaultSubsteps = 3;
+        sc.defaultIters = 6;
+        sc.damping = 0.26f;
+        sc.contactK = 18000;
+        sc.sdfK = 28000;
+        sc.contactR = 0.009f;
+        sc.queryRadius = 0.11f; // DAT allows 0.425 * radius per 1/180 s substep.
+        buildPlaygroundGround(sc, play);
+        const float colors[][3] = {{0.08f, 0.84f, 0.62f}, {0.10f, 0.45f, 1.0f},
+                                    {0.56f, 0.22f, 0.94f}, {0.97f, 0.20f, 0.42f}};
+        int n = play.groundOnly ? 0 : std::clamp(play.grid, 1, Playground::maxGrid);
+        for (int row = 0; row < n; ++row) {
+            float z = (row - (n - 1) * 0.5f) * 0.24f;
+            auto [height, slope] = play.profile(z);
+            Vec3 normal = vnorm({0, 1, -slope});
+            for (int col = 0; col < n; ++col) {
+                float x = (col - (n - 1) * 0.5f) * 0.24f;
+                Vec3 center = Vec3{x, height, z} + normal * (play.terrain == 3 ? 0.098f : 0.092f);
+                auto color = colors[(row + col) % 4];
+                addTetCube(4, 4, 4, 0.17f, 0.17f, 0.17f, center, 220, 4800, 18000, 0.37f,
+                           color, color, {-std::atan(slope), 0, 0});
+            }
+        }
+        // Keep unused shots pinned beyond the far plane. Reuse their topology on launch.
+        const Vec3 sizes[] = {{0.19f, 0.19f, 0.19f}, {0.15f, 0.15f, 0.15f}, {0.24f, 0.11f, 0.13f}};
+        const float gold[] = {1.0f, 0.55f, 0.055f};
+        float stiffness = play.groundOnly ? 4800.0f : 22000.0f;
+        for (int k = 0; k < Playground::maxShots; ++k) {
+            Vec3 size = sizes[k < 3 ? k : 1];
+            uint32_t first = uint32_t(sc.pinned.size()), tet = uint32_t(tetList.size());
+            addTetCube(4, 4, 4, size.x, size.y, size.z, {}, 300, stiffness, stiffness * 2, 0.36f,
+                       gold, gold, {}, k == 0);
+            std::fill(sc.pinned.begin() + first, sc.pinned.end(), 1.0f);
+            sc.shots.push_back({first, uint32_t(sc.pinned.size()) - first, tet, uint32_t(tetList.size()) - tet});
+            sc.inactiveTail += sc.shots.back().count;
+        }
     } else if (preset == "abd_box") {
         sc.title = "ABD Box + Cloth";
         sc.mu = 24.0f; sc.ka = 42.0f; sc.kb = 1.6e-3f; sc.friction = 0.68f;
@@ -731,7 +865,7 @@ inline BuiltScene buildPresetScene(const std::string& preset) {
         addClothGrid(33, 33, 0.94f, 0.94f, 0.54f, false, LAYER_PALETTE[0], noPin, 0.21f);
         sc.voxelSdfRes = 64u;
         buildTorusKnotVoxelSdf(sc.voxelSdfRes, sc.voxelSdfF16, sc.voxelBmin, sc.voxelBmax);
-        sc.torusMeshVerts = buildTorusKnotRenderMesh(128u, 20u);
+        sc.sdfMeshVerts = buildTorusKnotRenderMesh(128u, 20u);
     } else if (preset == "tear") {
         sc.title = "Tearable Silk";
         sc.enableTear = true; sc.enablePlastic = true;
@@ -1030,6 +1164,11 @@ inline BuiltScene buildPresetScene(const std::string& preset) {
             if (it != edgeMid.end()) return it->second;
             uint32_t midIdx = uint32_t(sc.fineBindings.size());
             edgeMid[key] = midIdx;
+            if (!sc.shots.empty() && lo >= sc.shots.front().first) {
+                auto& slot = sc.shots[(lo - sc.shots.front().first) / sc.shots.front().count];
+                if (!slot.midCount) slot.firstMid = midIdx;
+                ++slot.midCount;
+            }
             auto seIt = surfEdgeMap.find(key);
             CageBinding cb{};
             bool smooth = false;
@@ -1073,6 +1212,13 @@ inline BuiltScene buildPresetScene(const std::string& preset) {
         sc.fineF = sc.F * 4u;
     }
 
+    for (size_t k = 0; k < sc.shots.size(); ++k) {
+        const auto& slot = sc.shots[k];
+        for (uint32_t i = slot.first; i < slot.first + slot.count; ++i) {
+            sc.positions[i*4] += 0.5f * k;
+            sc.positions[i*4+1] += 50;
+        }
+    }
     return sc;
 }
 
