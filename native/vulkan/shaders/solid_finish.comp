@@ -1,0 +1,164 @@
+#version 450
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform SolidPC {
+    uint bodies, use_voxel, tets_per_body, op;
+} pc;
+layout(binding = 0, std140) uniform SimParams {
+    uint num_verts, num_faces, num_hinges, num_edges;
+    float dt, gravity, damping, mu;
+    float bulk, stretch_slope, contact_r, contact_k;
+    float friction, friction_eps, query_radius, curv_thresh;
+    vec4 pull_target;
+    uint pull_vertex, max_vt_pairs;
+    float rest_excl_r2;
+    uint hash_table_mask;
+    vec4 sphere_pos, sphere_vel, box_pos, box_half, box_rot0, box_rot1, box_rot2;
+    uvec4 ee_params;
+    vec4 wind_vec, aniso_params;
+} sim;
+layout(binding = 1, std430) buffer Positions { vec4 pos[]; };
+layout(binding = 2, std430) buffer Velocities { vec4 vel[]; };
+layout(binding = 3, std430) readonly buffer Candidates { vec4 candidate[]; };
+layout(binding = 4, std430) readonly buffer Tets { uvec4 tets[]; };
+layout(binding = 5, std430) readonly buffer Rest { vec4 dm_inv[]; };
+layout(binding = 6, std430) readonly buffer Materials { vec4 mat[]; };
+struct Body {
+    vec4 energy; // proposed kinetic, damped kinetic, potential change, net gain
+    vec3 lo, hi;
+};
+layout(binding = 7, std430) buffer Stats { Body stats[]; };
+layout(binding = 8, std140) uniform VoxelSdfParams {
+    vec4 bmin, inv_size, contact;
+} vsdf;
+layout(binding = 9) uniform sampler3D sdf_tex;
+
+// Reduce bounds (lo, hi) in pass 0 and momenta (proposed, previous) in pass 1.
+shared vec4 sums[64], a[64], b[64];
+
+// Strain potential whose derivative is the first Piola stress in tet_grad.comp.
+float strain(uint t, bool next) {
+    uvec4 ids = tets[t];
+    vec3 x = next ? candidate[ids.x].xyz : pos[ids.x].xyz;
+    mat3 ds;
+    for (int k = 0; k < 3; ++k) {
+        uint i = ids[k + 1];
+        ds[k] = (next ? candidate[i].xyz : pos[i].xyz) - x;
+    }
+    mat3 f = ds * transpose(mat3(dm_inv[3*t].xyz, dm_inv[3*t+1].xyz, dm_inv[3*t+2].xyz));
+    float norm2 = dot(f[0], f[0]) + dot(f[1], f[1]) + dot(f[2], f[2]);
+    float j = determinant(f) - 1.0;
+    vec3 m = mat[t].xyz;
+    return 0.5 * m.x * (m.y * (norm2 - 3.0 - 2.0*j) + m.z * j*j);
+}
+
+vec4 reduceStats(vec4 v) {
+    uint lane = gl_LocalInvocationIndex;
+    sums[lane] = v;
+    barrier();
+    for (uint stride = 32; stride > 0; stride >>= 1) {
+        if (lane < stride) {
+            sums[lane] += sums[lane + stride];
+            if (pc.op == 0) {
+                a[lane] = min(a[lane], a[lane + stride]);
+                b[lane] = max(b[lane], b[lane + stride]);
+            } else {
+                a[lane] += a[lane + stride];
+                b[lane] += b[lane + stride];
+            }
+        }
+        barrier();
+    }
+    return sums[0];
+}
+
+float groundGap(vec3 x) {
+    float gap = x.y - sim.aniso_params.w;
+    if (pc.use_voxel != 0) {
+        vec3 uvw = (x - vsdf.bmin.xyz) * vsdf.inv_size.xyz;
+        if (all(greaterThanEqual(uvw, vec3(0.01))) && all(lessThanEqual(uvw, vec3(0.99))))
+            gap = min(gap, textureLod(sdf_tex, uvw, 0.0).w);
+    }
+    return gap;
+}
+
+void main() {
+    uint body = gl_WorkGroupID.x, lane = gl_LocalInvocationIndex;
+    uint i = gl_GlobalInvocationID.x;
+    vec3 dx = candidate[i].xyz - pos[i].xyz;
+    vec3 v = dx / sim.dt;
+    vec3 old = vel[i].xyz * exp(-sim.damping * sim.dt);
+    vec3 ballistic = old - vec3(0, sim.gravity * sim.dt, 0);
+    vec3 predicted = pos[i].xyz + sim.dt * ballistic;
+    bool pulled = sim.pull_target.w > 0 && sim.pull_vertex / 64 == body;
+    if (pc.op == 0) {
+        float kinetic = 0.5 * pos[i].w * dot(v, v);
+        float previous = 0.5 * pos[i].w * dot(old, old);
+        float potential = pos[i].w * sim.gravity * dx.y;
+        for (uint k = lane; k < pc.tets_per_body; k += 64) {
+            uint t = body * pc.tets_per_body + k;
+            potential += strain(t, true) - strain(t, false);
+        }
+        a[lane] = vec4(min(predicted, min(pos[i].xyz, candidate[i].xyz)), 0);
+        b[lane] = vec4(max(predicted, max(pos[i].xyz, candidate[i].xyz)), 0);
+        vec3 total = reduceStats(vec4(kinetic, previous, potential, 0)).xyz;
+        if (lane == 0) {
+            float delta = total.x - total.y + total.z;
+            stats[body] = Body(vec4(total, pulled ? 0 : delta), a[0].xyz, b[0].xyz);
+        }
+    } else {
+        // Share losses proportionally among gaining bodies to allow impact transfer.
+        Body self = stats[body];
+        vec4 balance = vec4(0);
+        if (min(groundGap(pos[i].xyz), groundGap(predicted)) <= sim.contact_r || vel[i].w > 0.5)
+            balance.w = 1;
+        for (uint j = lane; j < pc.bodies; j += 64) {
+            Body other = stats[j];
+            float delta = other.energy.w;
+            balance.xy += max(vec2(delta, -delta), vec2(0));
+            // A distant collision cannot accelerate a body in free flight.
+            vec3 gap = max(other.lo - self.hi, self.lo - other.hi);
+            if (j != body && all(lessThanEqual(gap, vec3(sim.contact_r)))) {
+                balance.z += max(-delta, 0.0);
+                balance.w = 1;
+            }
+        }
+        a[lane] = pos[i].w * vec4(v, 1);
+        b[lane] = pos[i].w * vec4(old, 1);
+        vec4 total = reduceStats(balance);
+        vec4 e = self.energy;
+        vec3 translation = vec3(0);
+        float transfer = 0;
+        // Diagnostic ablation: keep the energy cap but let the model choose
+        // the center-of-mass velocity even in free flight.
+#ifdef ENERGY_ONLY
+        const bool freeFlight = false;
+#else
+        bool freeFlight = total.w == 0 && !pulled;
+#endif
+        if (freeFlight) {
+            // Internal forces cannot change the free-flight trajectory. Limit
+            // only deformation energy in the center-of-mass frame.
+            float mass = a[0].w;
+            vec3 mean = a[0].xyz / mass, prev = b[0].xyz / mass;
+            translation = prev - vec3(0, sim.gravity * sim.dt, 0);
+            v -= mean;
+            e.x = max(0.0, e.x - 0.5 * mass * dot(mean, mean));
+            e.y = max(0.0, e.y - 0.5 * mass * dot(prev, prev));
+            e.z -= mass * sim.gravity * sim.dt * mean.y;
+            e.w = e.x - e.y + e.z;
+        } else if (e.w > 0) {
+            transfer = min(total.z, e.w * min(1.0, total.y / total.x));
+        }
+        float step = 1.0;
+        if (e.w > 0 && e.x > 0) {
+            // Scale displacement and velocity together. Linearize the potential
+            // change along the step and solve K_new*s^2 + dU*s = K_old + transfer.
+            float budget = e.y + transfer;
+            float root = sqrt(e.z * e.z + 4.0 * e.x * budget);
+            step = min(1.0, e.z > 0 ? 2.0 * budget / (root + e.z) : (root - e.z) / (2.0 * e.x));
+        }
+        vel[i].xyz = translation + step * v;
+        pos[i].xyz += sim.dt * vel[i].xyz;
+    }
+}

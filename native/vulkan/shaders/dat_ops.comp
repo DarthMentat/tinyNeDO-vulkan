@@ -45,6 +45,7 @@ layout(set = 0, binding = 11, std430) readonly buffer FracU32Buf  { uint frac_u3
 
 layout(push_constant) uniform ModePC {
     uint op_mode; // 0 = apply_pred, 1 = apply_and_accept, 2 = finish_step, 3 = reset_history
+    uint active_scales;
 } pc;
 
 vec3 project_sdf(vec3 p_in) {
@@ -123,7 +124,10 @@ void main() {
         candidate[i] = vec4(prop, vel_curr[i].w);
         last_grad[i] = raw_grad[i];
         last_update[i] = vec4(prop - cur, 0.0);
-        if (i == 0u) log_scale[0] = log_scale[1];
+        if (gl_LocalInvocationID.x == 0u && gl_WorkGroupID.x < pc.active_scales) {
+            uint base = 3u * gl_WorkGroupID.x;
+            log_scale[base] = log_scale[base + 1u];
+        }
     } else if (pc.op_mode == 3u) {
         // reset_history (called ONLY at init/reset, NEVER per substep!)
         last_grad[i] = vec4(0.0);

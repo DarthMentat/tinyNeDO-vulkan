@@ -31,7 +31,7 @@ layout(push_constant) uniform NedoPC {
     uint num_verts;
     uint num_reduce_parts;
     uint num_clusters;
-    uint _pad0;
+    uint control;
 } pc;
 
 layout(set = 0, binding = 0, std430) readonly buffer WeightsBuf { uint weights_u32[]; };
@@ -129,6 +129,7 @@ void main() {
         dir_buf[i] = vec4(safe_tanh(d3.x), safe_tanh(d3.y), safe_tanh(d3.z), 1.0);
     }
 
+    uint pool_base = pc.control >= 2u ? gl_WorkGroupID.x * W : 0u;
     for (uint wave = 0u; wave < 4u; ++wave) {
         uint c0 = wave * 8u, pb = tid * 8u;
         for (uint j = 0u; j < 8u; ++j) s_pool[pb + j] = h_ln[c0 + j];
@@ -136,7 +137,7 @@ void main() {
         if (tid < 8u) {
             float sum = 0.0;
             for (uint t = 0u; t < WG_SIZE; ++t) sum += s_pool[t * 8u + tid];
-            atomicAdd(pool_acc[c0 + tid], int(round(sum * POOL_SCALE)));
+            atomicAdd(pool_acc[pool_base + c0 + tid], int(round(sum * POOL_SCALE)));
         }
         barrier();
     }

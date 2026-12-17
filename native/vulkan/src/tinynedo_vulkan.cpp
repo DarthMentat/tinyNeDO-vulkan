@@ -59,11 +59,17 @@ struct DatParamsUBO {
     float box_rot2[4];
 };
 
+// Fourth neural push constant, shared by reduction, encoding, pooling and control.
+enum Control : uint32_t { InlineScene, CentralScene, BodyScale, BodyScaleRms, BodyScaleRmsStop };
 struct NedoPC {
     uint32_t num_verts;
     uint32_t num_reduce_parts;
     uint32_t num_clusters;
-    uint32_t centralized;
+    Control control;
+};
+
+struct DatPC {
+    uint32_t op, activeScales;
 };
 
 struct SuperPC {
@@ -194,6 +200,10 @@ struct TinyNedoVulkanSolver {
     ComputePipe pReduce, pEncode, pEncodeCoopMat, pEncodeCoopMat2, pRestrict, pCoarse1, pSuper, pCoarse2;
     ComputePipe pUpdateRepo, pUpdateScalar, pUpdateCoopMat, pUpdateCoopMat2, pFinish;
     ComputePipe pGlobalStats, pControl;
+    ComputePipe pSolidFinish;
+    uint32_t tetsPerBody = 0;
+    Control control = InlineScene;
+    uint32_t scaleCount = 1;
     ComputePipe pSmoke;
     VkBuf bFlags, bVelocityA, bVelocityB, bFieldA, bFieldB, bCurl, bPressure, bRhs;
 
@@ -208,7 +218,8 @@ struct TinyNedoVulkanSolver {
     uint32_t cachedInactive[TINYNEDO_VK_MODE_COUNT] = {};
     bool mappedStorage = false;
     VkDeviceSize storageBytes = 0, mappedStorageBytes = 0;
-    VkBuf uploadBuffer, readbackBuffer;
+    VkBuf uploadBuffer, readbackBuffer, trainingBuffer;
+    uint32_t captureIteration = UINT32_MAX;
     VkCommandBuffer cmdTransfer = VK_NULL_HANDLE;
     std::vector<uint8_t> uploadBytes;
     std::vector<BufferTransfer> transfers;
@@ -672,7 +683,7 @@ static void recordGradResolve(TinyNedoVulkanSolver* s, VkCommandBuffer cmd) {
 }
 
 static void recordEncode(TinyNedoVulkanSolver* s, VkCommandBuffer cmd, int mode, const NedoPC& pc) {
-    if (pc.centralized) {
+    if (pc.control == CentralScene || pc.control == BodyScale) {
         cmdDispatch(cmd, s->pGlobalStats, 1, &pc, sizeof(pc));
         cmdBarrier(cmd);
     }
@@ -697,17 +708,17 @@ static void recordUpdate(TinyNedoVulkanSolver* s, VkCommandBuffer cmd, int mode,
 }
 
 static NedoPC nedoParams(const TinyNedoVulkanSolver* s, uint32_t inactive = 0) {
-    if (inactive > s->N) {
-        std::fprintf(stderr, "Inactive vertex count exceeds the mesh size.\n");
+    if (inactive > s->N || (s->control >= BodyScale && inactive % 64)) {
+        std::fprintf(stderr, "Invalid inactive tail for this mesh and controller.\n");
         std::abort();
     }
-    // Avoid two extra dispatches on meshes too small to amortize them.
-    return {s->N - inactive, s->reduceParts, s->C, s->N >= 1024u ? 1u : 0u};
+    return {s->N - inactive, s->reduceParts, s->C, s->control};
 }
 
 static void recordFinish(TinyNedoVulkanSolver* s, VkCommandBuffer cmd, const NedoPC& pc) {
-    if (pc.centralized) {
-        cmdDispatch(cmd, s->pControl, 1, &pc, sizeof(pc));
+    if (pc.control != InlineScene) {
+        uint32_t groups = pc.control >= BodyScale ? pc.num_verts / 64 : 1;
+        cmdDispatch(cmd, s->pControl, groups, &pc, sizeof(pc));
         cmdBarrier(cmd);
     }
     cmdDispatch(cmd, s->pFinish, (s->N + 63u) / 64u, &pc, sizeof(pc));
@@ -793,6 +804,42 @@ static void recordGradOnlyCmd(TinyNedoVulkanSolver* s) {
     VK_CHECK(vkEndCommandBuffer(cmd));
 }
 
+static void recordFinishStep(TinyNedoVulkanSolver* s, VkCommandBuffer cmd, uint32_t inactive, bool doVoxel) {
+    if (!s->tetsPerBody) {
+        cmdDispatch(cmd, s->pFinishStep, groups64(s->N));
+        return;
+    }
+    if (inactive % 64) {
+        std::fprintf(stderr, "Inactive vertices must form whole 64-vertex solids.\n");
+        std::abort();
+    }
+    uint32_t bodies = (s->N - inactive) / 64;
+    uint32_t pc[] = {bodies, doVoxel, s->tetsPerBody, 0};
+    cmdDispatch(cmd, s->pSolidFinish, bodies, pc, sizeof(pc));
+    cmdBarrier(cmd);
+    pc[3] = 1;
+    cmdDispatch(cmd, s->pSolidFinish, bodies, pc, sizeof(pc));
+}
+
+static void recordTrainingSnapshot(TinyNedoVulkanSolver* s, VkCommandBuffer cmd) {
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 1, &barrier, 0, nullptr, 0, nullptr);
+    VkBufferCopy region{0, 0, s->N * 16u};
+    for (auto* buf : {&s->bGrad, &s->bLastGrad, &s->bLastUpd, &s->bCandidate, &s->bLogScale}) {
+        if (buf == &s->bLogScale) region.size = s->bLogScale.size;
+        vkCmdCopyBuffer(cmd, buf->buf, s->trainingBuffer.buf, 1, &region);
+        region.dstOffset += region.size;
+    }
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &barrier, 0, nullptr, 0, nullptr);
+}
+
 static void recordStepCmd(TinyNedoVulkanSolver* s, int mode, uint32_t substeps, uint32_t iters, uint32_t flags, uint32_t inactive) {
     VkCommandBuffer cmd = s->cmdStep[mode];
     VK_CHECK(vkResetCommandBuffer(cmd, 0));
@@ -808,7 +855,7 @@ static void recordStepCmd(TinyNedoVulkanSolver* s, int mode, uint32_t substeps, 
     uint32_t gT  = (s->T + 63u) / 64u;
     uint32_t gRod = (std::max(s->numRodSegs, s->numRodBends) + 63u) / 64u;
 
-    uint32_t opPred = 0u, opAccept = 1u;
+    DatPC opPred{0, 0}, opAccept{1, s->control >= BodyScale ? (s->N - inactive) / 64 : 1};
     uint32_t dtInit = 0u, dtVtPred = 1u, dtEePred = 2u, dtVtUpd = 3u, dtEeUpd = 4u;
     uint32_t rClear[4] = {0u, 0, 0, 0}, rCouple[4] = {1u, 0, 0, 0}, rProj[4] = {2u, 0, 0, 0}, rInt[4] = {3u, 0, 0, 0};
     uint32_t vGrad[4] = {0u, 0, 0, 0}, vProj[4] = {1u, 0, 0, 0};
@@ -868,6 +915,7 @@ static void recordStepCmd(TinyNedoVulkanSolver* s, int mode, uint32_t substeps, 
             recordGradResolve(s, cmd);
             cmdBarrier(cmd);
 
+            if (sub + 1 == substeps && it == s->captureIteration) recordTrainingSnapshot(s, cmd);
             recordNedoForward(s, cmd, mode, inactive);
 
             // Planar-DAT truncation for neural update
@@ -888,7 +936,7 @@ static void recordStepCmd(TinyNedoVulkanSolver* s, int mode, uint32_t substeps, 
             if (doVoxel) { cmdDispatch(cmd, s->pVoxelSdf, gV, vProj, sizeof(vProj)); cmdBarrier(cmd); }
         }
 
-        cmdDispatch(cmd, s->pFinishStep, gV);
+        recordFinishStep(s, cmd, inactive, doVoxel);
         cmdBarrier(cmd);
         if (doRigid) {
             uint32_t gRInt = (s->numRigidBodies + 63u) / 64u;
@@ -1302,12 +1350,19 @@ static void ensureEE(TinyNedoVulkanSolver* s) {
     bindBroadphaseBuffers(s);
 }
 
+static void writeScales(TinyNedoVulkanSolver* s, uint32_t first, uint32_t count, const float* scale = nullptr) {
+    // Each controller owns three vec4s: current log, proposed log, proposed scale.
+    std::vector<float> values(count * 12);
+    for (uint32_t i = 0; i < count; ++i)
+        for (int k = 0; k < 3; ++k)
+            values[i*12+k] = values[i*12+4+k] = scale ? scale[k] : -9.21034037f;
+    writeBuf(s, s->bLogScale, values.data(), count * 48u, first * 48u);
+}
+
 static void initHistoryBuffers(TinyNedoVulkanSolver* s) {
     clearBuf(s, s->bLastGrad);
     clearBuf(s, s->bLastUpd);
-    float ls[8] = {-9.21034037f, -9.21034037f, -9.21034037f, 0.0f,
-                   -9.21034037f, -9.21034037f, -9.21034037f, 0.0f};
-    writeBuf(s, s->bLogScale, ls, sizeof(ls));
+    writeScales(s, 0, s->scaleCount);
 }
 
 static void createVoxelSdfTexture(TinyNedoVulkanSolver* s, uint32_t res, const uint16_t* dataF16) {
@@ -1406,6 +1461,18 @@ static void initSolverResources(
     s->C = mesh->num_clusters;
     s->S = mesh->num_supers;
     s->reduceParts = (s->N + 63u) / 64u;
+    s->control = s->N >= 1024u ? CentralScene : InlineScene;
+    if (mesh->scale_mode != TINYNEDO_VK_SCALE_SCENE) {
+        if (!s->N || s->N % 64 || !s->T ||
+            (mesh->scale_mode != TINYNEDO_VK_SCALE_BODY && mesh->scale_mode != TINYNEDO_VK_SCALE_BODY_RMS &&
+             mesh->scale_mode != TINYNEDO_VK_SCALE_BODY_RMS_STOP)) {
+            std::fprintf(stderr, "Body control requires a valid mode and contiguous 64-vertex solids.\n");
+            std::abort();
+        }
+        s->control = mesh->scale_mode == TINYNEDO_VK_SCALE_BODY ? BodyScale :
+                     mesh->scale_mode == TINYNEDO_VK_SCALE_BODY_RMS ? BodyScaleRms : BodyScaleRmsStop;
+        s->scaleCount = s->N / 64;
+    }
     s->restExclR2 = (mesh->rest_excl_r2 > 0.0f) ? mesh->rest_excl_r2 : 0.0025f;
 
     VkPhysicalDeviceProperties properties;
@@ -1614,12 +1681,12 @@ static void initSolverResources(
     s->bRawGrad   = createBuf(s, s->N * 16, SSBO);
     s->bLastGrad  = createBuf(s, s->N * 16, SSBO);
     s->bLastUpd   = createBuf(s, s->N * 16, SSBO);
-    s->bLogScale  = createBuf(s, 48, SSBO);
+    s->bLogScale  = createBuf(s, 48 * s->scaleCount, SSBO);
     s->bUpdOut    = createBuf(s, s->N * 16, SSBO);
     initHistoryBuffers(s);
 
     s->bReduceStats = createBuf(s, (s->reduceParts + 1u) * 16, SSBO);
-    s->bPoolAcc   = createBuf(s, 32 * 4, SSBO);
+    s->bPoolAcc   = createBuf(s, 32 * 4 * s->scaleCount, SSBO);
     s->bCoarseAcc = createBuf(s, s->C * 32 * 4, SSBO);
     s->bCoarseH   = createBuf(s, s->C * 32 * 4, SSBO);
     s->bCoarseOut = createBuf(s, s->C * 32 * 4, SSBO);
@@ -1692,16 +1759,29 @@ static void initSolverResources(
     s->pDatOps = createComputePipe(s, dir + "/dat_ops.spv",
         {U(0, s->bDatParams), U(1, s->bCapSet), S(2, s->bPosCurr), S(3, s->bVelCurr),
          S(4, s->bCandidate), S(5, s->bUpdOut), S(6, s->bRawGrad), S(7, s->bLastGrad),
-         S(8, s->bLastUpd), S(9, s->bLogScale), S(10, s->bPredDisp), S(11, s->bFracU32)}, sizeof(uint32_t));
+         S(8, s->bLastUpd), S(9, s->bLogScale), S(10, s->bPredDisp), S(11, s->bFracU32)}, sizeof(DatPC));
     s->pFinishStep = createComputePipe(s, dir + "/finish_step.spv",
         {U(0, s->bDatParams), S(1, s->bPosCurr), S(2, s->bVelCurr), S(3, s->bCandidate)}, 0);
+    if (mesh->verts_per_body || mesh->tets_per_body) {
+        s->tetsPerBody = mesh->tets_per_body;
+        if (mesh->verts_per_body != 64 || s->N % 64 || !s->tetsPerBody ||
+            s->T != uint64_t(s->N / 64) * s->tetsPerBody) {
+            std::fprintf(stderr, "Solid integration requires contiguous 64-vertex bodies with matching tetrahedra.\n");
+            std::abort();
+        }
+        // Reuse the ballistic prediction scratch until the next prepare dispatch.
+        s->pSolidFinish = createComputePipe(s, dir + "/solid_finish.spv",
+            {U(0, s->bSimParams), S(1, s->bPosCurr), S(2, s->bVelCurr), S(3, s->bCandidate),
+             S(4, s->bTets), S(5, s->bTetDmInv), S(6, s->bTetMat), S(7, s->bPredDisp),
+             U(8, s->bVoxelParams), I(9, s->voxelView, s->voxelSampler)}, 16);
+    }
 
     s->pReduce = createComputePipe(s, dir + "/nedo_reduce.spv",
         {S(0, s->bGrad), S(1, s->bRawGrad), S(2, s->bReduceStats), S(3, s->bPoolAcc), S(4, s->bCoarseAcc)}, sizeof(NedoPC));
     s->pGlobalStats = createComputePipe(s, dir + "/nedo_global_stats.spv",
         {S(0, s->bReduceStats)}, sizeof(NedoPC));
     s->pControl = createComputePipe(s, dir + "/nedo_control.spv",
-        {S(0, s->bWeights), S(1, s->bPoolAcc), S(2, s->bLogScale)}, sizeof(NedoPC));
+        {S(0, s->bWeights), S(1, s->bPoolAcc), S(2, s->bLogScale), S(3, s->bReduceStats)}, sizeof(NedoPC));
     s->pEncode = createComputePipe(s, dir + "/nedo_encode.spv",
         {S(0, s->bWeights), S(1, s->bRawGrad), S(2, s->bLastGrad), S(3, s->bLastUpd),
          S(4, s->bLogScale), S(5, s->bReduceStats), S(6, s->bH0), S(7, s->bV)}, sizeof(NedoPC));
@@ -1850,6 +1930,7 @@ void tinynedo_vulkan_destroy(TinyNedoVulkanSolver* s) {
     destroyPipe(s->dev, s->pDatTrunc);
     destroyPipe(s->dev, s->pDatOps);
     destroyPipe(s->dev, s->pFinishStep);
+    destroyPipe(s->dev, s->pSolidFinish);
     destroyPipe(s->dev, s->pRigid);
     destroyPipe(s->dev, s->pVoxelSdf);
     destroyPipe(s->dev, s->pTear);
@@ -1932,6 +2013,7 @@ void tinynedo_vulkan_destroy(TinyNedoVulkanSolver* s) {
     destroyBuf(s->dev, s->bGrad);
     destroyBuf(s->dev, s->bRawGrad);
     destroyBuf(s->dev, s->bLastGrad);
+    destroyBuf(s->dev, s->trainingBuffer);
     destroyBuf(s->dev, s->bLastUpd);
     destroyBuf(s->dev, s->bLogScale);
     destroyBuf(s->dev, s->bUpdOut);
@@ -2020,6 +2102,35 @@ const float* tinynedo_vulkan_get_pos_ptr(const TinyNedoVulkanSolver* s) {
     return solver->positionReadback.data();
 }
 
+void tinynedo_vulkan_read_candidate(TinyNedoVulkanSolver* s, float* candidate) {
+    readBuf(s, s->bCandidate, candidate, s->N * 16);
+}
+
+void tinynedo_vulkan_training_step(TinyNedoVulkanSolver* s, const TinyNedoVulkanStepParams* p,
+                                  uint32_t iteration, float* state, uint32_t state_floats) {
+    auto pc = nedoParams(s, p->inactive_tail);
+    uint32_t scales = pc.control >= BodyScale ? pc.num_verts / 64 : 1;
+    if (iteration >= p->iterations || !state || state_floats < s->N * 16u + scales * 3u) {
+        std::fprintf(stderr, "Invalid training iteration or snapshot capacity.\n");
+        std::abort();
+    }
+    if (!s->trainingBuffer.buf)
+        s->trainingBuffer = allocateBuf(s, s->N * 16u * sizeof(float) + s->bLogScale.size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true);
+    s->captureIteration = iteration;
+    int mode = resolveMode(s, p->mode);
+    s->cachedSubsteps[mode] = 0;
+    tinynedo_vulkan_step(s, p, nullptr);
+    s->captureIteration = UINT32_MAX;
+    s->cachedSubsteps[mode] = 0;
+    const auto* captured = static_cast<const float*>(s->trainingBuffer.mapped);
+    std::memcpy(state, captured, s->N * 16u * sizeof(float));
+    // Each 3-vec4 controller record starts with the committed XYZ log scale.
+    for (uint32_t i = 0; i < scales; ++i)
+        std::memcpy(state + s->N * 16u + i * 3, captured + s->N * 16u + i * 12, 3 * sizeof(float));
+}
+
 void tinynedo_vulkan_memory_info(const TinyNedoVulkanSolver* s, TinyNedoVulkanMemoryInfo* info) {
     info->device_local_bytes = s->storageBytes;
     info->mapped_storage_bytes = s->mappedStorageBytes;
@@ -2049,6 +2160,13 @@ void tinynedo_vulkan_reset_tet_body(TinyNedoVulkanSolver* s, uint32_t first, uin
         return;
     }
     if (!count) return;
+    if (s->control >= BodyScale) {
+        if (first % 64 || count % 64) {
+            std::fprintf(stderr, "Body scale resets require whole 64-vertex solids.\n");
+            return;
+        }
+        writeScales(s, first / 64, count / 64);
+    }
     const VkDeviceSize offset = VkDeviceSize(first) * 16, bytes = VkDeviceSize(count) * 16;
     std::vector<float> zero(size_t(count) * 4, 0.0f);
     writeBuf(s, s->bPosCurr, positions, bytes, offset);
@@ -2338,7 +2456,7 @@ void tinynedo_vulkan_profile_step(TinyNedoVulkanSolver* s, const TinyNedoVulkanS
     uint32_t gRod = (std::max(s->numRodSegs, s->numRodBends) + 63u) / 64u;
     NedoPC npc = nedoParams(s, p->inactive_tail);
 
-    uint32_t opPred = 0u, opAccept = 1u;
+    DatPC opPred{0, 0}, opAccept{1, npc.control >= BodyScale ? npc.num_verts / 64 : 1};
     uint32_t dtInit = 0u, dtVtPred = 1u, dtEePred = 2u, dtVtUpd = 3u, dtEeUpd = 4u;
     uint32_t rClear[4] = {0u, 0, 0, 0}, rCouple[4] = {1u, 0, 0, 0}, rProj[4] = {2u, 0, 0, 0}, rInt[4] = {3u, 0, 0, 0};
     uint32_t vGrad[4] = {0u, 0, 0, 0}, vProj[4] = {1u, 0, 0, 0};
@@ -2461,7 +2579,7 @@ void tinynedo_vulkan_profile_step(TinyNedoVulkanSolver* s, const TinyNedoVulkanS
         }
 
         uint32_t qf0 = mark(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-        cmdDispatch(cmd, s->pFinishStep, gV); cmdBarrier(cmd);
+        recordFinishStep(s, cmd, p->inactive_tail, doVoxel); cmdBarrier(cmd);
         if (doRigid) {
             uint32_t gRInt = (s->numRigidBodies + 63u) / 64u;
             cmdDispatch(cmd, s->pRigid, gRInt, rInt, sizeof(rInt)); cmdBarrier(cmd);
@@ -2580,10 +2698,7 @@ double tinynedo_vulkan_forward_only(
     if (grad_in) writeBuf(s, s->bGrad, grad_in, s->N * 16);
     if (last_grad) writeBuf(s, s->bLastGrad, last_grad, s->N * 16);
     if (last_update) writeBuf(s, s->bLastUpd, last_update, s->N * 16);
-    if (log_scale_in) {
-        float ls[8] = {log_scale_in[0], log_scale_in[1], log_scale_in[2], 0.0f, 0, 0, 0, 0};
-        writeBuf(s, s->bLogScale, ls, sizeof(ls));
-    }
+    if (log_scale_in) writeScales(s, 0, s->scaleCount, log_scale_in);
 
     double gpuMs = submitAndTime(s, s->cmdFwd[mode], out_wall_ms);
 

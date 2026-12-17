@@ -41,7 +41,7 @@ layout(push_constant) uniform NedoPC {
     uint num_verts;
     uint num_reduce_parts;
     uint num_clusters;
-    uint _pad0;
+    uint control;
 } u;
 
 layout(set = 0, binding = 0, std430) readonly buffer WeightsBuf { float16_t weights[]; };
@@ -172,7 +172,8 @@ void main() {
         pool += v;
         s_in[sg][row * 32u + lane] = float16_t(v);
     }
-    atomicAdd(pool_acc[lane], int(round(pool * POOL_SCALE)));
+    uint pool_base = u.control >= 2u ? (base / 64u) * 32u : 0u;
+    atomicAdd(pool_acc[pool_base + lane], int(round(pool * POOL_SCALE)));
     subgroupMemoryBarrierShared();
     subgroupBarrier();
 

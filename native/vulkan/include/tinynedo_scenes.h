@@ -6,6 +6,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
@@ -323,6 +325,19 @@ struct BuiltScene {
         d.rod_bend_meta = d.num_rod_bends ? rodBendMeta.data() : nullptr;
         d.num_strands = numStrands;
         d.nodes_per_strand = nodesPerStrand;
+        if (!shots.empty()) {
+            d.verts_per_body = shots.front().count;
+            d.tets_per_body = shots.front().tetCount;
+            const char* scale = std::getenv("TINYNEDO_VK_PLAYGROUND_SCALE");
+            if (!scale || !std::strcmp(scale, "body-rms")) d.scale_mode = TINYNEDO_VK_SCALE_BODY_RMS;
+            else if (!std::strcmp(scale, "scene")) d.scale_mode = TINYNEDO_VK_SCALE_SCENE;
+            else if (!std::strcmp(scale, "body")) d.scale_mode = TINYNEDO_VK_SCALE_BODY;
+            else if (!std::strcmp(scale, "body-rms-stop")) d.scale_mode = TINYNEDO_VK_SCALE_BODY_RMS_STOP;
+            else {
+                std::fprintf(stderr, "Invalid TINYNEDO_VK_PLAYGROUND_SCALE=%s; expected scene, body, body-rms or body-rms-stop.\n", scale);
+                std::abort();
+            }
+        }
         return d;
     }
 };

@@ -21,7 +21,7 @@ layout(push_constant) uniform NedoPC {
     uint num_verts;
     uint num_reduce_parts;
     uint num_clusters;
-    uint centralized;
+    uint control;
 } u;
 
 layout(set = 0, binding = 0, std430) readonly buffer WeightsBuf  { float16_t weights[]; };
@@ -51,9 +51,10 @@ void main() {
     for (uint idx = tid; idx < 1536u; idx += WG_SIZE) {
         tg_s1[idx] = weights[idx];
     }
+    uint body = u.control >= 2u ? gl_WorkGroupID.x : 0u;
     if (tid == 0u) {
-        if (u.centralized != 0u) {
-            tg_rms = reduce_stats[u.num_reduce_parts].x;
+        if (u.control != 0u) {
+            tg_rms = reduce_stats[u.control >= 3u ? body : u.num_reduce_parts].x;
         } else {
             float g_peak = 0.0, total_free = 0.0;
             for (uint p = 0u; p < u.num_reduce_parts; ++p) {
@@ -80,7 +81,7 @@ void main() {
     bool is_free = rg.w < 0.5;
     vec3 lg = is_free ? last_grad[i].xyz : vec3(0.0);
     vec3 lu = is_free ? last_update[i].xyz : vec3(0.0);
-    vec3 inv_scale = 1.0 / max(exp(log_scale[0].xyz), vec3(TINY_F32));
+    vec3 inv_scale = 1.0 / max(exp(log_scale[3u * body].xyz), vec3(TINY_F32));
 
     float f[9];
     f[0] = soft_clip(rg.x * inv_rms); f[1] = soft_clip(rg.y * inv_rms); f[2] = soft_clip(rg.z * inv_rms);

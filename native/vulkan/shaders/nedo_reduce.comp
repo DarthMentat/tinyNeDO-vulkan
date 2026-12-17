@@ -11,7 +11,7 @@ layout(push_constant) uniform NedoPC {
     uint num_verts;
     uint num_reduce_parts;
     uint num_clusters;
-    uint _pad0;
+    uint control;
 } u;
 
 layout(set = 0, binding = 0, std430) readonly buffer GradInBuf     { vec4 grad_in[]; };
@@ -31,8 +31,8 @@ void main() {
     uint sg_id = gl_SubgroupID;
     uint sg_lane = gl_SubgroupInvocationID;
 
-    if (wid == 0u && tid < W) {
-        pool_acc[tid] = 0;
+    if ((wid == 0u || u.control >= 2u) && tid < W) {
+        pool_acc[wid * W + tid] = 0;
     }
     uint c_total = u.num_clusters * W;
     uint stride = max(u.num_reduce_parts * WG_SIZE, WG_SIZE);
@@ -77,6 +77,13 @@ void main() {
         for (uint s = 0u; s < gl_NumSubgroups; ++s) {
             block_sq += tg_sq[s];
         }
-        reduce_stats[wid] = vec4(block_peak, block_sq, block_free, 0.0);
+        // A workgroup spans exactly one playground solid. In fully local
+        // mode this is already the final reduction for that body.
+        if (u.control >= 3u) {
+            float rms = block_peak * sqrt(max(block_sq / max(3.0 * block_free, 1.0), 1.17549435e-38));
+            reduce_stats[wid] = vec4(max(rms, 1.17549435e-38));
+        } else {
+            reduce_stats[wid] = vec4(block_peak, block_sq, block_free, 0.0);
+        }
     }
 }

@@ -19,7 +19,7 @@ layout(push_constant) uniform NedoPC {
     uint num_verts;
     uint num_reduce_parts;
     uint num_clusters;
-    uint centralized;
+    uint control;
 } u;
 
 layout(set = 0, binding = 0, std430) readonly buffer WeightsBuf { float16_t weights[]; };
@@ -41,8 +41,9 @@ void main() {
     uint wid = gl_WorkGroupID.x;
 
     if (tid == 0u) {
-        if (u.centralized != 0u) {
-            tg_next_scale = log_scale[2].xyz;
+        if (u.control != 0u) {
+            uint body = u.control >= 2u ? wid : 0u;
+            tg_next_scale = log_scale[3u * body + 2u].xyz;
         } else {
             float inv_n = 1.0 / (POOL_SCALE * float(max(u.num_verts, 1u)));
             float pooled[32];

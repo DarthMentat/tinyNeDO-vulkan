@@ -26,7 +26,7 @@ layout(push_constant) uniform NedoPC {
     uint num_verts;
     uint num_reduce_parts;
     uint num_clusters;
-    uint centralized;
+    uint control;
 } u;
 
 layout(set = 0, binding = 0, std430) readonly buffer WeightsBuf  { float16_t weights[]; };
@@ -67,8 +67,9 @@ void main() {
         tg_beta[tid] = weights[1504u + tid];
     }
     if (tid == 0u) {
-        if (u.centralized != 0u) {
-            tg_rms = reduce_stats[u.num_reduce_parts].x;
+        uint body = u.control >= 2u ? gl_WorkGroupID.x / 2u : 0u;
+        if (u.control != 0u) {
+            tg_rms = reduce_stats[u.control >= 3u ? body : u.num_reduce_parts].x;
         } else {
             float peak = 0.0, total_free = 0.0;
             for (uint p = 0u; p < u.num_reduce_parts; ++p) {
@@ -84,7 +85,7 @@ void main() {
             float mean_sq = sq_sum / max(3.0 * total_free, 1.0);
             tg_rms = max(peak * sqrt(max(mean_sq, TINY_F32)), TINY_F32);
         }
-        tg_inv_scale = 1.0 / max(exp(log_scale[0].xyz), vec3(TINY_F32));
+        tg_inv_scale = 1.0 / max(exp(log_scale[3u * body].xyz), vec3(TINY_F32));
     }
     barrier();
 

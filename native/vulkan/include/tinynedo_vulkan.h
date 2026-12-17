@@ -23,6 +23,13 @@ enum TinyNedoVulkanMatrixFeatures {
     TINYNEDO_VK_MATRIX_SUBGROUP32 = 4, // Preserve the queried shader layout on shared devices
 };
 
+enum TinyNedoVulkanScaleMode {
+    TINYNEDO_VK_SCALE_SCENE = 0,
+    TINYNEDO_VK_SCALE_BODY = 1,
+    TINYNEDO_VK_SCALE_BODY_RMS = 2,
+    TINYNEDO_VK_SCALE_BODY_RMS_STOP = 3,
+};
+
 // Query supported shader configurations, not just extension names.
 int tinynedo_vulkan_matrix_features(void* vk_instance, void* vk_physical_device);
 
@@ -87,6 +94,12 @@ typedef struct TinyNedoVulkanMeshDesc {
     const float* rod_bend_meta;     // [num_rod_bends * 4]
     uint32_t num_strands;
     uint32_t nodes_per_strand;
+
+    // Optional playground integration: contiguous 64-vertex solids with equal
+    // tet counts and whole inactive bodies. Leave both zero for ordinary meshes.
+    uint32_t verts_per_body, tets_per_body;
+    // Independent of the integration guard. Body modes require 64-vertex solids.
+    TinyNedoVulkanScaleMode scale_mode;
 } TinyNedoVulkanMeshDesc;
 
 typedef struct TinyNedoVulkanCapsule {
@@ -185,6 +198,16 @@ uint64_t tinynedo_vulkan_get_ribbon_norm_buffer(const TinyNedoVulkanSolver* s);
 // Explicit synchronous readback of pos_curr [N * 4], valid until the next call or solver destruction.
 // Normal simulation and rendering do not read positions back to the CPU.
 const float* tinynedo_vulkan_get_pos_ptr(const TinyNedoVulkanSolver* s);
+
+// Diagnostic readback of the last substep's proposed positions before integration [N * 4].
+void tinynedo_vulkan_read_candidate(TinyNedoVulkanSolver* s, float* candidate);
+
+// Diagnostic step. Snapshot the inputs before one zero-based iteration of the
+// final substep: [N * 4] each for gradient/pin, last gradient, last update and
+// candidate position, then three log scales per active controller. Does not
+// reset solver history. state_floats is the capacity of state in floats.
+void tinynedo_vulkan_training_step(TinyNedoVulkanSolver* s, const TinyNedoVulkanStepParams* p,
+                                  uint32_t iteration, float* state, uint32_t state_floats);
 
 typedef struct TinyNedoVulkanMemoryInfo {
     uint64_t device_local_bytes; // Storage buffer capacities, excluding allocation padding/images/staging/uniforms.
@@ -295,10 +318,10 @@ double tinynedo_vulkan_forward_only(
     const float* grad_in,      // [N * 4]
     const float* last_grad,    // [N * 4]
     const float* last_update,  // [N * 4]
-    const float* log_scale_in, // [3]
+    const float* log_scale_in, // [3], broadcast to all bodies in body modes
     int mode,                  // TinyNedoVulkanMode
     float* update_out,         // [N * 4] optional
-    float* log_scale_out,      // [3] optional
+    float* log_scale_out,      // [3] optional, body zero in body modes
     double* out_wall_ms
 );
 

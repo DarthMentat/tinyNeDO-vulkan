@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -443,6 +445,15 @@ static bool testMatrixTileTails(const char* weights, const char* spv, bool stora
     return ok;
 }
 
+static bool trajectoryModeAvailable(TinyNedoVulkanSolver* solver, int mode) {
+    if ((mode == TINYNEDO_VK_MODE_COOPMAT && !tinynedo_vulkan_has_coopmat(solver)) ||
+        (mode == TINYNEDO_VK_MODE_COOPMAT2 && !tinynedo_vulkan_has_coopmat2(solver))) {
+        std::fprintf(stderr, "Requested trajectory backend %s unavailable.\n", tinynedo_vulkan_mode_name(mode));
+        return false;
+    }
+    return true;
+}
+
 static bool testTrajectory(const std::string& preset, const char* weights, const char* spv, int frames, int mode) {
     auto sc = tn_scene::buildPresetScene(preset);
     tn_scene::FoldPolicy fold;
@@ -450,9 +461,7 @@ static bool testTrajectory(const std::string& preset, const char* weights, const
     auto desc = sc.toMeshDesc();
     auto* solver = tinynedo_vulkan_create(&desc, weights, spv);
     if (!solver) return false;
-    if ((mode == TINYNEDO_VK_MODE_COOPMAT && !tinynedo_vulkan_has_coopmat(solver)) ||
-        (mode == TINYNEDO_VK_MODE_COOPMAT2 && !tinynedo_vulkan_has_coopmat2(solver))) {
-        std::fprintf(stderr, "Requested trajectory backend %s unavailable.\n", tinynedo_vulkan_mode_name(mode));
+    if (!trajectoryModeAvailable(solver, mode)) {
         tinynedo_vulkan_destroy(solver);
         return false;
     }
@@ -591,6 +600,446 @@ static bool testTrajectory(const std::string& preset, const char* weights, const
     return ok;
 }
 
+struct ImpactCase {
+    int grid, terrain, shape;
+    float mass, offset;
+    float speed = 4.8f;
+    int shots = 1;
+};
+
+// Export the actual settled playground at launch, not a second approximation
+// of the lattice, mass lumping and material distribution in Python.
+static bool exportNedoCase(const char* weights, const char* spv, int mode, const std::filesystem::path& path,
+                           ImpactCase c) {
+    if (c.terrain || c.shape || c.shots != 1) {
+        std::fprintf(stderr, "NeDO export requires one spherical shot on flat ground.\n");
+        return false;
+    }
+    std::ofstream out(path, std::ios::binary);
+    if (!out) {
+        std::fprintf(stderr, "Cannot open %s for writing.\n", path.string().c_str());
+        return false;
+    }
+    auto sc = tn_scene::buildPresetScene("playground", {c.grid, false, c.terrain});
+    auto desc = sc.toMeshDesc();
+    if (std::getenv("TINYNEDO_VK_PLAYGROUND_SCALE") && desc.scale_mode != TINYNEDO_VK_SCALE_SCENE) {
+        std::fprintf(stderr, "NeDO comparison requires scene-wide scale.\n");
+        return false;
+    }
+    desc.scale_mode = TINYNEDO_VK_SCALE_SCENE;
+    desc.verts_per_body = desc.tets_per_body = 0;
+    auto* solver = tinynedo_vulkan_create(&desc, weights, spv);
+    if (!solver) return false;
+    if (!trajectoryModeAvailable(solver, mode)) {
+        tinynedo_vulkan_destroy(solver);
+        return false;
+    }
+    auto p = makeStepParams(sc, mode);
+    const uint32_t settleSteps = 30 * p.substeps;
+    p.dt /= p.substeps;
+    p.substeps = 1;
+    for (uint32_t i = 1; i < settleSteps; ++i) tinynedo_vulkan_step(solver, &p, nullptr);
+    const auto& shot = sc.shots.front();
+    uint32_t n = shot.first + shot.count, t = shot.firstTet + shot.tetCount;
+    const float* before = tinynedo_vulkan_get_pos_ptr(solver);
+    std::vector<float> previous(before, before + 4 * shot.first);
+    tinynedo_vulkan_step(solver, &p, nullptr);
+    tn_scene::Vec3 velocity{0, -1.95f, -c.speed};
+    tn_scene::launchShot(solver, sc, 0, {c.offset, 1.28f, 1.61f}, velocity, c.mass);
+    p.inactive_tail = sc.inactiveTail;
+    const float* launch = tinynedo_vulkan_get_pos_ptr(solver);
+    std::vector<float> pos(launch, launch + 4*n), vel(4*n);
+    for (uint32_t i = 0; i < shot.first; ++i)
+        for (int k = 0; k < 3; ++k) vel[4*i+k] = (pos[4*i+k] - previous[4*i+k]) / p.dt;
+    for (uint32_t i = shot.first; i < n; ++i) {
+        vel[4*i+1] = velocity.y;
+        vel[4*i+2] = velocity.z;
+    }
+
+    auto write = [&](const auto* data, size_t count) {
+        out.write(reinterpret_cast<const char*>(data), count * sizeof(*data));
+    };
+    out.write("TNJELLY1", 8);
+    uint32_t dims[] = {n, t, sc.clusterId[n-1]+1};
+    float params[] = {p.gravity, p.damping, p.contact_r, p.contact_k, p.sdf_k, p.friction, p.query_radius};
+    write(dims, 3);
+    write(params, 7);
+    write(pos.data(), 4*n);
+    write(vel.data(), 4*n);
+    write(sc.restPos.data(), 4*n);
+    write(sc.tets.data(), 4*t);
+    write(sc.tetMat.data(), 4*t);
+    write(sc.tetDmInv.data(), 12*t);
+    write(sc.clusterId.data(), n);
+    write(sc.superId.data(), dims[2]);
+    auto trace = [&](uint32_t hz, uint32_t iterations) {
+        p.dt = (1.0f / 60) / (hz / 60);
+        p.iterations = iterations;
+        write(&hz, 1);
+        write(&iterations, 1);
+        for (uint32_t f = 0; f < 3*hz/2 && out; ++f) {
+            tinynedo_vulkan_step(solver, &p, nullptr);
+            write(tinynedo_vulkan_get_pos_ptr(solver), 4*n);
+        }
+    };
+    // Keep the original warm run, then restart both engines with zero
+    // optimizer history and the same physical initial state for each budget.
+    trace(180, 6);
+    for (uint32_t hz : {180u, 300u}) {
+        for (uint32_t iters : {6u, 15u}) {
+            tinynedo_vulkan_reset(solver, sc.positions.data(), sc.pinned.data());
+            tinynedo_vulkan_reset_tet_body(solver, 0, n, pos.data(), vel.data(), sc.restPos.data(),
+                                          0, t, sc.tetDmInv.data(), sc.tetMat.data());
+            trace(hz, iters);
+        }
+    }
+    tinynedo_vulkan_destroy(solver);
+    out.close();
+    if (!out) std::fprintf(stderr, "Failed writing %s\n", path.string().c_str());
+    return out.good();
+}
+
+static bool captureImpacts(const char* weights, const char* spv, int mode, const char* path, bool local) {
+    const char* scale = std::getenv("TINYNEDO_VK_PLAYGROUND_SCALE");
+    if (scale && std::strcmp(scale, local ? "body-rms" : "scene")) {
+        std::fprintf(stderr, "TINYNEDO_VK_PLAYGROUND_SCALE conflicts with requested replay format.\n");
+        return false;
+    }
+    std::ofstream out(path, std::ios::binary);
+    if (!out) {
+        std::fprintf(stderr, "Cannot create replay file %s\n", path);
+        return false;
+    }
+    out.write(local ? "TNREPL05" : "TNREPL04", 8);
+    auto write = [&](const void* data, size_t words) {
+        out.write(static_cast<const char*>(data), words * 4);
+    };
+    // Keep the case index as a reproducible reset/launch recipe. Each stage
+    // starts with one new launch, so the active graph stays fixed within it.
+    const int grids[] = {7, 3, 4, 6, 2, 0, 4, 0};
+    const float masses[] = {.25f, .38f, .8f, 1.f, 1.8f, 3.f};
+    const float stiffness[] = {1.f, .65f, 1.35f};
+    for (int index = 0; index < 48; ++index) {
+        int kind = index % 8, variant = index / 8;
+        bool mixed = kind == 7, pile = kind == 6;
+        int grid = grids[kind], terrain = pile ? 0 : (kind + variant) % 4;
+        auto sc = tn_scene::buildPresetScene(mixed ? "trampoline" : "playground", {grid, !grid, terrain});
+        for (uint32_t i = 0; i < sc.T; ++i) {
+            sc.tetMat[i*4+1] *= stiffness[variant % 3];
+            sc.tetMat[i*4+2] *= stiffness[variant % 3];
+        }
+        if (pile) {
+            // Four slightly staggered layers of 2x2 cubes.
+            for (uint32_t i = 0; i < sc.shots.front().first; ++i) {
+                int b = i / 64, layer = b / 4;
+                sc.positions[4*i] += (.5f - (b % 4) / 2) * .48f + .012f * layer;
+                sc.positions[4*i+1] += .19f * layer;
+                sc.positions[4*i+2] += (1 - layer + (b % 4) / 2) * .24f;
+            }
+        }
+        auto desc = sc.toMeshDesc();
+        // The replay format determines how many XYZ histories we serialize.
+        desc.scale_mode = local && !mixed ? TINYNEDO_VK_SCALE_BODY_RMS : TINYNEDO_VK_SCALE_SCENE;
+        bool raw = !mixed && (variant == 0 || variant == 3);
+        if (raw) desc.verts_per_body = desc.tets_per_body = 0;
+        auto* solver = tinynedo_vulkan_create(&desc, weights, spv);
+        if (!solver) return false;
+        if (!trajectoryModeAvailable(solver, mode)) {
+            tinynedo_vulkan_destroy(solver);
+            return false;
+        }
+        auto p = makeStepParams(sc, mode);
+        if (mixed) p.mu *= .75f + .1f * variant;
+        if (!mixed && grid)
+            for (int f = 0; f < 30; ++f) tinynedo_vulkan_step(solver, &p, nullptr);
+        p.dt /= p.substeps;
+        p.substeps = 1;
+        p.iterations = raw ? 6 : 10;
+        std::vector<float> state(sc.N * 16 + 3 * (local && !mixed ? sc.N / 64 : 1));
+        int stages = mixed || index == 0 ? 1 : 1 + (kind + variant) % 3;
+        for (int stage = 0; stage < stages; ++stage) {
+            if (!mixed) {
+                int k = index + stage;
+                float offset = .045f * ((k * 3 + 3) % 7 - 3);
+                float speed = 4.8f + .45f * ((k * 7 + 3) % 5 - 3);
+                tn_scene::launchShot(solver, sc, (kind + variant + stage) % 3, {offset, 1.28f, 1.61f},
+                                     {0, -1.95f, -speed}, masses[(kind + 2 * variant + 3 * stage) % 6]);
+                p.inactive_tail = sc.inactiveTail;
+            }
+            uint32_t n = sc.N - p.inactive_tail, c = sc.clusterId[n-1] + 1;
+            uint32_t steps = stage + 1 < stages ? 84 : (mixed ? 180 : 270);
+            uint32_t header[] = {uint32_t(index), uint32_t(stage), n, c, sc.csrRowPtr[n], steps, p.iterations};
+            write(header, 7);
+            uint32_t scales = local && !mixed ? n / 64 : 1;
+            if (local) write(&scales, 1);
+            write(sc.csrRowPtr.data(), n + 1);
+            write(sc.csrNeighbors.data(), sc.csrRowPtr[n]);
+            write(sc.clusterId.data(), n);
+            write(sc.superId.data(), c);
+            for (uint32_t f = 0; f < steps; ++f) {
+                uint32_t iteration = (f * 5 + index) % 6;
+                tinynedo_vulkan_training_step(solver, &p, iteration, state.data(), uint32_t(state.size()));
+                write(&iteration, 1);
+                write(state.data() + sc.N * 16, scales * 3);
+                for (int j = 0; j < 4; ++j) write(state.data() + j * sc.N * 4, n * 4);
+                write(tinynedo_vulkan_get_pos_ptr(solver), n * 4);
+            }
+        }
+        tinynedo_vulkan_destroy(solver);
+        if (!out) break;
+    }
+    out.write("DONE", 4);
+    out.close();
+    if (!out) std::fprintf(stderr, "Failed writing replay file %s\n", path);
+    return out.good();
+}
+
+static bool runImpact(const char* weights, const char* spv, int mode, ImpactCase shotCase,
+                      int iterations, bool guarded, bool report, bool settling = false) {
+    auto sc = tn_scene::buildPresetScene("playground", {shotCase.grid, false, shotCase.terrain});
+    auto desc = sc.toMeshDesc();
+    if (!guarded) desc.verts_per_body = desc.tets_per_body = 0;
+    auto* solver = tinynedo_vulkan_create(&desc, weights, spv);
+    if (!solver) return false;
+    if (!trajectoryModeAvailable(solver, mode)) {
+        tinynedo_vulkan_destroy(solver);
+        return false;
+    }
+    auto p = makeStepParams(sc, mode);
+    p.iterations = iterations;
+    for (int f = 0; f < 30; ++f) tinynedo_vulkan_step(solver, &p, nullptr);
+
+    for (int j = 1; j < shotCase.shots; ++j) {
+        tn_scene::launchShot(solver, sc, (shotCase.shape + j) % 3, {-shotCase.offset, 1.28f, 1.61f},
+                             {0, -1.95f, -4.8f}, 1.f);
+        p.inactive_tail = sc.inactiveTail;
+        for (int f = 0; f < 28; ++f) tinynedo_vulkan_step(solver, &p, nullptr);
+    }
+    tn_scene::launchShot(solver, sc, shotCase.shape, {shotCase.offset, 1.28f, 1.61f},
+                         {0, -1.95f, -shotCase.speed}, shotCase.mass);
+    p.inactive_tail = sc.inactiveTail;
+    int samples = report || !guarded ? p.substeps : 1;
+    p.substeps /= samples;
+    p.dt /= samples;
+    const auto& shot = sc.shots[shotCase.shots - 1];
+    std::vector<tn_scene::Vec3> last((sc.N - p.inactive_tail) / shot.count);
+    std::vector<float> candidate(report && guarded ? sc.N * 4 : 0);
+    bool ok = true;
+    int interventions = 0;
+    float lateSpeed = 0, gridDrift = 0, endSpeed = 0, maxAccel = 0, previousSpeed = 0;
+    float rebound = 0, anyLateSpeed = 0;
+    int earlyCorrections = 0, lateCorrections = 0, extraCorrections = 0;
+    float tailSpeed = 0, tailPeak = 0, tailDrift = 0, tailTravel = 0, tailDrop = 0;
+    bool leftTerrain = false;
+    for (int f = 1; f <= (settling ? 180 : 90) * samples; ++f) {
+        tinynedo_vulkan_step(solver, &p, nullptr);
+        const float* pos = tinynedo_vulkan_get_pos_ptr(solver);
+        if (report && guarded) {
+            tinynedo_vulkan_read_candidate(solver, candidate.data());
+            float change2 = 0;
+            for (uint32_t i = shot.first; i < shot.first + shot.count; ++i)
+                for (int k = 0; k < 3; ++k) {
+                    float d = candidate[i*4+k] - pos[i*4+k];
+                    change2 += d * d;
+                }
+            ok &= std::isfinite(change2);
+            if (change2 > shot.count * 1e-8f) { // RMS correction > 0.1 mm
+                if (f <= 90 * samples) ++interventions;
+                if (f <= 15 * samples) ++earlyCorrections;
+                else if (f > 90 * samples) ++extraCorrections;
+                else if (f > 40 * samples) ++lateCorrections;
+            }
+        }
+        for (size_t body = 0; body < last.size(); ++body) {
+            tn_scene::Vec3 center{};
+            float mass = 0;
+            for (uint32_t k = 0; k < shot.count; ++k) {
+                const float* v = pos + 4 * (body * shot.count + k);
+                center = center + tn_scene::Vec3{v[0], v[1], v[2]} * v[3];
+                mass += v[3];
+            }
+            center = center * (1.0f / mass);
+            ok &= std::isfinite(tn_scene::vlen(center));
+            if (body < sc.shots.front().first / shot.count) {
+                if (f == 1) last[body] = center;
+                float& drift = f <= 90 * samples ? gridDrift : tailDrift;
+                drift = std::max(drift, tn_scene::vlen(center - last[body]));
+            } else {
+                float speed = tn_scene::vlen(center - last[body]) / p.dt;
+                float up = (center.y - last[body].y) / p.dt;
+                last[body] = center;
+                if (settling && shotCase.terrain && std::max(std::abs(center.x), std::abs(center.z)) >= 4.9f)
+                    leftTerrain = true;
+                if (f > 90 * samples) {
+                    tailPeak = std::max(tailPeak, speed);
+                    if (body + 1 == last.size()) {
+                        tailTravel += speed * p.dt;
+                        tailDrop -= up * p.dt;
+                        if (f > 170 * samples) tailSpeed += speed / (10 * samples);
+                    }
+                    continue;
+                }
+                if (f > 40 * samples) anyLateSpeed = std::max(anyLateSpeed, speed);
+                if (body + 1 != last.size()) continue;
+                if (!report && f == 20 * samples) ok &= center.y < 0.4f && std::abs(center.z) < 0.3f;
+                if (f > 15 * samples && f <= 40 * samples) rebound = std::max(rebound, up);
+                if (f > 40 * samples) {
+                    lateSpeed = std::max(lateSpeed, speed);
+                    maxAccel = std::max(maxAccel, (speed - previousSpeed) / p.dt);
+                }
+                if (f > 80 * samples) endSpeed += speed / (10 * samples);
+                previousSpeed = speed;
+            }
+        }
+    }
+    tinynedo_vulkan_destroy(solver);
+    if (report) {
+        std::printf("impact grid=%d terrain=%d shape=%d kg=%.2f offset=%.3f speed=%.2f shots=%d iterations=%d guarded=%d "
+                    "late_mps=%.4f accel_mps2=%.3f drift_m=%.4f end_mps=%.4f rebound_mps=%.4f "
+                    "any_late_mps=%.4f corrections=%d/%d",
+                    shotCase.grid, shotCase.terrain, shotCase.shape, shotCase.mass, shotCase.offset, shotCase.speed,
+                    shotCase.shots, iterations, guarded, lateSpeed, maxAccel, gridDrift, endSpeed, rebound,
+                    anyLateSpeed, interventions, 90 * samples);
+        if (settling)
+            std::printf(" early_corr=%d late_corr=%d tail_corr=%d tail_end_mps=%.4f tail_peak_mps=%.4f "
+                        "tail_drift_m=%.4f tail_travel_m=%.4f tail_drop_m=%.4f left_terrain=%d",
+                        earlyCorrections, lateCorrections, extraCorrections, tailSpeed, tailPeak,
+                        tailDrift, tailTravel, tailDrop, leftTerrain);
+        std::putchar('\n');
+        return ok;
+    }
+    ok &= lateSpeed < 4.0f && gridDrift < 0.24f;
+    std::printf("[%s] Playground light impact (%dx%d, %s): late speed %.3f m/s, grid drift %.3f m\n",
+                ok ? "PASS" : "FAIL", shotCase.grid, shotCase.grid, guarded ? "guarded" : "unguarded",
+                lateSpeed, gridDrift);
+    return ok;
+}
+
+static bool testFreeFlightScale(TinyNedoVulkanSolver* solver, tn_scene::BuiltScene sc, int mode,
+                                TinyNedoVulkanScaleMode scale) {
+    tinynedo_vulkan_reset(solver, sc.positions.data(), sc.pinned.data());
+    tn_scene::launchShot(solver, sc, 0, {.055f, 1.28f, 1.61f}, {0, -1.95f, -5.1f}, .25f);
+    auto p = makeStepParams(sc, mode);
+    p.dt /= p.substeps;
+    p.substeps = 1;
+    for (int f = 1; f < 40; ++f) tinynedo_vulkan_step(solver, &p, nullptr);
+    const auto& shot = sc.shots.front();
+    std::vector<float> snapshot(16 * sc.N + 3 * (sc.N - sc.inactiveTail) / 64), candidate(sc.N * 4);
+    tinynedo_vulkan_training_step(solver, &p, 0, snapshot.data(), uint32_t(snapshot.size()));
+    tinynedo_vulkan_read_candidate(solver, candidate.data());
+    const float* pos = tinynedo_vulkan_get_pos_ptr(solver);
+    float g2 = 0, correction2 = 0;
+    for (uint32_t i = shot.first; i < shot.first + shot.count; ++i) {
+        for (int k = 0; k < 3; ++k) {
+            float g = snapshot[4*i+k], d = candidate[4*i+k] - pos[4*i+k];
+            g2 += g*g;
+            correction2 += d*d;
+        }
+    }
+    float stepX = std::exp(snapshot[16 * sc.N + 3 * (shot.first / 64)]);
+    float correction = std::sqrt(correction2 / shot.count);
+    std::printf("Free flight scale=%d mode=%d: RMS %.6g N, step X %.6g m, correction %.6g mm\n",
+                scale, mode, std::sqrt(g2 / (3 * shot.count)), stepX, 1000 * correction);
+    if (!std::isfinite(g2) || !std::isfinite(stepX) || !std::isfinite(correction)) return false;
+    return scale != TINYNEDO_VK_SCALE_BODY_RMS_STOP || (std::abs(stepX - 1e-4f) < 1e-8f && correction < 1e-4f);
+}
+
+static bool testScaleIsolation(const char* weights, const char* spv, int mode) {
+    auto sc = tn_scene::buildPresetScene("playground", {2, false, 0});
+    auto desc = sc.toMeshDesc();
+    bool ok = true;
+    for (auto scale : {TINYNEDO_VK_SCALE_SCENE, TINYNEDO_VK_SCALE_BODY, TINYNEDO_VK_SCALE_BODY_RMS,
+                       TINYNEDO_VK_SCALE_BODY_RMS_STOP}) {
+        desc.scale_mode = scale;
+        auto* solver = tinynedo_vulkan_create(&desc, weights, spv);
+        if (!solver) return false;
+        std::vector<float> grad(sc.N * 4), baseline(sc.N * 4), out(sc.N * 4);
+        for (int mode = 0; mode < TINYNEDO_VK_MODE_COUNT; ++mode) {
+            if (mode == TINYNEDO_VK_MODE_COOPMAT && !tinynedo_vulkan_has_coopmat(solver)) continue;
+            if (mode == TINYNEDO_VK_MODE_COOPMAT2 && !tinynedo_vulkan_has_coopmat2(solver)) continue;
+            // Hold the second solid fixed. Reversing all other gradients
+            // preserves the scene RMS; amplifying them also changes the RMS.
+            auto probe = [&](float other, std::vector<float>& result, float* scaleOut = nullptr) {
+                for (uint32_t i = 0; i < sc.N; ++i)
+                    for (uint32_t k = 0; k < 3; ++k)
+                        grad[i*4+k] = (i / 64 == 1 ? 1.f : other) * std::sin(.17f * (i % 64) + k);
+                tinynedo_vulkan_forward_only(solver, grad.data(), nullptr, nullptr, nullptr, mode,
+                                             result.data(), scaleOut, nullptr);
+            };
+            probe(1, baseline);
+            auto relativeChange = [&](float other) {
+                probe(other, out);
+                float diff = 0, norm = 0;
+                for (uint32_t i = 64; i < 128; ++i)
+                    for (uint32_t k = 0; k < 3; ++k) {
+                        float x = baseline[i*4+k], d = out[i*4+k] - x;
+                        diff += d*d;
+                        norm += x*x;
+                    }
+                return std::sqrt(diff / norm);
+            };
+            float reversed = relativeChange(-1), amplified = relativeChange(32);
+            ok &= std::isfinite(reversed) && std::isfinite(amplified);
+            if (scale != TINYNEDO_VK_SCALE_SCENE) ok &= reversed < 1e-6f;
+            if (scale >= TINYNEDO_VK_SCALE_BODY_RMS) ok &= amplified < 1e-6f;
+            if (scale == TINYNEDO_VK_SCALE_BODY_RMS_STOP) {
+                float held[3];
+                probe(0.0001f, out, held);
+                for (float ls : held) ok &= std::abs(ls - std::log(1e-4f)) < 1e-5f;
+                for (uint32_t i = 0; i < 64; ++i) {
+                    for (int k = 0; k < 3; ++k) {
+                        ok &= out[4*i+k] == 0;
+                        ok &= out[256+4*i+k] == baseline[256+4*i+k];
+                    }
+                }
+                probe(1, out);
+                ok &= out == baseline;
+            }
+            std::printf("Isolation scale=%d mode=%d reversed=%.6g amplified=%.6g\n", scale, mode, reversed, amplified);
+        }
+        if (scale != TINYNEDO_VK_SCALE_SCENE) {
+            // Probe the committed scales with identical inputs before/after
+            // replacing one solid. The forward-only call does not commit.
+            std::vector<float> zero(sc.N * 4), stepped(sc.N * 4);
+            auto probeHistory = [&](std::vector<float>& result) {
+                tinynedo_vulkan_forward_only(solver, grad.data(), zero.data(), zero.data(), nullptr,
+                                             TINYNEDO_VK_MODE_REPO_GLSL450, result.data(), nullptr, nullptr);
+            };
+            tinynedo_vulkan_reset(solver, sc.positions.data(), sc.pinned.data());
+            probeHistory(baseline);
+            auto p = makeStepParams(sc, TINYNEDO_VK_MODE_REPO_GLSL450);
+            tinynedo_vulkan_step(solver, &p, nullptr);
+            probeHistory(stepped);
+            uint32_t t = sc.shots.front().tetCount;
+            tinynedo_vulkan_reset_tet_body(solver, 64, 64, sc.positions.data() + 256, zero.data(),
+                                          sc.restPos.data() + 256, t, t, sc.tetDmInv.data() + t*12, sc.tetMat.data() + t*4);
+            probeHistory(out);
+            bool advanced = false;
+            for (uint32_t i = 0; i < 256; ++i) {
+                advanced |= stepped[256+i] != baseline[256+i];
+                ok &= out[i] == stepped[i] && out[256+i] == baseline[256+i];
+            }
+            ok &= advanced;
+            p.dt /= p.substeps;
+            p.substeps = 1;
+            uint32_t capacity = 16 * sc.N + 3 * (sc.N - p.inactive_tail) / 64;
+            std::vector<float> snapshot(capacity + 1, 123.f);
+            tinynedo_vulkan_training_step(solver, &p, 0, snapshot.data(), capacity);
+            const float* scales = snapshot.data() + 16 * sc.N;
+            bool distinct = false;
+            for (int k = 0; k < 3; ++k) {
+                ok &= std::abs(scales[3+k] - std::log(1e-4f)) < 1e-5f;
+                distinct |= scales[k] != scales[3+k];
+            }
+            ok &= distinct && snapshot.back() == 123.f;
+        }
+        if (scale >= TINYNEDO_VK_SCALE_BODY_RMS) ok &= testFreeFlightScale(solver, sc, mode, scale);
+        tinynedo_vulkan_destroy(solver);
+    }
+    std::printf("[%s] Independent body controllers\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool testPlayground(const char* weights, const char* spv, int mode, bool storageOnly) {
     bool ok = true;
     for (int terrain = 0; terrain < (storageOnly ? 1 : 4); ++terrain) {
@@ -613,8 +1062,29 @@ static bool testPlayground(const char* weights, const char* spv, int mode, bool 
             tn_scene::launchShot(solver, sc, 1, { 0.25f, 0.42f, -0.4f}, {0, -2, 0}, 1.5f);
         } else {
             ok &= sc.restPos[(ball.first - 1) * 4 + 3] == 8;
-            tn_scene::launchShot(solver, sc, 0, {0, 0.16f, 0.78f}, {0, 0, -5}, 2);
+            auto step = makeStepParams(sc, mode);
+            step.dt /= step.substeps;
+            step.substeps = 1;
+            uint32_t scales = desc.scale_mode == TINYNEDO_VK_SCALE_SCENE ? 1 : ball.first / ball.count;
+            std::vector<float> state(sc.N * 16 + 3 * scales);
+            tinynedo_vulkan_training_step(solver, &step, 0, state.data(), uint32_t(state.size()));
+            for (uint32_t i = 4 * sc.N; i < 12 * sc.N; ++i) ok &= state[i] == 0;
+            for (uint32_t k = 0; k < 3 * scales; ++k)
+                ok &= std::abs(state[16 * sc.N + k] - std::log(1e-4f)) < 1e-5f;
+            tinynedo_vulkan_training_step(solver, &step, 3, state.data(), uint32_t(state.size()));
+            bool hasHistory = false;
+            for (uint32_t i = 0; i < ball.first; ++i)
+                hasHistory |= state[8 * sc.N + 4*i + 1] != 0;
+            ok &= hasHistory;
+            const float* captured = tinynedo_vulkan_get_pos_ptr(solver);
+            std::vector<float> expected(captured, captured + ball.first * 4);
+            tinynedo_vulkan_reset(solver, sc.positions.data(), sc.pinned.data());
+            for (int i = 0; i < 2; ++i) tinynedo_vulkan_step(solver, &step, nullptr);
+            const float* normal = tinynedo_vulkan_get_pos_ptr(solver);
+            for (size_t i = 0; i < expected.size(); ++i) ok &= std::abs(normal[i] - expected[i]) < 1e-6f;
+            tinynedo_vulkan_reset(solver, sc.positions.data(), sc.pinned.data());
         }
+        if (!play.groundOnly) tn_scene::launchShot(solver, sc, 0, {0, 0.16f, 0.78f}, {0, 0, -5}, 2);
         auto p = makeStepParams(sc, mode);
         std::array<float, 2> gap{100, 100};
         for (int f = 0; f < 18; ++f) {
@@ -715,13 +1185,67 @@ int main(int argc, char** argv) {
     }
     int mode = int(requestedMode);
     bool storageOnly = argc > 4 && std::strcmp(argv[4], "--storage-only") == 0;
-    if (argc > 5 || (argc > 4 && !storageOnly)) {
-        std::fprintf(stderr, "Usage: test_parity_vulkan [weights [shaders [mode [--storage-only]]]]\n");
+    bool impactReport = argc > 4 && std::strcmp(argv[4], "--impact-report") == 0;
+    bool holdout = argc > 4 && std::strcmp(argv[4], "--impact-holdout") == 0;
+    bool localHoldout = argc > 4 && std::strcmp(argv[4], "--local-holdout") == 0;
+    bool unguarded = argc > 4 && std::strcmp(argv[4], "--settling-unguarded") == 0;
+    bool settling = unguarded || (argc > 4 && std::strcmp(argv[4], "--settling-report") == 0);
+    bool localCapture = argc > 4 && std::strcmp(argv[4], "--capture-local") == 0;
+    bool nedo = argc == 6 && std::strcmp(argv[4], "--nedo-scenes") == 0;
+    if (argc == 6 && (localCapture || std::strcmp(argv[4], "--capture-impacts") == 0))
+        return captureImpacts(weights, spv, mode, argv[5], localCapture) ? 0 : 1;
+    if (!nedo && (argc > 5 || (argc > 4 && !storageOnly && !impactReport && !holdout && !localHoldout && !settling))) {
+        std::fprintf(stderr, "Usage: test_parity_vulkan [weights [shaders [mode [--storage-only|--impact-report|--impact-holdout|--local-holdout|--settling-report|--settling-unguarded|--capture-impacts file|--capture-local file|--nedo-scenes directory]]]]\n");
         return 1;
     }
 
     bool allOk = true;
+    const ImpactCase light{7, 0, 0, 0.25f, 0};
+    const ImpactCase grid9{9, 0, 0, .25f, -.035f, 4.9f};
+    if (impactReport || holdout || localHoldout || settling || nedo) {
+        const std::vector<ImpactCase> cases = {light, {7, 0, 0, 1, 0}, {5, 1, 1, 3, -0.08f},
+                                    {5, 2, 2, 0.5f, 0.07f}, {9, 3, 0, 0.75f, 0.13f},
+                                    {8, 0, 1, 0.35f, -0.11f}, {3, 3, 2, 2.25f, 0.04f}};
+        const std::vector<ImpactCase> unseen = {
+            {10, 0, 0, .25f, .055f, 5.1f}, {5, 0, 1, .45f, -.12f, 4.4f, 3},
+            {8, 1, 2, .65f, .02f, 5.2f}, {9, 2, 0, 1.25f, -.19f, 4.65f, 2},
+            {6, 3, 1, 2.7f, .06f, 5.f}, {11, 3, 0, .3f, -.09f, 4.4f},
+            {4, 0, 2, 2.1f, .11f, 5.3f, 3}, {8, 3, 0, .55f, .18f, 4.85f, 2}
+        };
+        const std::vector<ImpactCase> localCases = {
+            grid9, {5, 0, 2, .42f, .09f, 5.25f, 2},
+            {8, 1, 0, .32f, .13f, 4.25f, 3}, {5, 1, 1, 1.6f, -.1f, 5.35f},
+            {10, 2, 0, 1.15f, -.16f, 4.75f, 2}, {8, 2, 2, .58f, .05f, 4.55f},
+            {9, 3, 1, 2.4f, -.07f, 5.15f, 3}, {11, 3, 0, .28f, .115f, 4.7f}
+        };
+        if (nedo) {
+            std::filesystem::path dir(argv[5]);
+            return exportNedoCase(weights, spv, mode, dir / "light.bin", light) &&
+                   exportNedoCase(weights, spv, mode, dir / "heavy.bin", cases[1]) &&
+                   exportNedoCase(weights, spv, mode, dir / "grid9.bin", grid9) &&
+                   exportNedoCase(weights, spv, mode, dir / "grid10.bin", unseen.front()) ? 0 : 1;
+        }
+        if (settling) {
+            for (const auto* suite : {&unseen, &localCases})
+                for (auto c : *suite)
+                    allOk &= runImpact(weights, spv, mode, c, 6, !unguarded, true, true);
+            return allOk ? 0 : 1;
+        }
+        for (auto c : localHoldout ? localCases : holdout ? unseen : cases)
+            for (int iters : {6, 4})
+                for (bool guarded : {false, true})
+                    allOk &= runImpact(weights, spv, mode, c, iters, guarded, true);
+        return allOk ? 0 : 1;
+    }
+    allOk &= testScaleIsolation(weights, spv, mode);
     allOk &= testPlayground(weights, spv, mode, storageOnly);
+    if (!storageOnly) {
+        allOk &= runImpact(weights, spv, mode, light, 6, true, false);
+        // The integration guard can hide scene-wide runaway after separation.
+        const char* scale = std::getenv("TINYNEDO_VK_PLAYGROUND_SCALE");
+        if (!scale || !std::strcmp(scale, "body-rms"))
+            allOk &= runImpact(weights, spv, mode, grid9, 6, false, false);
+    }
     allOk &= testStretchedBroadphase(weights, spv);
     allOk &= testBroadphaseStorage(weights, spv);
     if (storageOnly) {
