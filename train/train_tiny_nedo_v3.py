@@ -249,15 +249,22 @@ class TinyNeDOv3(nn.Module):
         use_level2: bool = True,
     ):
         raw_grad = gradient.detach() * free_f
-        g_rms = v2.batched_free_rms(raw_grad, free_f)
+        # A single XYZ history is the original scene-wide controller. Multiple
+        # histories correspond to contiguous 64-vertex playground solids.
+        batch, groups, _ = log_scale.shape
+        if groups > 1 and groups * 64 != gradient.size(1):
+            raise ValueError("Expected one XYZ scale per 64-vertex solid")
+        g_rms = v2.batched_free_rms(raw_grad.reshape(batch * groups, -1, 3),
+                                     free_f.reshape(batch * groups, -1, 1)).view(batch, groups, 1)
         tiny = torch.finfo(last_update.dtype).tiny
-        prev_scale = torch.exp(log_scale).clamp_min(tiny)
+        prev_scale = torch.exp(log_scale).clamp_min(tiny).unsqueeze(2)
+        rms = g_rms.unsqueeze(2)
 
         features = torch.cat([
-            v2.soft_clip(raw_grad / g_rms),
-            v2.soft_clip((last_grad * free_f) / g_rms),
-            v2.soft_clip((last_update * free_f) / prev_scale),
-        ], dim=-1)
+            v2.soft_clip(raw_grad.reshape(batch, groups, -1, 3) / rms),
+            v2.soft_clip((last_grad * free_f).reshape(batch, groups, -1, 3) / rms),
+            v2.soft_clip((last_update * free_f).reshape(batch, groups, -1, 3) / prev_scale),
+        ], dim=-1).flatten(1, 2)
 
         hidden = self.input_encoder(features)
         for blk in self.blocks:
@@ -265,10 +272,11 @@ class TinyNeDOv3(nn.Module):
         hidden = self.output_norm(hidden)
 
         direction = torch.tanh(self.direction_head(hidden).clamp(-15.0, 15.0))
-        pooled = hidden.mean(dim=1, keepdim=True)
+        pooled = hidden.reshape(batch, groups, -1, self.width).mean(dim=2)
         scale_ctrl = 2.0 * torch.tanh((self.scale_head(pooled) * 0.5).clamp(-15.0, 15.0)) - 1.0
         next_log_scale = (log_scale + scale_ctrl).clamp(-11.5, 0.5)
-        update = direction * torch.exp(next_log_scale) * free_f
+        scaled = direction.reshape(batch, groups, -1, 3) * torch.exp(next_log_scale).unsqueeze(2)
+        update = scaled.flatten(1, 2) * free_f
         return update, raw_grad, next_log_scale, g_rms
 
 

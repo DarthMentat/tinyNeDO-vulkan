@@ -1,0 +1,172 @@
+{
+  "training": {
+    "base": "tiny_nedo_v3_w32.f32.bin",
+    "steps": 4800,
+    "seed": 1337,
+    "scale_lr": 0.0001,
+    "direction_lr": 2.5e-05,
+    "pytorch": "2.9.1+cu128"
+  },
+  "residuals_fp32": {
+    "cloth_40x40x1": {
+      "v3_it4": 0.090114,
+      "v3_it6": 0.037459,
+      "impact_it4": 0.093597,
+      "impact_it6": 0.038053
+    },
+    "cloth_64x64x1": {
+      "v3_it4": 0.081051,
+      "v3_it6": 0.042868,
+      "impact_it4": 0.084558,
+      "impact_it6": 0.043661
+    },
+    "cloth_20x20x2": {
+      "v3_it4": 0.069193,
+      "v3_it6": 0.024175,
+      "impact_it4": 0.074045,
+      "impact_it6": 0.024782
+    },
+    "cloth_32x32x1_box": {
+      "v3_it4": 0.080784,
+      "v3_it6": 0.034811,
+      "impact_it4": 0.084002,
+      "impact_it6": 0.035119
+    },
+    "tet_7x7x7": {
+      "v3_it4": 0.186227,
+      "v3_it6": 0.106976,
+      "impact_it4": 0.196469,
+      "impact_it6": 0.072138
+    }
+  },
+  "vulkan_fp16": {
+    "device": "NVIDIA GeForce RTX 4090",
+    "cases": 7,
+    "substeps_per_case": 270,
+    "correction_threshold_m": 0.0001,
+    "Repo GLSL": {
+      "v3_it6": {
+        "unguarded": {
+          "max_late_mps": 8.3829,
+          "max_accel_mps2": 121.995,
+          "max_drift_m": 0.1967,
+          "mean_end_mps": 4.12253
+        },
+        "guarded": {
+          "max_late_mps": 0.6403,
+          "max_accel_mps2": 4.975,
+          "max_drift_m": 0.216,
+          "mean_end_mps": 0.04963,
+          "corrected_substeps": 205
+        }
+      },
+      "v3_it4": {
+        "unguarded": {
+          "max_late_mps": 8.3856,
+          "max_accel_mps2": 125.296,
+          "max_drift_m": 2.5037,
+          "mean_end_mps": 4.90809
+        },
+        "guarded": {
+          "max_late_mps": 1.8196,
+          "max_accel_mps2": 27.85,
+          "max_drift_m": 0.139,
+          "mean_end_mps": 0.05554,
+          "corrected_substeps": 204
+        }
+      },
+      "v3_impact_it6": {
+        "unguarded": {
+          "max_late_mps": 3.5019,
+          "max_accel_mps2": 19.346,
+          "max_drift_m": 0.1901,
+          "mean_end_mps": 1.12669
+        },
+        "guarded": {
+          "max_late_mps": 2.6543,
+          "max_accel_mps2": 14.275,
+          "max_drift_m": 0.148,
+          "mean_end_mps": 0.168,
+          "corrected_substeps": 57
+        }
+      },
+      "v3_impact_it4": {
+        "unguarded": {
+          "max_late_mps": 8.2696,
+          "max_accel_mps2": 44.204,
+          "max_drift_m": 0.4153,
+          "mean_end_mps": 2.18861
+        },
+        "guarded": {
+          "max_late_mps": 1.5134,
+          "max_accel_mps2": 16.904,
+          "max_drift_m": 0.25,
+          "mean_end_mps": 0.19463,
+          "corrected_substeps": 155
+        }
+      }
+    },
+    "CoopMat2": {
+      "v3_it6": {
+        "unguarded": {
+          "max_late_mps": 8.3668,
+          "max_accel_mps2": 103.877,
+          "max_drift_m": 0.2627,
+          "mean_end_mps": 4.20054
+        },
+        "guarded": {
+          "max_late_mps": 2.9237,
+          "max_accel_mps2": 8.385,
+          "max_drift_m": 0.1785,
+          "mean_end_mps": 0.14239,
+          "corrected_substeps": 291
+        }
+      },
+      "v3_it4": {
+        "unguarded": {
+          "max_late_mps": 8.2853,
+          "max_accel_mps2": 160.32,
+          "max_drift_m": 2.0782,
+          "mean_end_mps": 4.9552
+        },
+        "guarded": {
+          "max_late_mps": 1.771,
+          "max_accel_mps2": 26.892,
+          "max_drift_m": 0.1672,
+          "mean_end_mps": 0.10037,
+          "corrected_substeps": 195
+        }
+      },
+      "v3_impact_it6": {
+        "unguarded": {
+          "max_late_mps": 6.9658,
+          "max_accel_mps2": 27.924,
+          "max_drift_m": 0.2595,
+          "mean_end_mps": 1.43933
+        },
+        "guarded": {
+          "max_late_mps": 2.5687,
+          "max_accel_mps2": 10.215,
+          "max_drift_m": 0.2208,
+          "mean_end_mps": 0.19403,
+          "corrected_substeps": 76
+        }
+      },
+      "v3_impact_it4": {
+        "unguarded": {
+          "max_late_mps": 8.2587,
+          "max_accel_mps2": 38.615,
+          "max_drift_m": 0.464,
+          "mean_end_mps": 2.47214
+        },
+        "guarded": {
+          "max_late_mps": 1.6459,
+          "max_accel_mps2": 17.322,
+          "max_drift_m": 0.3485,
+          "mean_end_mps": 0.19811,
+          "corrected_substeps": 117
+        }
+      }
+    }
+  }
+}

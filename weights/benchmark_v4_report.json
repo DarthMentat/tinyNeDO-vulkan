@@ -1,0 +1,213 @@
+{
+  "residuals_fp32": {
+    "cloth_40x40x1": {
+      "v3_it4": 0.090114,
+      "v3_it6": 0.037459,
+      "v4_it4": 0.091376,
+      "v4_it6": 0.037682
+    },
+    "cloth_64x64x1": {
+      "v3_it4": 0.081051,
+      "v3_it6": 0.042868,
+      "v4_it4": 0.081909,
+      "v4_it6": 0.043646
+    },
+    "cloth_20x20x2": {
+      "v3_it4": 0.069193,
+      "v3_it6": 0.024175,
+      "v4_it4": 0.069864,
+      "v4_it6": 0.024034
+    },
+    "cloth_32x32x1_box": {
+      "v3_it4": 0.080784,
+      "v3_it6": 0.034811,
+      "v4_it4": 0.081487,
+      "v4_it6": 0.035049
+    },
+    "tet_7x7x7": {
+      "v3_it4": 0.186227,
+      "v3_it6": 0.087867,
+      "v4_it4": 0.153539,
+      "v4_it6": 0.098306
+    }
+  },
+  "weights_sha256": {
+    "v3": "d700d18e84e3bcfa5d6d875dee2042414ba02f8734d7bcb8e3e0b428b81731a6",
+    "v4": "3b7f33c0b4e7fbdeda52de0dc6f324109f53a1aae1171162d76be88b84adc50f"
+  },
+  "vulkan_fp16": {
+    "0": {
+      "v3": {
+        "it6_unguarded": {
+          "max_late_mps": 8.3475,
+          "max_any_late_mps": 8.3475,
+          "max_accel_mps2": 305.918,
+          "max_drift_m": 1.6066,
+          "mean_end_mps": 2.791062,
+          "mean_rebound_mps": 1.55375,
+          "cases_any_late_over_4_mps": 4
+        },
+        "it6_guarded": {
+          "max_late_mps": 0.5656,
+          "max_any_late_mps": 1.5788,
+          "max_accel_mps2": 4.487,
+          "max_drift_m": 0.1469,
+          "mean_end_mps": 0.0226,
+          "mean_rebound_mps": 0.723525,
+          "cases_any_late_over_4_mps": 0,
+          "corrected_substeps": 129,
+          "total_substeps": 2160
+        },
+        "it4_unguarded": {
+          "max_late_mps": 8.3419,
+          "max_any_late_mps": 8.3419,
+          "max_accel_mps2": 91.491,
+          "max_drift_m": 3.5551,
+          "mean_end_mps": 4.88895,
+          "mean_rebound_mps": 4.19285,
+          "cases_any_late_over_4_mps": 7
+        },
+        "it4_guarded": {
+          "max_late_mps": 3.3207,
+          "max_any_late_mps": 3.3207,
+          "max_accel_mps2": 18.898,
+          "max_drift_m": 0.0811,
+          "mean_end_mps": 0.327863,
+          "mean_rebound_mps": 0.770962,
+          "cases_any_late_over_4_mps": 0,
+          "corrected_substeps": 251,
+          "total_substeps": 2160
+        }
+      },
+      "v4": {
+        "it6_unguarded": {
+          "max_late_mps": 8.2493,
+          "max_any_late_mps": 8.2493,
+          "max_accel_mps2": 94.208,
+          "max_drift_m": 0.3349,
+          "mean_end_mps": 1.311725,
+          "mean_rebound_mps": 0.739513,
+          "cases_any_late_over_4_mps": 1
+        },
+        "it6_guarded": {
+          "max_late_mps": 1.0921,
+          "max_any_late_mps": 1.0921,
+          "max_accel_mps2": 7.454,
+          "max_drift_m": 0.1772,
+          "mean_end_mps": 0.110887,
+          "mean_rebound_mps": 0.702925,
+          "cases_any_late_over_4_mps": 0,
+          "corrected_substeps": 107,
+          "total_substeps": 2160
+        },
+        "it4_unguarded": {
+          "max_late_mps": 8.2138,
+          "max_any_late_mps": 8.2138,
+          "max_accel_mps2": 99.074,
+          "max_drift_m": 1.61,
+          "mean_end_mps": 1.8973,
+          "mean_rebound_mps": 1.316675,
+          "cases_any_late_over_4_mps": 3
+        },
+        "it4_guarded": {
+          "max_late_mps": 0.4336,
+          "max_any_late_mps": 0.5016,
+          "max_accel_mps2": 7.573,
+          "max_drift_m": 0.1007,
+          "mean_end_mps": 0.04935,
+          "mean_rebound_mps": 0.75805,
+          "cases_any_late_over_4_mps": 0,
+          "corrected_substeps": 98,
+          "total_substeps": 2160
+        }
+      }
+    },
+    "3": {
+      "v3": {
+        "it6_unguarded": {
+          "max_late_mps": 8.4,
+          "max_any_late_mps": 8.4,
+          "max_accel_mps2": 75.57,
+          "max_drift_m": 0.3666,
+          "mean_end_mps": 3.083625,
+          "mean_rebound_mps": 1.48475,
+          "cases_any_late_over_4_mps": 3
+        },
+        "it6_guarded": {
+          "max_late_mps": 1.3405,
+          "max_any_late_mps": 1.3405,
+          "max_accel_mps2": 11.851,
+          "max_drift_m": 0.1598,
+          "mean_end_mps": 0.06705,
+          "mean_rebound_mps": 0.766663,
+          "cases_any_late_over_4_mps": 0,
+          "corrected_substeps": 177,
+          "total_substeps": 2160
+        },
+        "it4_unguarded": {
+          "max_late_mps": 8.3899,
+          "max_any_late_mps": 8.3899,
+          "max_accel_mps2": 532.361,
+          "max_drift_m": 4.0264,
+          "mean_end_mps": 4.681563,
+          "mean_rebound_mps": 4.8888,
+          "cases_any_late_over_4_mps": 6
+        },
+        "it4_guarded": {
+          "max_late_mps": 3.1991,
+          "max_any_late_mps": 3.1991,
+          "max_accel_mps2": 9.539,
+          "max_drift_m": 0.0698,
+          "mean_end_mps": 0.308125,
+          "mean_rebound_mps": 0.74075,
+          "cases_any_late_over_4_mps": 0,
+          "corrected_substeps": 241,
+          "total_substeps": 2160
+        }
+      },
+      "v4": {
+        "it6_unguarded": {
+          "max_late_mps": 8.1109,
+          "max_any_late_mps": 8.1109,
+          "max_accel_mps2": 43.873,
+          "max_drift_m": 0.2172,
+          "mean_end_mps": 1.896663,
+          "mean_rebound_mps": 0.800575,
+          "cases_any_late_over_4_mps": 2
+        },
+        "it6_guarded": {
+          "max_late_mps": 1.6316,
+          "max_any_late_mps": 1.6316,
+          "max_accel_mps2": 6.383,
+          "max_drift_m": 0.1559,
+          "mean_end_mps": 0.026725,
+          "mean_rebound_mps": 0.606337,
+          "cases_any_late_over_4_mps": 0,
+          "corrected_substeps": 106,
+          "total_substeps": 2160
+        },
+        "it4_unguarded": {
+          "max_late_mps": 8.2884,
+          "max_any_late_mps": 8.2884,
+          "max_accel_mps2": 89.417,
+          "max_drift_m": 0.6417,
+          "mean_end_mps": 1.355925,
+          "mean_rebound_mps": 0.92545,
+          "cases_any_late_over_4_mps": 1
+        },
+        "it4_guarded": {
+          "max_late_mps": 1.7795,
+          "max_any_late_mps": 1.7795,
+          "max_accel_mps2": 22.103,
+          "max_drift_m": 0.1047,
+          "mean_end_mps": 0.070538,
+          "mean_rebound_mps": 0.664888,
+          "cases_any_late_over_4_mps": 0,
+          "corrected_substeps": 126,
+          "total_substeps": 2160
+        }
+      }
+    }
+  },
+  "device": "NVIDIA GeForce RTX 4090"
+}
