@@ -167,6 +167,178 @@ Keep `tiny_nedo_v3_smoke_joint_w32.f16.bin` and `ppo_fold_policy.json` beside th
 
 The default 7×7 grid holds independent jelly cubes. Set **Grid N x N** from 1 to 12, or select **Ground only** to remove the grid and launch softer jelly shapes instead of the firmer projectiles. Both modes have flat, uphill, downhill and sinusoidal rolling terrain. Changing the grid, mode or terrain resets the scene. **Space** pauses, **R** resets and **H** hides the HUD.
 
+Each solid now normalizes its own gradients and learns its own XYZ step sizes (`body-rms`). An impact on one cube no longer sets the optimizer scale for a projectile in free flight. Contacts still transfer forces between bodies. The playground keeps the stock v3 weights, six iterations and full integration guard. Other scenes are unchanged.
+
+To compare with the previous scene-wide controller:
+
+```bash
+env TINYNEDO_VK_PLAYGROUND_SCALE=scene ./build/demo_vulkan --scene playground --max-fps 60
+```
+
+##### Experimental impact weights
+
+The playground uses an energy limiter and a ballistic center-of-mass correction with either checkpoint. The optional impact fine-tune uses the same v3 layout; the original weights and six-iteration default are unchanged.
+
+```bash
+./build/demo_vulkan --scene playground --max-fps 60 --weights ../../weights/tiny_nedo_v3_impact_w32.f16.bin
+env TINYNEDO_VK_PLAYGROUND_SCALE=scene ./build/test_parity_vulkan ../../weights/tiny_nedo_v3_w32.f16.bin build 0 --impact-report
+env TINYNEDO_VK_PLAYGROUND_SCALE=scene ./build/test_parity_vulkan ../../weights/tiny_nedo_v3_impact_w32.f16.bin build 0 --impact-report
+```
+
+These examples use Repo GLSL (`0`) and the original `scene` controller to reproduce the historical report. Omit the environment override to measure the current default. The diagnostic runs four and six iterations with the guard on and off. Each case settles for 30 frames and then samples 270 substeps at 180 Hz. `late_mps` and `accel_mps2` are peak shot speed and peak increase in speed per second after frame 40 (including collisions); `end_mps` averages the last ten frames. `drift_m` is the largest grid center displacement. `corrections` counts guarded substeps where the shot's RMS vertex correction exceeded 0.1 mm. These are stability diagnostics, not performance measurements.
+
+In the [RTX 4090 comparison](../../weights/benchmark_impact_report.json), seven cases on each of Repo GLSL and CoopMat2 (`3`) needed 133 such corrections in 3,780 substeps with the fine-tune versus 496 with stock v3 at six iterations. However, mean guarded end speed increased from 0.096 to 0.181 m/s. Four iterations did not match six on the separate cloth and solid residual checks. **Keep the guard and six iterations**; the fine-tune is not a general replacement for stock v3.
+
+To train a separate candidate from the repository's FP32 v3 checkpoint, run from `native/vulkan` with PyTorch and NumPy:
+
+```bash
+python3 ../../train/finetune_impact.py --out build/impact
+python3 -m unittest discover -s ../../train -p test_finetune_impact.py
+```
+
+The [trainer](../../train/finetune_impact.py) updates only the scale and direction heads for 4,800 steps. It uses flat 2×2, 4×4 and 6×6 grids with spheres, cubes and bricks (0.25–3 kg). It approximates contact with vertex–triangle pairs frozen for one substep, not Vulkan's full edge–edge handling. It penalizes free-flight center drift and replays cloth and single-solid scenes every third update. The export includes FP32 and FP16 weights, a manifest and `benchmark_impact_residuals.json` (mean remaining gradient norm divided by initial norm across eight seeded problems per scene; lower is better). Use `--evaluate-only` to rerun this comparison on an existing export. GPU reductions can vary between runs.
+
+##### v4 training experiment
+
+This is a data and training change, not a new inference format. The [v4 trainer](../../train/train_tiny_nedo_v4.py) starts from stock v3 FP32 and adapts the two heads. The width, graph network, scene-wide scale controller and 26,768-byte FP16 layout are unchanged. No INT8 or quantization-aware training is involved.
+
+**Experimental only.** In the [RTX 4090 holdout](../../weights/benchmark_v4_report.json) at six iterations, unguarded shots exceeded 4 m/s late in 3 of 16 case/backend runs with v4 versus 7 with v3. The worst v4 case still reached 8.25 m/s. With the guard on, corrections dropped from 306 to 213 of 4,320 substeps, but mean end speed increased from 0.045 to 0.069 m/s. The six-iteration FP32 solid residual also rose from 0.088 to 0.098. Both NVIDIA and RADV passed the native scene suite, but these tradeoffs rule out replacing stock v3. Keep the guard and six iterations. To try the candidate:
+
+```bash
+./build/demo_vulkan --scene playground --max-fps 60 --weights ../../weights/tiny_nedo_v4_w32.f16.bin
+```
+
+Run from `native/vulkan` after `make all`. The intermediate replay takes about 1.6 GiB and stays under `build/`. Use a machine with enough GPU memory for PyTorch, the replay and the live simulation batches.
+
+```bash
+./build/test_parity_vulkan ../../weights/tiny_nedo_v3_w32.f16.bin build 0 --capture-impacts build/v4-replay.bin
+python3 ../../train/train_tiny_nedo_v4.py --replay build/v4-replay.bin --out build/v4
+cp ../../weights/ppo_fold_policy.json ../../weights/tiny_nedo_v3_smoke_joint_w32.f16.bin build/v4/
+./build/test_parity_vulkan build/v4/tiny_nedo_v4_w32.f16.bin build 0
+python3 ../../train/benchmark_v4.py --out build/v4 --modes 0 3
+```
+
+Use `--modes 0` on devices without CoopMat2. The companion files are needed by the full trajectory suite, not by the trainer. The candidate never overwrites the v3 files.
+
+The 48 Vulkan runs cover grids, four-layer piles, ground-only shots, all four terrain profiles, up to three launches, varied mass, stiffness and speed, and mixed cloth/solid trampoline scenes. Each impact run continues for 270 substeps (1.5 seconds) after the last launch. The capture stores the active graph, gradient, previous gradient/update, log scales, candidate and committed position/mass at one sampled iteration per substep. It replays **optimizer inputs**, not a restartable physics simulation. Native contacts include edge-edge and terrain interactions.
+
+The 12,168 updates alternate between shuffled native examples (two passes over 15,948 states), fresh short impact simulations and anchored cloth/single-solid replay. The run used PyTorch 2.9.1+cu128, seed 4319 and initial scale/direction learning rates of 3e-5 and 7.5e-6. On six-iteration unguarded captures the loss targets per-body momentum balance with frozen external forces, not the potentially unstable final position. On ten-iteration captures it targets the remaining projected displacement, including the playground guard where enabled. Neither is a ground-truth physics solution.
+
+The [comparison script](../../train/benchmark_v4.py) runs `--impact-holdout` with eight separate launch configurations, including repeated shots, and writes paired rows and `benchmark_v4_report.json` to the candidate directory. The sample window starts at the last launch. `rebound_mps` measures peak upward speed between frames 15 and 40; `any_late_mps` includes earlier shots, while correction counts, acceleration and end speed track the last shot. A late speed above 4 m/s flags a case for inspection, not proof of energy injection.
+
+##### Per-body control
+
+`TINYNEDO_VK_PLAYGROUND_SCALE` affects only the Jelly Playground. `body-rms` (default) normalizes gradients and stores controller history independently for each 64-vertex solid. Launching or recycling a shot resets only its own local scale. `body` separates the learned step sizes but shares the gradient RMS. `scene` shares both across the active scene. `body-rms-stop` adds a small-residual check (see below). All modes use the same weights and collision solver. For reproducibility, `--capture-impacts` and `--nedo-scenes` select `scene`, while `--capture-local` selects `body-rms` for playground cases.
+
+```bash
+env TINYNEDO_VK_PLAYGROUND_SCALE=body-rms ./build/demo_vulkan --scene playground --max-fps 60 --weights ../../weights/tiny_nedo_v4_w32.f16.bin
+python3 ../../train/benchmark_v4.py --compare-scales --out build/scale-experiment --modes 0 3
+```
+
+In the isolation test, multiplying all other solids' gradients by 32 changed a fixed solid's proposed update by about 99% in relative L2 norm with both `scene` and `body`, but not at all with `body-rms`. This tests neural coupling, not contact forces or the integration guard.
+
+[RTX 4090 results](../../weights/benchmark_scale_report.json) at six iterations, eight configurations each on Repo GLSL and CoopMat2. These reuse the v4 comparison cases, not a new blind set. The last two columns measure the **last shot with the guard enabled**.
+
+| Weights / scale | Unguarded runs with any late shot >4 m/s (of 16) | Peak unguarded speed (m/s, late) | Corrections (of 4,320) | Mean end speed (m/s) |
+|---|---:|---:|---:|---:|
+| v3 / scene | 7 | 8.40 | 306 | 0.045 |
+| v3 / body | 12 | 8.35 | 2,864 | 0.037 |
+| v3 / body-rms | 0 | 2.51 | 572 | 0.253 |
+| v4 / scene | 3 | 8.25 | 213 | 0.069 |
+| v4 / body | 7 | 8.36 | 2,142 | 0.060 |
+| v4 / body-rms | 0 | 1.29 | 587 | 0.334 |
+
+Local scale alone made unguarded instability worse. Fully local control improved unguarded motion at six iterations, but not consistently at four. With the guard, it required more corrections and settled more slowly on this set; one v4 downhill double launch reached 4.94 m/s late on CoopMat2. The default prioritizes preventing runaway with stock v3. Neither checkpoint was trained with local normalization.
+
+##### v5: training with local normalization
+
+The v5 candidate uses `body-rms` during training as well as inference. It starts from the **same stock v3** weights as v4, not from v4. The same 48 launch recipes, seed, 12,168 updates, two trainable heads and legacy replay are used. `--capture-local` records one committed XYZ log scale per active solid before the sampled iteration (`TNREPL05`). The PyTorch model computes gradient RMS, history normalization, pooling and step sizes per solid while contacts still couple solids. Trampoline and legacy replay keep their scene controller. V4 and v5 replays are not interchangeable.
+
+From `native/vulkan` after `make all`:
+
+```bash
+./build/test_parity_vulkan ../../weights/tiny_nedo_v3_w32.f16.bin build 0 --capture-local build/v5-replay.bin
+python3 ../../train/train_tiny_nedo_v4.py --local --replay build/v5-replay.bin --out build/v5
+cp ../../weights/ppo_fold_policy.json ../../weights/tiny_nedo_v3_smoke_joint_w32.f16.bin build/v5/
+env TINYNEDO_VK_PLAYGROUND_SCALE=body-rms ./build/test_parity_vulkan build/v5/tiny_nedo_v5_w32.f16.bin build 0
+python3 ../../train/benchmark_v4.py --local --out build/v5 --modes 0 3
+```
+
+The [v5 report](../../weights/benchmark_v5_report.json) uses **eight new configurations** (`--local-holdout`) on the RTX 4090. Each row below combines Repo GLSL and CoopMat2 at six iterations. The previous eight cases are reported separately under `previous_holdout_v5`.
+
+| Weights / scale | Unguarded runs with any late shot >4 m/s (of 16) | Guard corrections (of 4,320) | Guarded mean end speed (m/s) | Guarded max grid drift (m) |
+|---|---:|---:|---:|---:|
+| v3 / scene | 7 | 658 | 0.173 | 0.115 |
+| v3 / body-rms | 0 | 494 | 0.116 | 0.147 |
+| v4 / body-rms | 0 | 433 | 0.298 | 0.192 |
+| v5 / body-rms | 0 | 462 | 0.257 | 0.120 |
+
+Compared with v4 under the same controller, v5 reduced guarded end speed and worst grid drift on the new cases, but required more corrections. Stock v3 with local normalization alone matched v5 on the 4 m/s threshold and settled faster. On the previous eight cases, v5 also had no unguarded runs above 4 m/s at six iterations, but one reached 6.40 m/s at four iterations.
+
+The six-iteration FP32 residuals were slightly lower than v3 on all four cloth cases, but rose from 0.107 to 0.110 on the 7x7x7 solid. **V5 is experimental; defaults are unchanged.** To try the exported checkpoint:
+
+```bash
+env TINYNEDO_VK_PLAYGROUND_SCALE=body-rms ./build/demo_vulkan --scene playground --max-fps 60 --weights ../../weights/tiny_nedo_v5_w32.f16.bin
+```
+
+##### Three-second settling and free-flight corrections
+
+With stock v3 and `body-rms`, a freely falling 0.25 kg sphere can already be close to the correct position **before** the first neural iteration. Normalizing that tiny residual still drives the learned step size up. At substep 40 on RTX 4090 CoopMat2 the input RMS was 0.000147 N, yet the learned X scale had grown from 0.0001 to 0.736 m. The guard removed 48.65 mm RMS from the proposed displacement. This was not 48.65 mm of actual travel.
+
+The experimental `body-rms-stop` mode holds the learned scale and applies zero neural displacement for a solid when its per-component force RMS is at most 0.001 N. It still runs the predictor, checks forces again each iteration and keeps the integration guard. In the same free-flight probe the scale stayed at 0.0001 m and the correction was zero.
+
+```bash
+python3 ../../train/benchmark_v4.py --settling --out build/settling --modes 0 3
+env TINYNEDO_VK_PLAYGROUND_SCALE=body-rms-stop ./build/demo_vulkan --scene playground --max-fps 60
+```
+
+The [settling report](../../weights/benchmark_settling_report.json) combines both earlier eight-case sets at six iterations. Each row below covers 32 runs (16 launches on each of Repo GLSL and CoopMat2). The script compiles a temporary energy-only shader without the free-flight center-of-mass correction. It does not replace the demo shader. Use `--modes 0` on systems without CoopMat2.
+
+| v3 controller / guard | Corrections through 1.5 s | Mean speed at 1.5 s (m/s) | Mean speed at 3 s (m/s) | Peak late speed (m/s) |
+|---|---:|---:|---:|---:|
+| scene / full | 964 | 0.109 | 0.024 | 3.46 |
+| body-rms / off | - | 0.395 | 0.277 | 2.51 |
+| body-rms / energy only | 69 | 0.214 | 0.163 | 1.87 |
+| body-rms / full | 1,066 | 0.185 | 0.051 | 2.07 |
+| body-rms-stop / off | - | 0.403 | 0.312 | 4.57 |
+| body-rms-stop / full | 111 | 0.273 | 0.089 | 1.97 |
+
+Speeds at each endpoint average the last shot's final ten frames. Peak late speed includes **all** shots after frame 40 through frame 180. Correction counts use the 0.1 mm threshold above (8,640 substeps per row through 1.5 s). `early_corr`, `late_corr` and `tail_corr` count frames 1–15, 41–90 and 91–180 respectively. Raw rows also record the last shot's path length and net height loss during frames 91–180. `left_terrain` flags any shot center outside the filtered terrain's horizontal bounds.
+
+**Keep the full guard.** With `body-rms` it reduced three-second speed relative to both alternatives. Of its 1,066 corrections, 790 occurred in the first 15 frames; `body-rms-stop` eliminated those, but did not improve overall settling. Its guarded three-second mean was lower on flat ground (0.0014 vs 0.0170 m/s) and higher downhill (0.404 vs 0.203 m/s). A moving sphere losing height on a slope is not necessarily unstable. The 4.57 m/s unguarded run also left the terrain. These are diagnostics, not a reason to change the defaults.
+
+##### Jelly Playground in the official NeDO solver
+
+`--nedo-scenes` exports four flat-ground launches after 0.5 s of settling. [compare_nedo.py](compare_nedo.py) replays them headlessly for 1.5 s in [upstream NeDO](https://github.com/zhojyu/nedo/tree/7fdfb8c074c44d8257089f992e37cb431ed58933), including its CUDA contact detection, DAT, tetrahedral forces, learned updates and integration. This is a trajectory comparison, not a replay of recorded gradients. The native integration guard is **off** for these diagnostics only.
+
+From `native/vulkan`, with a CUDA GPU, the upstream Python dependencies and the normal Vulkan build prerequisites:
+
+```bash
+make -j2 build/test_parity_vulkan
+mkdir -p build/nedo-replay
+git clone https://github.com/zhojyu/nedo.git build/nedo-official
+git -C build/nedo-official switch --detach 7fdfb8c074c44d8257089f992e37cb431ed58933
+env TINYNEDO_VK_PLAYGROUND_SCALE=scene ./build/test_parity_vulkan ../../weights/tiny_nedo_v3_w32.f16.bin build 0 --nedo-scenes build/nedo-replay
+env PYTHONPATH=build/nedo-official python3 compare_nedo.py build/nedo-replay build/nedo-official/checkpoints/2026-12-05.pt --trials 3
+```
+
+The main comparison changes the optimizer **inside the same NeDO solver** at 180 Hz and six iterations. Each run starts with fresh optimizer history and the same settled positions, velocities, vertex masses, tet connectivity, rest matrices and shell/core stiffness. NeDO's `TetEnergy` is applied separately to grid and projectile tets to retain both Poisson ratios. `v3-local` uses the same FP32 weights as `v3-fp32`, but computes gradient RMS and learned XYZ step sizes per 64-vertex solid instead of across the scene. Contacts still couple the solids.
+
+Peak projectile center-of-mass speed (m/s) after 2/3 s through 1.5 s, RTX 4090. CUDA columns are medians of three trials; Vulkan is a single Repo GLSL run with fresh history. GPU reductions can change the trajectories substantially.
+
+| Grid / shot | Vulkan v3 | NeDO | NeDO + v3 FP32 | NeDO + v3 FP32 local |
+|---|---:|---:|---:|---:|
+| 7x7 / 0.25 kg | 8.37 | 1.32 | 19.28 | 1.61 |
+| 7x7 / 1 kg | 8.35 | 1.47 | 2.65 | 1.45 |
+| 9x9 / 0.25 kg | 8.38 | 1.21 | 56.71 | 0.88 |
+| 10x10 / 0.25 kg | 8.35 | 1.17 | 30.06 | 1.31 |
+
+All nine light-shot trials with scene-wide v3 exceeded 4 m/s. None of the 12 official or 12 local-v3 trials did. In the first 9x9 v3 trial, the projectile stayed at least 0.83 m above the highest grid vertex from 2/3 s onward, yet its **upward** speed grew from 5.84 to 37.98 m/s. This cannot be a contact rebound. At 300 Hz and 15 iterations, scene-wide v3 still ran away on both larger grids. FP16 and Vulkan are not required for this failure. The local result implicates shared normalization and step control together; it does not isolate either one, prove stability for other scenes, or justify removing the guard.
+
+The per-case CSVs include `warm` (Vulkan retains settling history), `native` (Vulkan restart), and the CUDA comparisons. `--trials` repeats only the three main CUDA variants; first-trial `.npz` files contain positions and learned scales at each substep. `free_steps` counts late steps with the projectile more than 2 cm above both the grid and floor at both endpoints. `excess_up_mps2` measures peak vertical acceleration above the damped gravity prediction on those steps, blank if none qualify.
+
+The matched runs use gravity prediction, damping 0.26/s, friction 0.65, 9 mm contact radius and 110 mm DAT query radius. The ground and vertex-triangle force coefficients are converted using `k_nedo = 3 * radius * k_vulkan`. Cross-engine contacts are not identical: Vulkan projects against an analytic floor and halves the edge-edge coefficient; NeDO uses a static box and its own contact filters and truncation. `example` and `v3-example` instead use the upstream squishy-ball time budget, adaptive prediction, zero damping, 2 mm contact radius and 5 mm query radius, retaining playground masses, elasticity and friction. These are separate sensitivity checks, not model-only comparisons.
+
 ### Standalone benchmark
 
 The standalone benchmark checks parity before timing. Each full-step sample
